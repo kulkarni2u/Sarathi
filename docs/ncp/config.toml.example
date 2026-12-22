@@ -18,7 +18,12 @@ default_type = "auto"
 default_ttl_hours = 168   # Sarathi keeps pipeline working memory for a week (NCP default: 24)
 
 [tools]
-profile = "standard"      # MCP tool profile Sarathi is written against; "full" adds memo/task/overview tools
+# MCP tool profile Sarathi is written against.
+# "full" adds ncp_improvement_log, ncp_remember, ncp_recall, ncp_improve,
+# ncp_skill, plus memo (ncp_lookup/record/verify_memo), ncp_task, and
+# ncp_overview tools. Note: ncp_improvement_log requires "full" unless/until
+# NCP moves it to "standard".
+profile = "standard"
 
 [whispers]
 default_ttl_seconds = 1800

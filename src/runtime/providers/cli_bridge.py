@@ -886,6 +886,14 @@ def _provider_handoff_instruction(provider: str, request: DispatchRequest) -> st
     if output_keys:
         lines.append(f"Include these keys in outputs: {output_keys}.")
     lines.append("When executing a child task, include outputs.work_unit_result with node_id, title, status, provider, and summary.")
+    # Separate from ncp_handoff_enabled, which every handoff already has set.
+    if request.constraints.get("ncp_turn_loop_enabled"):
+        lines.append(
+            "NCP turn loop (optional, when MCP tools are connected): call ncp_get_context with "
+            "agent_id, role, task, slot and intent at start; at end call ncp_write_memory, then "
+            "ncp_post_turn with those same five values, result_summary, "
+            "ack_whisper_ids (the returned pending_whisper_ids) and retrieved_chunk_ids."
+        )
     return "\n".join(lines)
 
 

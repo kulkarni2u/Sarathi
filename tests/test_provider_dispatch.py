@@ -872,7 +872,7 @@ def test_ncp_handoff_instruction_includes_turn_loop_only_when_enabled():
         phase="TaskTracking",
         prompt="Run slice.",
         inputs={},
-        constraints={"ncp_handoff_enabled": True},
+        constraints={"ncp_handoff_enabled": True, "ncp_turn_loop_enabled": True},
     )
     disabled_request = DispatchRequest(
         mode="execute",
@@ -880,7 +880,7 @@ def test_ncp_handoff_instruction_includes_turn_loop_only_when_enabled():
         phase="TaskTracking",
         prompt="Run slice.",
         inputs={},
-        constraints={},
+        constraints={"ncp_handoff_enabled": True},
     )
 
     enabled_text = _provider_handoff_instruction("claude", enabled_request)
@@ -891,6 +891,8 @@ def test_ncp_handoff_instruction_includes_turn_loop_only_when_enabled():
     assert "ncp_post_turn" in enabled_text
     assert "ack_whisper_ids" in enabled_text
     assert "retrieved_chunk_ids" in enabled_text
+    for required in ("agent_id", "role", "task", "slot", "intent", "result_summary"):
+        assert required in enabled_text
     assert "ncp_get_context" not in disabled_text
     assert "ncp_post_turn" not in disabled_text
 

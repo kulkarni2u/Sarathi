@@ -49,10 +49,13 @@ Sarathi (`src/ncp_adapter/_transport.py`) forks the script as
 | `fetch` | `{query, k}` | print `chunk:<id>\n  <content>` blocks to stdout |
 | `log_cost` | `{turn_id, agent_id, model, input_tokens, output_tokens, cost_usd, ...}` | record cost; exit 0 |
 
-The reference bridge (`docs/ncp/run.py.example`) maps each to NCP 1.1.0's Python
-API: `ncp.configure(cwd=repo_root)` + `ncp.stores.create_store(config)`, then
-`SubconsciousChunk(...)` + `ncp.write_memory(...)`, `ConsciousBlock(...)` +
-`ncp.get_context(...)`, `store.query(...)`, and `store.log_cost_raw(...)`.
+The reference bridge (`docs/ncp/run.py.example`, bridge version 4) maps each to
+NCP 1.9.7's Python API: `ncp.configure(cwd=repo_root)` +
+`ncp.stores.create_store(config)`, then `SubconsciousChunk(...)` +
+`ncp.write_memory(...)`, `ConsciousBlock(...)` + `ncp.get_context(...)`,
+`store.query(...)`, and `store.log_cost_raw(...)`. The current reference bridge
+also implements `record_outcome`, `emit_whisper`, `peek_whispers`,
+`ack_whispers`, `improvement_record`, and `improvement_update`.
 
 **Nuance:** `SQLiteStore.write()` returns `False` (not an error) for a
 >0.92-similarity duplicate in the same zone/layer/pipeline — the bridge treats
@@ -63,7 +66,7 @@ this as soft-success (warn + exit 0), matching the "exit 0 on success" contract.
 ## Reproduce
 
 ```bash
-python3 -m pip install "git+https://github.com/kulkarni2u/Sarathi.git"  # includes NCP 1.1+
+python3 -m pip install "git+https://github.com/kulkarni2u/Sarathi.git"  # includes NCP 1.9.7+
 sarathi init --ncp                            # creates .ncp/config.toml and executable .ncp/run.py
 
 # sanity: round-trip a memory through the bridge

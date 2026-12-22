@@ -865,6 +865,36 @@ def test_ncp_handoff_instruction_stays_compact_against_full_provider_prompt():
     assert 0 < token_profile["reduction_ratio"] < 1
 
 
+def test_ncp_handoff_instruction_includes_turn_loop_only_when_enabled():
+    enabled_request = DispatchRequest(
+        mode="execute",
+        task_id="subtask-ncp-on",
+        phase="TaskTracking",
+        prompt="Run slice.",
+        inputs={},
+        constraints={"ncp_handoff_enabled": True},
+    )
+    disabled_request = DispatchRequest(
+        mode="execute",
+        task_id="subtask-ncp-off",
+        phase="TaskTracking",
+        prompt="Run slice.",
+        inputs={},
+        constraints={},
+    )
+
+    enabled_text = _provider_handoff_instruction("claude", enabled_request)
+    disabled_text = _provider_handoff_instruction("claude", disabled_request)
+
+    assert "ncp_get_context" in enabled_text
+    assert "ncp_write_memory" in enabled_text
+    assert "ncp_post_turn" in enabled_text
+    assert "ack_whisper_ids" in enabled_text
+    assert "retrieved_chunk_ids" in enabled_text
+    assert "ncp_get_context" not in disabled_text
+    assert "ncp_post_turn" not in disabled_text
+
+
 def test_native_copilot_dispatch_uses_github_cli_shape_and_records_invocation_metadata(tmp_path):
     app = create_app(tmp_path / "sarathi.db")
     task = create_task_with_ready_graph(app, tmp_path)

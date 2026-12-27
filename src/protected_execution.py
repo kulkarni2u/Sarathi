@@ -646,7 +646,8 @@ class DurableWriteClaimStore:
             conn.execute("COMMIT")
             return "acquired", self._row_dict(row)
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
@@ -659,29 +660,52 @@ class DurableWriteClaimStore:
         status: str,
         *,
         new_target_revision: str | int | None = None,
-    ) -> None:
+        expected_owner_id: str | None = None,
+    ) -> bool:
         now = datetime.now(timezone.utc).isoformat()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """
-                UPDATE protected_write_claims
-                SET status = ?, new_target_revision = ?, updated_at = ?
-                WHERE pipeline_id = ? AND task_id = ? AND idempotency_key = ?
-                """,
-                (
-                    status,
-                    str(new_target_revision) if new_target_revision is not None else None,
-                    now,
-                    pipeline_id,
-                    task_id,
-                    idempotency_key,
-                ),
-            )
+            if expected_owner_id is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE protected_write_claims
+                    SET status = ?, new_target_revision = ?, updated_at = ?
+                    WHERE pipeline_id = ? AND task_id = ? AND idempotency_key = ?
+                      AND owner_id = ?
+                    """,
+                    (
+                        status,
+                        str(new_target_revision) if new_target_revision is not None else None,
+                        now,
+                        pipeline_id,
+                        task_id,
+                        idempotency_key,
+                        expected_owner_id,
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE protected_write_claims
+                    SET status = ?, new_target_revision = ?, updated_at = ?
+                    WHERE pipeline_id = ? AND task_id = ? AND idempotency_key = ?
+                    """,
+                    (
+                        status,
+                        str(new_target_revision) if new_target_revision is not None else None,
+                        now,
+                        pipeline_id,
+                        task_id,
+                        idempotency_key,
+                    ),
+                )
+            updated = cur.rowcount > 0
             conn.execute("COMMIT")
+            return updated
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
@@ -698,8 +722,21 @@ class DurableWriteClaimStore:
             pipeline_id, task_id, idempotency_key, "committed", new_target_revision=new_target_revision
         )
 
-    def mark_absent(self, pipeline_id: str, task_id: str, idempotency_key: str) -> None:
-        self._set_status(pipeline_id, task_id, idempotency_key, "absent")
+    def mark_absent(
+        self,
+        pipeline_id: str,
+        task_id: str,
+        idempotency_key: str,
+        *,
+        expected_owner_id: str | None = None,
+    ) -> bool:
+        return self._set_status(
+            pipeline_id,
+            task_id,
+            idempotency_key,
+            "absent",
+            expected_owner_id=expected_owner_id,
+        )
 
     def mark_conflict(self, pipeline_id: str, task_id: str, idempotency_key: str) -> None:
         self._set_status(pipeline_id, task_id, idempotency_key, "conflict")
@@ -1106,6 +1143,8 @@ class ProtectedExecutionGate:
         persist_fn: Callable[[ProtectedTaskState], None] | None = None,
         claim_store: DurableWriteClaimStore | None = None,
         owner_id: str | None = None,
+        claim_lease_seconds: float | None = None,
+        allow_takeover: bool = False,
         approval_revision: int | None = None,
         idempotency_key: str | None = None,
         principal: PrincipalContext | None = None,
@@ -1170,7 +1209,28 @@ class ProtectedExecutionGate:
                 ambiguous=state.ambiguous_write,
             )
 
-        def _reconcile_pending(pending_key: str) -> ProtectedWriteOutcome:
+        def _can_release_absent_claim(claim_row: dict[str, Any] | None) -> bool:
+            if claim_row is None:
+                return True
+            row_owner = claim_row.get("owner_id")
+            if row_owner == claim_owner or allow_takeover:
+                return True
+            if claim_lease_seconds is not None:
+                raw_ts = claim_row.get("updated_at")
+                if isinstance(raw_ts, str):
+                    try:
+                        updated_at = datetime.fromisoformat(raw_ts)
+                        if updated_at.tzinfo is None:
+                            updated_at = updated_at.replace(tzinfo=timezone.utc)
+                        age_s = (datetime.now(timezone.utc) - updated_at).total_seconds()
+                        return age_s >= claim_lease_seconds
+                    except ValueError:
+                        return False
+            return False
+
+        def _reconcile_pending(
+            pending_key: str, *, claim_row: dict[str, Any] | None = None
+        ) -> ProtectedWriteOutcome:
             if reconcile_fn is None:
                 state.pending_write_idempotency_key = pending_key
                 state.ambiguous_write = True
@@ -1230,7 +1290,55 @@ class ProtectedExecutionGate:
                 )
             if isinstance(rec, Mapping) and rec.get("applied") is False:
                 if active_claim_store is not None:
-                    active_claim_store.mark_absent(pipeline_id, task_id, pending_key)
+                    effective_row = claim_row or active_claim_store.get(pipeline_id, task_id, pending_key)
+                    if not _can_release_absent_claim(effective_row):
+                        state.pending_write_idempotency_key = pending_key
+                        state.ambiguous_write = True
+                        state.last_check_status = "PAUSED"
+                        state.pause_reason = "ambiguous_write_reconciliation_required"
+                        state.next_step = (
+                            "Another worker still holds an active in_flight claim; "
+                            "wait for lease expiry or confirm worker exit before retrying."
+                        )
+                        state.add_audit_event(
+                            stage="reconcile",
+                            outcome="paused",
+                            reason_code="ambiguous_write_reconciliation_required",
+                        )
+                        _persist()
+                        return ProtectedWriteOutcome(
+                            committed=False,
+                            reconciled=False,
+                            reason_code="ambiguous_write_reconciliation_required",
+                            next_step=state.next_step,
+                            idempotency_key=pending_key,
+                            ambiguous=True,
+                        )
+                    owner_guard = (
+                        None
+                        if (allow_takeover or claim_lease_seconds is not None or effective_row is None)
+                        else claim_owner
+                    )
+                    released = active_claim_store.mark_absent(
+                        pipeline_id, task_id, pending_key, expected_owner_id=owner_guard
+                    )
+                    if not released:
+                        state.pending_write_idempotency_key = pending_key
+                        state.ambiguous_write = True
+                        state.last_check_status = "PAUSED"
+                        state.pause_reason = "ambiguous_write_reconciliation_required"
+                        state.next_step = (
+                            "Claim owner changed during reconciliation; keep paused until operator verifies target state."
+                        )
+                        _persist()
+                        return ProtectedWriteOutcome(
+                            committed=False,
+                            reconciled=False,
+                            reason_code="ambiguous_write_reconciliation_required",
+                            next_step=state.next_step,
+                            idempotency_key=pending_key,
+                            ambiguous=True,
+                        )
                 if state.pending_write_idempotency_key in (None, pending_key):
                     state.pending_write_idempotency_key = None
                     state.ambiguous_write = False
@@ -1292,7 +1400,7 @@ class ProtectedExecutionGate:
                         ambiguous=True,
                     )
                 if existing_claim is not None and existing_claim["status"] == "in_flight":
-                    return _reconcile_pending(key)
+                    return _reconcile_pending(key, claim_row=existing_claim)
 
             # 3. Refuse unrelated retries while another pending operation is ambiguous.
             if state.ambiguous_write:
@@ -1370,7 +1478,7 @@ class ProtectedExecutionGate:
                         ambiguous=True,
                     )
                 if claim_status == "in_flight":
-                    return _reconcile_pending(key)
+                    return _reconcile_pending(key, claim_row=claim_row)
 
             # 6. Persist BOTH the pending key AND ambiguous_write=True BEFORE calling write_fn
             #    so an abrupt exit mid-write forces reconciliation before any retry.

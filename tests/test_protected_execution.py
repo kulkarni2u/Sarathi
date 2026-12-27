@@ -1690,4 +1690,55 @@ def test_two_independent_workers_racing_same_operation_produce_one_effect_includ
     assert len(target.effects) == 1
 
 
+def test_reconcile_absent_does_not_clear_another_live_owners_claim(tmp_path):
+    from src.protected_execution import DurableWriteClaimStore
+
+    rev = {"value": 1}
+    db_path = tmp_path / "live_owner_claims.db"
+    claim_store = DurableWriteClaimStore(db_path)
+    gate = ProtectedExecutionGate(client=_mock_valid_client(rev), claim_store=claim_store)
+    policy = ProtectedExecutionPolicy.from_section({
+        "enabled": True, "mode": "protected", "pipeline_id": "demo-kafka",
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+    })
+    claim_store.acquire("demo-kafka", "t-live-own", "op-1", owner_id="worker-1", expected_target_revision=1)
+
+    state = build_initial_state(policy, "t-live-own")
+    state.approval_granted = True
+    state.approved_by = "rev"
+    state.approval_revision = 1
+    state.planned_contract_revision = 1
+    target = _FakeTarget(initial_revision=1)
+
+    # Worker 2 sees applied=False while worker-1 still holds the live claim -> MUST stay paused & in_flight!
+    blocked = gate.execute_protected_write(
+        policy, state, "t-live-own",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="op-1",
+        owner_id="worker-2",
+        write_fn=lambda r, k: target.write(r, k, payload={"x": 1}),
+        reconcile_fn=lambda k: {"applied": False},
+    )
+    assert blocked.committed is False
+    assert blocked.ambiguous is True
+    assert blocked.reason_code == "ambiguous_write_reconciliation_required"
+    assert claim_store.get("demo-kafka", "t-live-own", "op-1")["status"] == "in_flight"
+    assert claim_store.get("demo-kafka", "t-live-own", "op-1")["owner_id"] == "worker-1"
+    assert len(target.effects) == 0
+
+    # Explicit dead-worker takeover (allow_takeover=True) releases the confirmed-absent claim cleanly.
+    released = gate.execute_protected_write(
+        policy, state, "t-live-own",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="op-1",
+        owner_id="worker-2",
+        allow_takeover=True,
+        write_fn=lambda r, k: target.write(r, k, payload={"x": 1}),
+        reconcile_fn=lambda k: {"applied": False},
+    )
+    assert released.reconciled is True
+    assert released.committed is False
+    assert released.reason_code == "reconciled_not_applied"
+    assert claim_store.get("demo-kafka", "t-live-own", "op-1")["status"] == "absent"
+
+
+
 

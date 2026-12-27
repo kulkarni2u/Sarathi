@@ -923,6 +923,8 @@ class Engine:
             pe_init_policy = ProtectedExecutionPolicy.from_section(
                 self.compiled_policy.get("protected_execution")
             )
+            if pe_init_policy.pipeline_id:
+                adapter_kwargs["default_pipeline_id"] = pe_init_policy.pipeline_id
             self._ncp_principal_name: str | None = pe_init_policy.principal_name
             if pe_init_policy.principal_token_env:
                 _tok = os.environ.get(pe_init_policy.principal_token_env, "").strip()

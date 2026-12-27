@@ -1237,3 +1237,93 @@ def test_engine_persistence_restart_roundtrip_with_lost_ack_reconciliation(tmp_p
     assert rec.reconciled is True
     assert len(target.effects) == 1
 
+
+def test_live_ncp_adapters_forward_pipeline_id_when_knowledge_enabled(tmp_path):
+    pytest.importorskip("ncp")
+    from src.ncp_adapter import NCPContextAdapter, NCPContextTracker
+    from src.ncp_adapter.outcome import NCPOutcomeLedger, NCPOutcomeReporter
+    from src.ncp_adapter.persistence_adapter import NCPPersistenceAdapter
+
+    ncp_root = tmp_path / "ncp_live_adapters"
+    ncp_root.mkdir()
+    fx = _LiveNCPFixture(ncp_root)
+    try:
+        tracker = NCPContextTracker()
+        ledger = NCPOutcomeLedger()
+        common = dict(
+            mode="mcp",
+            endpoint=fx.endpoint,
+            bearer_token=fx.agent_token,
+            principal_name="agent",
+            context_tracker=tracker,
+            default_pipeline_id=fx.pipe,
+        )
+        ctx_adapter = NCPContextAdapter(**common)
+        ctx_adapter.outcome_ledger = ledger
+        persistence = NCPPersistenceAdapter(**common)
+        persistence.outcome_ledger = ledger
+        reporter = NCPOutcomeReporter(**common, ledger=ledger)
+
+        ctx_adapter._call_get_context({
+            "agent_id": "sarathi-agent",
+            "role": "engineer",
+            "task": "live_pipeline_check",
+            "slot": "write",
+            "intent": "verify_pipeline_id",
+        })
+        assert len(tracker.get_context_ids(principal="agent", pipeline_id=fx.pipe)) == 1
+
+        persistence._call_write_memory(
+            "live smoke memory with default_pipeline_id",
+            "episodic",
+            "tool_result",
+            "sarathi-agent",
+        )
+        pt = ctx_adapter._call_post_turn(
+            agent_id="sarathi-agent",
+            role="engineer",
+            task="live_pipeline_check",
+            slot="write",
+            intent="verify_pipeline_id",
+            result_summary="Verified write_memory and post_turn with [knowledge] enabled.",
+        )
+        assert pt.get("posted") is True
+
+        class _T:
+            task_id = "live_pipeline_check"
+            pipeline_id = fx.pipe
+            phase_results: list[Any] = []
+
+        class _O:
+            verified = True
+            eval_source = "tests"
+            passed = True
+
+        # agent lacks 'record_outcome' capability -> denied cleanly (never bypasses auth)
+        denied_summary = reporter.report(_T(), _O())
+        assert denied_summary["recorded"] is False
+        assert "record_outcome" in str(denied_summary.get("error", ""))
+
+        # Reconfigure with record_outcome capability to confirm pipeline_id + schema succeed live
+        fx.seed_evidence("ev_live_outcome", 42, marker="live-outcome-check", written_by="metrics-collector")
+        ledger.note_consumed(["ev_live_outcome"])
+        fx.config_path.write_text(
+            fx.config_path.read_text().replace(
+                'agent_id = "sarathi-agent"\npipelines = [',
+                'agent_id = "sarathi-agent"\ncapabilities = ["record_outcome"]\npipelines = [',
+            )
+        )
+        fx.server._shutdown_event.set()
+        fx.server.shutdown()
+        fx.server.server_close()
+        from ncp.mcp.server import create_http_server
+        fx.server = create_http_server(host="127.0.0.1", port=fx.port, cwd=fx.root)
+        fx._thread = threading.Thread(target=fx.server.serve_forever, daemon=True)
+        fx._thread.start()
+
+        ok_summary = reporter.report(_T(), _O())
+        assert ok_summary["recorded"] is True, ok_summary
+    finally:
+        fx.close()
+
+

@@ -26,6 +26,7 @@ class NCPContextAdapter(NCPTransportMixin):
         bearer_token: str | None = None,
         principal_name: str | None = None,
         context_tracker: Any = None,
+        default_pipeline_id: str | None = None,
     ):
         if mode not in ("direct", "mcp"):
             raise ValueError("mode must be 'direct' or 'mcp'")
@@ -36,6 +37,7 @@ class NCPContextAdapter(NCPTransportMixin):
             bearer_token=bearer_token,
             principal_name=principal_name,
             context_tracker=context_tracker,
+            default_pipeline_id=default_pipeline_id,
         )
         self._last_context_id: str | None = None
 
@@ -241,7 +243,12 @@ class NCPContextAdapter(NCPTransportMixin):
         """Call NCP get_context via direct API or MCP."""
         import subprocess, sys
         self._last_context_id = None
-        self._last_pipeline_id = str(args.get("pipeline_id")) if args.get("pipeline_id") else None
+        effective_pipeline_id = (
+            str(args.get("pipeline_id")) if args.get("pipeline_id") else getattr(self, "default_pipeline_id", None)
+        )
+        if effective_pipeline_id and not args.get("pipeline_id"):
+            args = {**args, "pipeline_id": effective_pipeline_id}
+        self._last_pipeline_id = effective_pipeline_id
         if self.mode == "direct":
             import json as _json
             result = subprocess.run(
@@ -277,7 +284,7 @@ class NCPContextAdapter(NCPTransportMixin):
                     self._note_context_id(
                         context_id,
                         principal=self.principal_name,
-                        pipeline_id=str(args.get("pipeline_id")) if args.get("pipeline_id") else None,
+                        pipeline_id=effective_pipeline_id,
                     )
                 context = decoded.get("context", "")
                 retrieved = decoded.get("retrieved_chunk_ids")

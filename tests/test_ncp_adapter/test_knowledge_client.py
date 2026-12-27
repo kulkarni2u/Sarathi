@@ -563,3 +563,74 @@ def test_mcp_transport_calls_send_bearer_header_and_cost_carries_context_ids(mon
         assert by_name[name][0].get("Authorization") == "Bearer tok-alice", f"missing auth header on {name}"
     assert by_name["ncp_post_turn"][1]["context_ids"] == ["ctx_p1"]
 
+
+def test_default_pipeline_id_forwarded_across_all_mcp_calls(monkeypatch):
+    httpx = pytest.importorskip("httpx")
+    from src.ncp_adapter.outcome import NCPOutcomeLedger, NCPOutcomeReporter
+
+    tracker = NCPContextTracker()
+    ledger = NCPOutcomeLedger()
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_post(url, headers=None, json=None, timeout=None):
+        name = json["params"]["name"]
+        captured.append((name, dict(json["params"]["arguments"])))
+        if name == "ncp_get_context":
+            return _FakeResp(200, _envelope({"context": "", "retrieved_chunk_ids": [], "context_id": "ctx_g"}))
+        if name == "ncp_fetch":
+            return _FakeResp(200, _envelope({"result": "", "context_id": "ctx_f"}))
+        if name == "ncp_lookup_memo":
+            return _FakeResp(200, _envelope({"found": False, "context_id": "ctx_m"}))
+        if name == "ncp_write_memory":
+            return _FakeResp(200, _envelope({"written": True, "chunk_id": "sub_1"}))
+        if name == "ncp_emit_whisper":
+            return _FakeResp(200, _envelope({"whisper_id": "w_1"}))
+        if name == "ncp_record_outcome":
+            return _FakeResp(200, _envelope({"recorded": True, "outcome_id": "o_1", "calibrated": False}))
+        return _FakeResp(200, _envelope({"posted": True, "turn_id": "t_1"}))
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+
+    adapter = NCPContextAdapter(
+        mode="mcp",
+        endpoint="http://127.0.0.1:4242/mcp",
+        bearer_token="tok-alice",
+        principal_name="alice",
+        context_tracker=tracker,
+        default_pipeline_id="demo-kafka",
+    )
+    adapter.outcome_ledger = ledger
+    adapter._call_get_context({"agent_id": "a", "role": "r", "task": "t", "slot": "s", "intent": "i"})
+    adapter._call_fetch("q")
+    adapter._call_lookup_memo(signature="sig-1")
+    adapter._call_write_memory("memo", "episodic", "tool_result", "a")
+    adapter._call_emit_whisper(from_agent="a", target="b", payload="hi", pipeline_id=None)
+    adapter._call_log_cost(agent_id="a", model="m", input_tokens=1, output_tokens=1, cost_usd=0.0)
+    adapter._call_post_turn(agent_id="a", role="r", task="t", slot="s", intent="i", result_summary="ok")
+
+    reporter = NCPOutcomeReporter(
+        mode="mcp",
+        endpoint="http://127.0.0.1:4242/mcp",
+        bearer_token="tok-alice",
+        principal_name="alice",
+        default_pipeline_id="demo-kafka",
+        ledger=ledger,
+    )
+    task = type("_T", (), {"task_id": "t1", "pipeline_id": "override-pipe", "phase_results": []})()
+    outcome = type("_O", (), {"verified": True, "eval_source": "tests", "passed": True})()
+    ledger.note_consumed(["sub_1"])
+    reporter.report(task, outcome)
+
+    # Every call except outcome reporter got default_pipeline_id="demo-kafka".
+    for name, args in captured:
+        if name == "ncp_record_outcome":
+            assert args["pipeline_id"] == "override-pipe"
+        else:
+            assert args.get("pipeline_id") == "demo-kafka", f"{name} missing default pipeline_id: {args}"
+
+    # Explicit override works on _call_write_memory too.
+    adapter._call_write_memory("memo2", "episodic", "tool_result", "a", pipeline_id="other-pipe")
+    assert captured[-1][0] == "ncp_write_memory"
+    assert captured[-1][1]["pipeline_id"] == "other-pipe"
+
+

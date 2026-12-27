@@ -16,12 +16,14 @@ policy (``policy-pack/protected-execution.md``). Protected tasks:
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 try:
@@ -471,6 +473,238 @@ def build_initial_state(policy: ProtectedExecutionPolicy, task_id: str) -> Prote
     )
 
 
+class DurableWriteClaimStore:
+    """SQLite WAL durable claim store shared across workers and processes.
+
+    Ensures at most one worker acquires an ``in_flight`` claim for a given
+    ``(pipeline_id, task_id, idempotency_key)`` and prevents unrelated retries
+    or replays of completed operations from clearing another unresolved claim.
+    """
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        return conn
+
+    def _init_schema(self) -> None:
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS protected_write_claims (
+                    pipeline_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    owner_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    expected_target_revision TEXT,
+                    new_target_revision TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (pipeline_id, task_id, idempotency_key)
+                )
+                """
+            )
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        return dict(row) if row is not None else None
+
+    def get(self, pipeline_id: str, task_id: str, idempotency_key: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT pipeline_id, task_id, idempotency_key, owner_id, status,
+                       expected_target_revision, new_target_revision, updated_at
+                FROM protected_write_claims
+                WHERE pipeline_id = ? AND task_id = ? AND idempotency_key = ?
+                """,
+                (pipeline_id, task_id, idempotency_key),
+            ).fetchone()
+            return self._row_dict(row)
+        finally:
+            conn.close()
+
+    def find_other_in_flight(
+        self, pipeline_id: str, task_id: str, *, exclude_key: str | None = None
+    ) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            if exclude_key is None:
+                row = conn.execute(
+                    """
+                    SELECT pipeline_id, task_id, idempotency_key, owner_id, status,
+                           expected_target_revision, new_target_revision, updated_at
+                    FROM protected_write_claims
+                    WHERE pipeline_id = ? AND task_id = ? AND status = 'in_flight'
+                    LIMIT 1
+                    """,
+                    (pipeline_id, task_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT pipeline_id, task_id, idempotency_key, owner_id, status,
+                           expected_target_revision, new_target_revision, updated_at
+                    FROM protected_write_claims
+                    WHERE pipeline_id = ? AND task_id = ? AND status = 'in_flight'
+                      AND idempotency_key != ?
+                    LIMIT 1
+                    """,
+                    (pipeline_id, task_id, exclude_key),
+                ).fetchone()
+            return self._row_dict(row)
+        finally:
+            conn.close()
+
+    def acquire(
+        self,
+        pipeline_id: str,
+        task_id: str,
+        idempotency_key: str,
+        *,
+        owner_id: str,
+        expected_target_revision: str | int,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically inspect or acquire an ``in_flight`` claim for ``idempotency_key``."""
+        now = datetime.now(timezone.utc).isoformat()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                """
+                SELECT pipeline_id, task_id, idempotency_key, owner_id, status,
+                       expected_target_revision, new_target_revision, updated_at
+                FROM protected_write_claims
+                WHERE pipeline_id = ? AND task_id = ? AND idempotency_key = ?
+                """,
+                (pipeline_id, task_id, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                status = str(existing["status"])
+                if status == "committed":
+                    conn.execute("COMMIT")
+                    return "committed", self._row_dict(existing)
+                if status == "in_flight":
+                    conn.execute("COMMIT")
+                    return "in_flight", self._row_dict(existing)
+
+            other = conn.execute(
+                """
+                SELECT pipeline_id, task_id, idempotency_key, owner_id, status,
+                       expected_target_revision, new_target_revision, updated_at
+                FROM protected_write_claims
+                WHERE pipeline_id = ? AND task_id = ? AND status = 'in_flight'
+                  AND idempotency_key != ?
+                LIMIT 1
+                """,
+                (pipeline_id, task_id, idempotency_key),
+            ).fetchone()
+            if other is not None:
+                conn.execute("COMMIT")
+                return "blocked_other_in_flight", self._row_dict(other)
+
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO protected_write_claims (
+                        pipeline_id, task_id, idempotency_key, owner_id, status,
+                        expected_target_revision, new_target_revision, updated_at
+                    ) VALUES (?, ?, ?, ?, 'in_flight', ?, NULL, ?)
+                    """,
+                    (pipeline_id, task_id, idempotency_key, owner_id, str(expected_target_revision), now),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE protected_write_claims
+                    SET owner_id = ?, status = 'in_flight',
+                        expected_target_revision = ?, new_target_revision = NULL, updated_at = ?
+                    WHERE pipeline_id = ? AND task_id = ? AND idempotency_key = ?
+                    """,
+                    (owner_id, str(expected_target_revision), now, pipeline_id, task_id, idempotency_key),
+                )
+            row = conn.execute(
+                """
+                SELECT pipeline_id, task_id, idempotency_key, owner_id, status,
+                       expected_target_revision, new_target_revision, updated_at
+                FROM protected_write_claims
+                WHERE pipeline_id = ? AND task_id = ? AND idempotency_key = ?
+                """,
+                (pipeline_id, task_id, idempotency_key),
+            ).fetchone()
+            conn.execute("COMMIT")
+            return "acquired", self._row_dict(row)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def _set_status(
+        self,
+        pipeline_id: str,
+        task_id: str,
+        idempotency_key: str,
+        status: str,
+        *,
+        new_target_revision: str | int | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                UPDATE protected_write_claims
+                SET status = ?, new_target_revision = ?, updated_at = ?
+                WHERE pipeline_id = ? AND task_id = ? AND idempotency_key = ?
+                """,
+                (
+                    status,
+                    str(new_target_revision) if new_target_revision is not None else None,
+                    now,
+                    pipeline_id,
+                    task_id,
+                    idempotency_key,
+                ),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def mark_committed(
+        self,
+        pipeline_id: str,
+        task_id: str,
+        idempotency_key: str,
+        *,
+        new_target_revision: str | int | None = None,
+    ) -> None:
+        self._set_status(
+            pipeline_id, task_id, idempotency_key, "committed", new_target_revision=new_target_revision
+        )
+
+    def mark_absent(self, pipeline_id: str, task_id: str, idempotency_key: str) -> None:
+        self._set_status(pipeline_id, task_id, idempotency_key, "absent")
+
+    def mark_conflict(self, pipeline_id: str, task_id: str, idempotency_key: str) -> None:
+        self._set_status(pipeline_id, task_id, idempotency_key, "conflict")
+
+
 class ProtectedExecutionGate:
     """Centralized gate invoked before dispatch, before writes, and on resume."""
 
@@ -481,8 +715,10 @@ class ProtectedExecutionGate:
         client_factory: Callable[[ProtectedExecutionPolicy, PrincipalContext | None], NCPKnowledgeClient] | None = None,
         default_endpoint: str = "http://127.0.0.1:4242/mcp",
         default_mode: str = "mcp",
+        claim_store: DurableWriteClaimStore | None = None,
     ) -> None:
         self._client = client
+        self._claim_store = claim_store
         self._client_factory = client_factory
         self._default_endpoint = default_endpoint
         self._default_mode = default_mode
@@ -742,9 +978,10 @@ class ProtectedExecutionGate:
         planned_target_revision: str | int | None = None,
         approval_revision: int | None = None,
         idempotency_key: str | None = None,
+        require_idempotency_key: bool = False,
         principal: PrincipalContext | None = None,
     ) -> CheckVerdict:
-        """Recheck NCP reports, approval revision, and target CAS capability before each write."""
+        """Recheck NCP reports, approval revision, target revision, and CAS capability before each write."""
         if not policy.is_protected:
             state.add_audit_event(stage="before_write", outcome="advisory", reason_code="advisory_mode")
             return CheckVerdict(allowed=True, reason_code="advisory_mode")
@@ -754,6 +991,32 @@ class ProtectedExecutionGate:
                 allowed=False,
                 reason_code="target_precondition_missing",
                 next_step="Target cannot enforce compare-and-set preconditions; pause before mutating.",
+            )
+            self._apply_verdict(state, verdict, stage="before_write", principal=principal)
+            return verdict
+
+        valid_target_rev = (
+            not isinstance(planned_target_revision, bool)
+            and (
+                isinstance(planned_target_revision, int)
+                or (isinstance(planned_target_revision, str) and bool(planned_target_revision.strip()))
+            )
+        )
+        if not valid_target_rev:
+            verdict = CheckVerdict(
+                allowed=False,
+                reason_code="target_revision_required",
+                next_step="Protected writes require a concrete expected target revision for compare-and-set.",
+            )
+            self._apply_verdict(state, verdict, stage="before_write", principal=principal)
+            return verdict
+
+        normalized_key = idempotency_key.strip() if isinstance(idempotency_key, str) else ""
+        if require_idempotency_key and not normalized_key:
+            verdict = CheckVerdict(
+                allowed=False,
+                reason_code="idempotency_key_required",
+                next_step="Protected writes require a durable operation idempotency_key.",
             )
             self._apply_verdict(state, verdict, stage="before_write", principal=principal)
             return verdict
@@ -823,10 +1086,9 @@ class ProtectedExecutionGate:
                 self._apply_verdict(state, denied, stage="before_write", principal=principal)
                 return denied
 
-        if planned_target_revision is not None:
-            state.planned_target_revision = planned_target_revision
-        if idempotency_key:
-            state.pending_write_idempotency_key = idempotency_key
+        state.planned_target_revision = planned_target_revision
+        if normalized_key and not state.pending_write_idempotency_key:
+            state.pending_write_idempotency_key = normalized_key
         elif not state.pending_write_idempotency_key:
             state.pending_write_idempotency_key = f"idem_{uuid.uuid4().hex}"
         return verdict
@@ -842,51 +1104,205 @@ class ProtectedExecutionGate:
         write_fn: Callable[[str | int, str], dict[str, Any]],
         reconcile_fn: Callable[[str], dict[str, Any]] | None = None,
         persist_fn: Callable[[ProtectedTaskState], None] | None = None,
+        claim_store: DurableWriteClaimStore | None = None,
+        owner_id: str | None = None,
         approval_revision: int | None = None,
         idempotency_key: str | None = None,
         principal: PrincipalContext | None = None,
     ) -> ProtectedWriteOutcome:
-        """Run a guarded write with CAS precondition, durable idempotency key, and lost-ack reconciliation."""
-        key = idempotency_key or state.pending_write_idempotency_key or f"idem_{uuid.uuid4().hex}"
+        """Run a guarded write with CAS precondition, durable claim, and lost-ack reconciliation."""
+        active_claim_store = claim_store if claim_store is not None else self._claim_store
+        if persist_fn is None and active_claim_store is None:
+            return ProtectedWriteOutcome(
+                committed=False,
+                reconciled=False,
+                reason_code="persistence_required",
+                next_step=(
+                    "Protected writes require durable persistence (persist_fn or DurableWriteClaimStore) "
+                    "before invoking the target writer."
+                ),
+            )
+
+        raw_key = idempotency_key if idempotency_key is not None else state.pending_write_idempotency_key
+        key = raw_key.strip() if isinstance(raw_key, str) else ""
+        if not key:
+            return ProtectedWriteOutcome(
+                committed=False,
+                reconciled=False,
+                reason_code="idempotency_key_required",
+                next_step="Protected writes require a non-empty durable idempotency_key.",
+            )
+
         pipeline_id = policy.pipeline_id or state.pipeline_id or ""
+        claim_owner = owner_id or f"worker_{uuid.uuid4().hex[:12]}"
         lock = self._get_write_lock(pipeline_id, task_id, key)
 
         def _persist() -> None:
             if persist_fn is not None:
                 persist_fn(state)
 
-        with lock:
-            if key in state.completed_write_keys:
+        def _replay_completed(replayed_key: str, *, new_rev: str | int | None = None) -> ProtectedWriteOutcome:
+            if replayed_key not in state.completed_write_keys:
+                state.completed_write_keys.append(replayed_key)
+            other_in_flight = (
+                active_claim_store.find_other_in_flight(pipeline_id, task_id, exclude_key=replayed_key)
+                if active_claim_store is not None
+                else None
+            )
+            has_other_pending = (
+                (state.pending_write_idempotency_key is not None and state.pending_write_idempotency_key != replayed_key)
+                or other_in_flight is not None
+            )
+            if not has_other_pending:
                 state.pending_write_idempotency_key = None
                 state.ambiguous_write = False
-                state.add_audit_event(stage="write", outcome="deduped", reason_code="idempotent_replay")
+            elif other_in_flight is not None:
+                state.pending_write_idempotency_key = str(other_in_flight["idempotency_key"])
+                state.ambiguous_write = True
+            state.add_audit_event(stage="write", outcome="deduped", reason_code="idempotent_replay")
+            _persist()
+            return ProtectedWriteOutcome(
+                committed=True,
+                reconciled=True,
+                reason_code="idempotent_replay",
+                idempotency_key=replayed_key,
+                new_target_revision=new_rev,
+                ambiguous=state.ambiguous_write,
+            )
+
+        def _reconcile_pending(pending_key: str) -> ProtectedWriteOutcome:
+            if reconcile_fn is None:
+                state.pending_write_idempotency_key = pending_key
+                state.ambiguous_write = True
+                state.last_check_status = "PAUSED"
+                state.pause_reason = "ambiguous_write_reconciliation_required"
+                state.next_step = "Reconcile pending idempotency key against the target before retrying."
+                _persist()
+                return ProtectedWriteOutcome(
+                    committed=False,
+                    reconciled=False,
+                    reason_code="ambiguous_write_reconciliation_required",
+                    next_step=state.next_step,
+                    idempotency_key=pending_key,
+                    ambiguous=True,
+                )
+            try:
+                rec = reconcile_fn(pending_key)
+            except Exception:
+                state.pending_write_idempotency_key = pending_key
+                state.ambiguous_write = True
+                state.last_check_status = "PAUSED"
+                state.pause_reason = "ambiguous_write_reconciliation_required"
+                state.next_step = "Reconciliation failed; keep paused until operator verifies target state."
+                state.add_audit_event(
+                    stage="reconcile",
+                    outcome="paused",
+                    reason_code="ambiguous_write_reconciliation_required",
+                )
+                _persist()
+                return ProtectedWriteOutcome(
+                    committed=False,
+                    reconciled=False,
+                    reason_code="ambiguous_write_reconciliation_required",
+                    next_step=state.next_step,
+                    idempotency_key=pending_key,
+                    ambiguous=True,
+                )
+            if isinstance(rec, Mapping) and rec.get("applied") is True:
+                if active_claim_store is not None:
+                    active_claim_store.mark_committed(
+                        pipeline_id, task_id, pending_key, new_target_revision=rec.get("revision")
+                    )
+                if pending_key not in state.completed_write_keys:
+                    state.completed_write_keys.append(pending_key)
+                if state.pending_write_idempotency_key in (None, pending_key):
+                    state.pending_write_idempotency_key = None
+                    state.ambiguous_write = False
+                state.add_audit_event(stage="reconcile", outcome="applied", reason_code="reconciled_committed")
                 _persist()
                 return ProtectedWriteOutcome(
                     committed=True,
                     reconciled=True,
-                    reason_code="idempotent_replay",
-                    idempotency_key=key,
+                    reason_code="reconciled_committed",
+                    idempotency_key=pending_key,
+                    new_target_revision=rec.get("revision"),
+                    ambiguous=state.ambiguous_write,
                 )
+            if isinstance(rec, Mapping) and rec.get("applied") is False:
+                if active_claim_store is not None:
+                    active_claim_store.mark_absent(pipeline_id, task_id, pending_key)
+                if state.pending_write_idempotency_key in (None, pending_key):
+                    state.pending_write_idempotency_key = None
+                    state.ambiguous_write = False
+                state.add_audit_event(stage="reconcile", outcome="absent", reason_code="reconciled_not_applied")
+                _persist()
+                return ProtectedWriteOutcome(
+                    committed=False,
+                    reconciled=True,
+                    reason_code="reconciled_not_applied",
+                    next_step="Confirmed write did not apply; safe to re-check evidence and retry.",
+                    idempotency_key=pending_key,
+                    ambiguous=state.ambiguous_write,
+                )
+            state.pending_write_idempotency_key = pending_key
+            state.ambiguous_write = True
+            state.last_check_status = "PAUSED"
+            state.pause_reason = "ambiguous_write_reconciliation_required"
+            state.next_step = "Reconciliation inconclusive; keep paused until operator verifies target state."
+            _persist()
+            return ProtectedWriteOutcome(
+                committed=False,
+                reconciled=False,
+                reason_code="ambiguous_write_reconciliation_required",
+                next_step=state.next_step,
+                idempotency_key=pending_key,
+                ambiguous=True,
+            )
 
-            if state.ambiguous_write:
-                pending_key = state.pending_write_idempotency_key or key
-                if reconcile_fn is None:
+        with lock:
+            # 1. Completed replay never clears a different unresolved operation.
+            if key in state.completed_write_keys:
+                return _replay_completed(key)
+
+            # 2. Check durable claim store for completed replay or another in-flight key.
+            if active_claim_store is not None:
+                existing_claim = active_claim_store.get(pipeline_id, task_id, key)
+                if existing_claim is not None and existing_claim["status"] == "committed":
+                    return _replay_completed(key, new_rev=existing_claim.get("new_target_revision"))
+                other_claim = active_claim_store.find_other_in_flight(pipeline_id, task_id, exclude_key=key)
+                if other_claim is not None:
+                    other_key = str(other_claim["idempotency_key"])
+                    state.pending_write_idempotency_key = other_key
+                    state.ambiguous_write = True
+                    state.last_check_status = "PAUSED"
+                    state.pause_reason = "ambiguous_write_reconciliation_required"
+                    state.next_step = "Another write operation is unresolved; reconcile it before retrying."
+                    state.add_audit_event(
+                        stage="write",
+                        outcome="paused",
+                        reason_code="ambiguous_write_reconciliation_required",
+                    )
+                    _persist()
                     return ProtectedWriteOutcome(
                         committed=False,
                         reconciled=False,
                         reason_code="ambiguous_write_reconciliation_required",
-                        next_step="Reconcile pending idempotency key against the target before retrying.",
-                        idempotency_key=pending_key,
+                        next_step=state.next_step,
+                        idempotency_key=other_key,
                         ambiguous=True,
                     )
-                try:
-                    rec = reconcile_fn(pending_key)
-                except Exception:
+                if existing_claim is not None and existing_claim["status"] == "in_flight":
+                    return _reconcile_pending(key)
+
+            # 3. Refuse unrelated retries while another pending operation is ambiguous.
+            if state.ambiguous_write:
+                pending_key = state.pending_write_idempotency_key or key
+                if pending_key != key:
                     state.last_check_status = "PAUSED"
                     state.pause_reason = "ambiguous_write_reconciliation_required"
-                    state.next_step = "Reconciliation failed; keep paused until operator verifies target state."
+                    state.next_step = "Another write operation is unresolved; reconcile it before retrying."
                     state.add_audit_event(
-                        stage="reconcile",
+                        stage="write",
                         outcome="paused",
                         reason_code="ambiguous_write_reconciliation_required",
                     )
@@ -899,41 +1315,9 @@ class ProtectedExecutionGate:
                         idempotency_key=pending_key,
                         ambiguous=True,
                     )
-                if isinstance(rec, Mapping) and rec.get("applied") is True:
-                    state.ambiguous_write = False
-                    if pending_key not in state.completed_write_keys:
-                        state.completed_write_keys.append(pending_key)
-                    state.pending_write_idempotency_key = None
-                    state.add_audit_event(stage="reconcile", outcome="applied", reason_code="reconciled_committed")
-                    _persist()
-                    return ProtectedWriteOutcome(
-                        committed=True,
-                        reconciled=True,
-                        reason_code="reconciled_committed",
-                        idempotency_key=pending_key,
-                        new_target_revision=rec.get("revision"),
-                    )
-                if isinstance(rec, Mapping) and rec.get("applied") is False:
-                    state.ambiguous_write = False
-                    state.pending_write_idempotency_key = None
-                    state.add_audit_event(stage="reconcile", outcome="absent", reason_code="reconciled_not_applied")
-                    _persist()
-                    return ProtectedWriteOutcome(
-                        committed=False,
-                        reconciled=True,
-                        reason_code="reconciled_not_applied",
-                        next_step="Confirmed write did not apply; safe to re-check evidence and retry.",
-                        idempotency_key=key,
-                    )
-                return ProtectedWriteOutcome(
-                    committed=False,
-                    reconciled=False,
-                    reason_code="ambiguous_write_reconciliation_required",
-                    next_step="Reconciliation inconclusive; keep paused until operator verifies target state.",
-                    idempotency_key=pending_key,
-                    ambiguous=True,
-                )
+                return _reconcile_pending(pending_key)
 
+            # 4. Recheck evidence, approval revision, CAS capability, and concrete target revision.
             verdict = self.evaluate_before_write(
                 policy,
                 state,
@@ -942,6 +1326,7 @@ class ProtectedExecutionGate:
                 planned_target_revision=expected_target_revision,
                 approval_revision=approval_revision,
                 idempotency_key=key,
+                require_idempotency_key=True,
                 principal=principal,
             )
             if not verdict.allowed:
@@ -954,9 +1339,43 @@ class ProtectedExecutionGate:
                     idempotency_key=key,
                 )
 
-            # Persist the pending idempotency key durably BEFORE invoking write_fn so a
-            # crash mid-write still leaves the key needed for reconciliation on restart.
+            # 5. Atomically acquire shared durable claim before invoking write_fn.
+            if active_claim_store is not None:
+                claim_status, claim_row = active_claim_store.acquire(
+                    pipeline_id,
+                    task_id,
+                    key,
+                    owner_id=claim_owner,
+                    expected_target_revision=expected_target_revision,
+                )
+                if claim_status == "committed":
+                    return _replay_completed(
+                        key,
+                        new_rev=claim_row.get("new_target_revision") if claim_row else None,
+                    )
+                if claim_status == "blocked_other_in_flight":
+                    other_key = str(claim_row["idempotency_key"]) if claim_row else key
+                    state.pending_write_idempotency_key = other_key
+                    state.ambiguous_write = True
+                    state.last_check_status = "PAUSED"
+                    state.pause_reason = "ambiguous_write_reconciliation_required"
+                    state.next_step = "Another write operation is unresolved; reconcile it before retrying."
+                    _persist()
+                    return ProtectedWriteOutcome(
+                        committed=False,
+                        reconciled=False,
+                        reason_code="ambiguous_write_reconciliation_required",
+                        next_step=state.next_step,
+                        idempotency_key=other_key,
+                        ambiguous=True,
+                    )
+                if claim_status == "in_flight":
+                    return _reconcile_pending(key)
+
+            # 6. Persist BOTH the pending key AND ambiguous_write=True BEFORE calling write_fn
+            #    so an abrupt exit mid-write forces reconciliation before any retry.
             state.pending_write_idempotency_key = key
+            state.ambiguous_write = True
             _persist()
 
             try:
@@ -983,8 +1402,11 @@ class ProtectedExecutionGate:
                 )
 
             if isinstance(result, Mapping) and result.get("conflict") is True:
+                if active_claim_store is not None:
+                    active_claim_store.mark_conflict(pipeline_id, task_id, key)
                 self._clear_approval(state)
                 state.pending_write_idempotency_key = None
+                state.ambiguous_write = False
                 state.last_check_status = "PAUSED"
                 state.pause_reason = "target_revision_conflict"
                 state.next_step = "Target revision changed after final read; refresh target state, replan, and re-approve."
@@ -999,6 +1421,10 @@ class ProtectedExecutionGate:
                 )
 
             if isinstance(result, Mapping) and result.get("committed") is True:
+                if active_claim_store is not None:
+                    active_claim_store.mark_committed(
+                        pipeline_id, task_id, key, new_target_revision=result.get("new_revision")
+                    )
                 if key not in state.completed_write_keys:
                     state.completed_write_keys.append(key)
                 state.pending_write_idempotency_key = None

@@ -282,7 +282,9 @@ def _dispatch_subtask(
             constraints={
                 "purpose": "child_task_execution",
                 "provider": provider,
-                "permission_mode": _permission_mode_for_service_dispatch(task, subtask),
+                "permission_mode": _permission_mode_for_service_dispatch(
+                    task, subtask, protected=is_protected_execution
+                ),
                 **(
                     {
                         "ncp_handoff_enabled": True,
@@ -518,8 +520,14 @@ _EXECUTOR_ROLES = {"pravaha", "samanvaya"}
 def _permission_mode_for_service_dispatch(
     task: Mapping[str, Any],
     subtask: Mapping[str, Any],
+    *,
+    protected: bool = False,
 ) -> str:
     """Derive provider permissions for service-triggered child-agent dispatch."""
+    if protected:
+        # Dispatch-time evidence checks cannot authorize later direct mutations.
+        return PermissionMode.READ_ONLY.value
+
     subtask_metadata = _mapping(subtask.get("metadata"))
     task_metadata = _mapping(task.get("metadata"))
 

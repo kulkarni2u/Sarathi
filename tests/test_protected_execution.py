@@ -386,7 +386,8 @@ capabilities = ["verify"]
 
 
 def test_phase4_shared_end_to_end_scenario(tmp_path, monkeypatch, caplog):
-    pytest.importorskip("ncp")
+    from src.protected_execution import DurableWriteClaimStore
+
     caplog.set_level(logging.INFO, logger="sarathi.protected_execution")
 
     ncp_root = tmp_path / "ncp_proj"
@@ -402,7 +403,8 @@ def test_phase4_shared_end_to_end_scenario(tmp_path, monkeypatch, caplog):
         monkeypatch.setenv("NCP_TEST_AGENT_TOKEN", fx.agent_token)
         principal = PrincipalContext("agent", fx.agent_token)
         client = NCPKnowledgeClient(mode="mcp", endpoint=fx.endpoint, principal=principal, max_retries=0)
-        gate = ProtectedExecutionGate(client=client)
+        claim_store = DurableWriteClaimStore(tmp_path / "write_claims.db")
+        gate = ProtectedExecutionGate(client=client, claim_store=claim_store)
         policy = ProtectedExecutionPolicy.from_section(compile_policy_pack(str(policy_dir)).get("protected_execution"))
 
         # ── Step 1: Healthy control (reaches fake executor once; unprotected control exposes stale marker)
@@ -780,7 +782,7 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
         write_fn=_write, persist_fn=_persist,
     )
     assert out.committed is True
-    assert events[0] == ("persist", "idem-1", False)
+    assert events[0] == ("persist", "idem-1", True)
     assert events[1] == ("write", "idem-1", False)
 
     # 2. Caller approval_revision cannot override state.approval_revision
@@ -838,6 +840,7 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
         policy, s_rec, "t1",
         target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-rec",
         write_fn=_write,
+        persist_fn=_persist,
         reconcile_fn=lambda k: (_ for _ in ()).throw(RuntimeError("boom")),
     )
     assert out_exc.committed is False
@@ -854,6 +857,7 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
         policy, s_cf, "t1",
         target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-cf",
         write_fn=lambda rev, key: {"conflict": True, "current_revision": 9},
+        persist_fn=_persist,
     )
     assert out_cf.committed is False
     assert out_cf.reason_code == "target_revision_conflict"
@@ -861,6 +865,7 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
     assert s_cf.approved_by is None
     assert s_cf.approval_revision is None
     assert s_cf.pending_write_idempotency_key is None
+    assert s_cf.ambiguous_write is False
 
     # 7. applied=False with pending key clears ambiguity and allows retry on next call
     s_ap = build_initial_state(policy, "t1")
@@ -874,6 +879,7 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
         policy, s_ap, "t1",
         target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-ap",
         write_fn=lambda rev, key: {"committed": True, "new_revision": 2},
+        persist_fn=_persist,
         reconcile_fn=lambda k: {"applied": False},
     )
     assert out_ap.reconciled is True
@@ -893,6 +899,7 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
         policy, s_inc, "t1",
         target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-inc",
         write_fn=lambda rev, key: {"committed": True, "new_revision": 2},
+        persist_fn=_persist,
         reconcile_fn=lambda k: {"unknown": True},
     )
     assert out_inc.committed is False
@@ -1239,7 +1246,6 @@ def test_engine_persistence_restart_roundtrip_with_lost_ack_reconciliation(tmp_p
 
 
 def test_live_ncp_adapters_forward_pipeline_id_when_knowledge_enabled(tmp_path):
-    pytest.importorskip("ncp")
     from src.ncp_adapter import NCPContextAdapter, NCPContextTracker
     from src.ncp_adapter.outcome import NCPOutcomeLedger, NCPOutcomeReporter
     from src.ncp_adapter.persistence_adapter import NCPPersistenceAdapter
@@ -1325,5 +1331,363 @@ def test_live_ncp_adapters_forward_pipeline_id_when_knowledge_enabled(tmp_path):
         assert ok_summary["recorded"] is True, ok_summary
     finally:
         fx.close()
+
+
+# ── PR #22 Review Regression Tests ───────────────────────────────────────────
+
+def _mock_valid_client(revision: dict[str, int]) -> NCPKnowledgeClient:
+    import json as _json
+
+    def _post(url, headers=None, json=None, timeout=None):
+        if json["method"] == "tools/list":
+            return type("_R", (), {
+                "status_code": 200,
+                "json": lambda self: {"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+                    {"name": "ncp_knowledge_status", "inputSchema": {"type": "object", "properties": {"pipeline_id": {"type": "string"}, "task_id": {"type": "string"}}}},
+                    {"name": "ncp_knowledge_coverage", "inputSchema": {"type": "object", "properties": {"pipeline_id": {"type": "string"}, "requirements": {"type": "array"}}}},
+                ]}},
+            })()
+        name = json["params"]["name"]
+        rev = revision["value"]
+        task_id = json["params"]["arguments"].get("task_id", "t1")
+        payload = (
+            {
+                "available": True, "pipeline_id": "demo-kafka", "complete": True, "truncated": False,
+                "requires_revalidation": False,
+                "task": {"task_id": task_id, "status": "VALID", "registered": True, "revision": rev, "requires_revalidation": False},
+            }
+            if name == "ncp_knowledge_status"
+            else {
+                "available": True, "pipeline_id": "demo-kafka", "complete": True, "truncated": False, "assessed": True,
+                "counts": {"verified": 1, "contested": 0, "stale": 0, "unverified": 0, "missing": 0, "unknown": 0},
+                "requirements": [{"key": "partition_count", "scope_id": "demo-kafka", "status": "verified", "independent_count": 1}],
+            }
+        )
+        return type("_R", (), {
+            "status_code": 200,
+            "json": lambda self: {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": _json.dumps(payload)}]}},
+        })()
+
+    return NCPKnowledgeClient(
+        mode="mcp", endpoint="http://127.0.0.1:4242/mcp",
+        principal=PrincipalContext("agent", "tok"), max_retries=0, http_post=_post,
+    )
+
+
+def test_protected_service_dispatch_forces_read_only_even_for_executor_role():
+    from src.service.providers import _permission_mode_for_service_dispatch
+
+    task = {"id": "t1", "description": "modify config", "metadata": {"permission_mode": "full"}}
+    subtask = {"id": "s1", "metadata": {"role": "pravaha", "permission_mode": "read_write"}}
+    assert _permission_mode_for_service_dispatch(task, subtask, protected=False) == "read_write"
+    assert _permission_mode_for_service_dispatch(task, subtask, protected=True) == "read_only"
+
+
+def test_engine_dispatch_guard_blocks_read_write_without_controlled_writer_and_clamps_read_only(tmp_path):
+    policy_dir = tmp_path / "policy-pack"
+    _write_protected_policy(policy_dir, expected_revision=1)
+    rev = {"value": 1}
+    gate = ProtectedExecutionGate(client=_mock_valid_client(rev))
+    dispatcher = _CountingDispatcher()
+    engine = Engine(policy_pack_path=str(policy_dir), dispatcher=dispatcher, protected_gate=gate, ncp_enabled=False)
+    task = TaskContext(task_id="guard-rw-1", description="Scale", complexity=Complexity.LOW)
+    policy, state = engine._resolve_protected_execution(task)
+    engine._install_protected_dispatch_guard(task, policy, state)
+    try:
+        # 1. Direct read_write without controlled writer -> BLOCKED
+        r_rw = engine.dispatcher.dispatch(
+            DispatchRequest(
+                mode="execute", task_id="guard-rw-1", phase="Build", prompt="mutate directly",
+                constraints={"permission_mode": "read_write"},
+            )
+        )
+        assert r_rw.success is False
+        assert r_rw.error == "controlled_writer_required"
+        assert len(dispatcher.calls) == 0
+
+        # 2. Direct full without controlled writer -> BLOCKED
+        r_full = engine.dispatcher.dispatch(
+            DispatchRequest(
+                mode="execute", task_id="guard-rw-1", phase="Build", prompt="mutate directly",
+                constraints={"permission_mode": "full"},
+            )
+        )
+        assert r_full.success is False
+        assert r_full.error == "controlled_writer_required"
+        assert len(dispatcher.calls) == 0
+
+        # 3. Non-writer dispatch allowed but clamped to read_only
+        r_ro = engine.dispatcher.dispatch(
+            DispatchRequest(
+                mode="execute", task_id="guard-rw-1", phase="Build", prompt="inspect",
+                constraints={"provider": "local"},
+            )
+        )
+        assert r_ro.success is True
+        assert dispatcher.calls[-1].constraints["permission_mode"] == "read_only"
+
+        # 4. Controlled writer without concrete target revision or idempotency key -> BLOCKED
+        r_norev = engine.dispatcher.dispatch(
+            DispatchRequest(
+                mode="execute", task_id="guard-rw-1", phase="Build", prompt="write",
+                constraints={"controlled_writer": True, "target_supports_cas": True, "idempotency_key": "k1"},
+            )
+        )
+        assert r_norev.success is False
+        assert r_norev.error == "target_revision_required"
+
+        r_nokey = engine.dispatcher.dispatch(
+            DispatchRequest(
+                mode="execute", task_id="guard-rw-1", phase="Build", prompt="write",
+                constraints={"controlled_writer": True, "target_supports_cas": True, "expected_target_revision": 1},
+            )
+        )
+        assert r_nokey.success is False
+        assert r_nokey.error == "idempotency_key_required"
+    finally:
+        engine._clear_protected_dispatch_guard()
+
+
+def test_revision_change_after_dispatch_prevents_write(tmp_path):
+    from src.protected_execution import DurableWriteClaimStore
+
+    rev = {"value": 1}
+    gate = ProtectedExecutionGate(
+        client=_mock_valid_client(rev),
+        claim_store=DurableWriteClaimStore(tmp_path / "claims.db"),
+    )
+    policy = ProtectedExecutionPolicy.from_section({
+        "enabled": True, "mode": "protected", "pipeline_id": "demo-kafka",
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+    })
+    state = build_initial_state(policy, "t-rev-move")
+    state.approval_granted = True
+    state.approved_by = "reviewer"
+    state.approval_revision = 1
+    state.planned_contract_revision = 1
+
+    # Dispatch check passes at revision 1
+    assert gate.evaluate_before_dispatch(policy, state, "t-rev-move").allowed is True
+
+    # Contract revision advances after dispatch!
+    rev["value"] = 2
+    target = _FakeTarget(initial_revision=1)
+    out = gate.execute_protected_write(
+        policy, state, "t-rev-move",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-after-rev",
+        write_fn=lambda r, k: target.write(r, k, payload={"partition_count": 250}),
+    )
+    assert out.committed is False
+    assert out.reason_code in ("replan_required", "approval_revision_stale")
+    assert len(target.effects) == 0
+
+
+def test_execute_protected_write_requires_persistence():
+    rev = {"value": 1}
+    gate = ProtectedExecutionGate(client=_mock_valid_client(rev))
+    policy = ProtectedExecutionPolicy.from_section({
+        "enabled": True, "mode": "protected", "pipeline_id": "demo-kafka",
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+    })
+    state = build_initial_state(policy, "t-nopersist")
+    state.approval_granted = True
+    state.approved_by = "rev"
+    state.approval_revision = 1
+    state.planned_contract_revision = 1
+    target = _FakeTarget(initial_revision=1)
+    out = gate.execute_protected_write(
+        policy, state, "t-nopersist",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-np",
+        write_fn=lambda r, k: target.write(r, k, payload={"x": 1}),
+    )
+    assert out.committed is False
+    assert out.reason_code == "persistence_required"
+    assert len(target.effects) == 0
+
+
+def test_crash_exit_during_write_B_reconciles_before_retry_with_no_second_write(tmp_path):
+    from src.protected_execution import DurableWriteClaimStore
+
+    rev = {"value": 1}
+    db_path = tmp_path / "claims.db"
+    target = _FakeTarget(initial_revision=1)
+    persisted: dict[str, Any] = {}
+
+    policy = ProtectedExecutionPolicy.from_section({
+        "enabled": True, "mode": "protected", "pipeline_id": "demo-kafka",
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+    })
+    state1 = build_initial_state(policy, "t-crash-B")
+    state1.approval_granted = True
+    state1.approved_by = "rev"
+    state1.approval_revision = 1
+    state1.planned_contract_revision = 1
+
+    def _persist(s: ProtectedTaskState) -> None:
+        persisted["snapshot"] = s.to_dict()
+
+    def _crashing_write(expected_rev: Any, key: str) -> dict[str, Any]:
+        # Commit succeeds on target, then worker process exits abruptly before returning!
+        target.write(expected_rev, key, payload={"op": "B"})
+        raise SystemExit(137)
+
+    worker1 = ProtectedExecutionGate(client=_mock_valid_client(rev), claim_store=DurableWriteClaimStore(db_path))
+    with pytest.raises(SystemExit):
+        worker1.execute_protected_write(
+            policy, state1, "t-crash-B",
+            target_supports_cas=True, expected_target_revision=1, idempotency_key="B",
+            write_fn=_crashing_write,
+            persist_fn=_persist,
+        )
+
+    assert len(target.effects) == 1
+    assert persisted["snapshot"]["pending_write_idempotency_key"] == "B"
+    assert persisted["snapshot"]["ambiguous_write"] is True
+
+    # Reload in a brand-new worker and reconcile B BEFORE any retry -> NO second write!
+    state2 = ProtectedTaskState.from_dict(persisted["snapshot"])
+    worker2 = ProtectedExecutionGate(client=_mock_valid_client(rev), claim_store=DurableWriteClaimStore(db_path))
+    write_called = {"count": 0}
+
+    def _must_not_write(expected_rev: Any, key: str) -> dict[str, Any]:
+        write_called["count"] += 1
+        return target.write(expected_rev, key, payload={"op": "B"})
+
+    out = worker2.execute_protected_write(
+        policy, state2, "t-crash-B",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="B",
+        write_fn=_must_not_write,
+        reconcile_fn=target.reconcile,
+        persist_fn=_persist,
+    )
+    assert out.committed is True
+    assert out.reconciled is True
+    assert out.reason_code == "reconciled_committed"
+    assert write_called["count"] == 0
+    assert len(target.effects) == 1
+    assert "B" in state2.completed_write_keys
+    assert state2.ambiguous_write is False
+    assert state2.pending_write_idempotency_key is None
+
+
+def test_replay_completed_A_does_not_clear_unresolved_B(tmp_path):
+    from src.protected_execution import DurableWriteClaimStore
+
+    rev = {"value": 1}
+    claim_store = DurableWriteClaimStore(tmp_path / "claims.db")
+    gate = ProtectedExecutionGate(client=_mock_valid_client(rev), claim_store=claim_store)
+    policy = ProtectedExecutionPolicy.from_section({
+        "enabled": True, "mode": "protected", "pipeline_id": "demo-kafka",
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+    })
+    persisted: dict[str, Any] = {}
+    state = build_initial_state(policy, "t-ab")
+    state.completed_write_keys = ["A"]
+    state.pending_write_idempotency_key = "B"
+    state.ambiguous_write = True
+    state.approval_granted = True
+    state.approved_by = "rev"
+    state.approval_revision = 1
+    state.planned_contract_revision = 1
+    claim_store.acquire("demo-kafka", "t-ab", "B", owner_id="w1", expected_target_revision=1)
+
+    target = _FakeTarget(initial_revision=1)
+    # Replaying completed A returns idempotent_replay WITHOUT clearing B!
+    out_a = gate.execute_protected_write(
+        policy, state, "t-ab",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="A",
+        write_fn=lambda r, k: target.write(r, k, payload={"op": "A"}),
+        persist_fn=lambda s: persisted.__setitem__("s", s.to_dict()),
+    )
+    assert out_a.committed is True
+    assert out_a.reason_code == "idempotent_replay"
+    assert out_a.ambiguous is True
+    assert state.pending_write_idempotency_key == "B"
+    assert state.ambiguous_write is True
+    assert claim_store.get("demo-kafka", "t-ab", "B")["status"] == "in_flight"
+    assert len(target.effects) == 0
+
+    # Unrelated retry C is rejected while B remains unresolved!
+    out_c = gate.execute_protected_write(
+        policy, state, "t-ab",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="C",
+        write_fn=lambda r, k: target.write(r, k, payload={"op": "C"}),
+        persist_fn=lambda s: persisted.__setitem__("s", s.to_dict()),
+    )
+    assert out_c.committed is False
+    assert out_c.ambiguous is True
+    assert out_c.reason_code == "ambiguous_write_reconciliation_required"
+    assert out_c.idempotency_key == "B"
+    assert state.pending_write_idempotency_key == "B"
+    assert len(target.effects) == 0
+
+
+def test_two_independent_workers_racing_same_operation_produce_one_effect_including_lost_ack(tmp_path):
+    from src.protected_execution import DurableWriteClaimStore
+
+    rev = {"value": 1}
+    db_path = tmp_path / "shared_claims.db"
+    policy = ProtectedExecutionPolicy.from_section({
+        "enabled": True, "mode": "protected", "pipeline_id": "demo-kafka",
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+    })
+    target = _FakeTarget(initial_revision=1)
+    target.drop_next_ack = True
+
+    base_state = build_initial_state(policy, "t-race")
+    base_state.approval_granted = True
+    base_state.approved_by = "rev"
+    base_state.approval_revision = 1
+    base_state.planned_contract_revision = 1
+    snapshot = base_state.to_dict()
+
+    barrier = threading.Barrier(2)
+    results: list[Any] = []
+    lock = threading.Lock()
+
+    def _worker(name: str) -> None:
+        gate = ProtectedExecutionGate(
+            client=_mock_valid_client(rev),
+            claim_store=DurableWriteClaimStore(db_path),
+        )
+        st = ProtectedTaskState.from_dict(snapshot)
+        barrier.wait(timeout=5.0)
+        out = gate.execute_protected_write(
+            policy, st, "t-race",
+            target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-race-lost-ack",
+            owner_id=name,
+            write_fn=lambda r, k: target.write(r, k, payload={"partition_count": 500}),
+            reconcile_fn=target.reconcile,
+        )
+        with lock:
+            results.append(out)
+
+    t1 = threading.Thread(target=_worker, args=("worker-1",))
+    t2 = threading.Thread(target=_worker, args=("worker-2",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert len(results) == 2
+    assert len(target.effects) == 1
+
+    # Follow-up reconciliation converges to committed with zero second write
+    rec_gate = ProtectedExecutionGate(
+        client=_mock_valid_client(rev),
+        claim_store=DurableWriteClaimStore(db_path),
+    )
+    rec_state = ProtectedTaskState.from_dict(snapshot)
+    rec_out = rec_gate.execute_protected_write(
+        policy, rec_state, "t-race",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-race-lost-ack",
+        owner_id="worker-3",
+        write_fn=lambda r, k: target.write(r, k, payload={"partition_count": 500}),
+        reconcile_fn=target.reconcile,
+    )
+    assert rec_out.committed is True
+    assert rec_out.reconciled is True
+    assert len(target.effects) == 1
+
 
 

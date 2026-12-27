@@ -488,8 +488,8 @@ def test_phase4_shared_end_to_end_scenario(tmp_path, monkeypatch, caplog):
                     "status_code": 200,
                     "json": lambda self: (
                         {"jsonrpc": "2.0", "id": 1, "result": {"tools": [
-                            {"name": "ncp_knowledge_status", "inputSchema": {"type": "object", "properties": {"pipeline_id": {}}}},
-                            {"name": "ncp_knowledge_coverage", "inputSchema": {"type": "object", "properties": {"pipeline_id": {}, "requirements": {}}}},
+                            {"name": "ncp_knowledge_status", "inputSchema": {"type": "object", "properties": {"pipeline_id": {"type": "string"}, "task_id": {"type": "string"}}}},
+                            {"name": "ncp_knowledge_coverage", "inputSchema": {"type": "object", "properties": {"pipeline_id": {"type": "string"}, "requirements": {"type": "array"}}}},
                         ]}}
                         if json["method"] == "tools/list"
                         else {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": (
@@ -669,3 +669,571 @@ def test_phase4_shared_end_to_end_scenario(tmp_path, monkeypatch, caplog):
         assert fx.reviewer_token not in caplog.text
     finally:
         fx.close()
+
+
+# ── Nirnaya hardening tests ──────────────────────────────────────────────────
+
+def test_policy_unknown_mode_and_task_override_downgrade_fail_closed(tmp_path):
+    from src.protected_execution import validate_protected_execution_config
+
+    strict_policy = ProtectedExecutionPolicy.from_section({
+        "enabled": True,
+        "mode": "strict",
+        "pipeline_id": "demo-kafka",
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+    })
+    assert strict_policy.is_protected is True
+    assert "invalid_mode" in strict_policy.config_errors
+
+    downgrade_policy = ProtectedExecutionPolicy.from_section(
+        {
+            "enabled": True,
+            "mode": "protected",
+            "pipeline_id": "demo-kafka",
+            "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+            "tasks": {"t1": {"enabled": False, "mode": "advisory"}},
+        },
+        task_id="t1",
+    )
+    assert downgrade_policy.is_protected is True
+    assert "policy_downgrade_forbidden" in downgrade_policy.config_errors
+
+    bad_task_errors = validate_protected_execution_config({
+        "enabled": True,
+        "mode": "protected",
+        "pipeline_id": "demo-kafka",
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+        "tasks": {"t1": {"mode": "bogus", "requirements": []}},
+    })
+    assert any("invalid_mode" in e for e in bad_task_errors)
+
+
+def test_policy_validator_emits_drift_for_invalid_protected_execution(tmp_path):
+    from src.validate import PolicyValidator, ValidationStatus
+
+    policy_dir = tmp_path / "policy-pack"
+    _write_protected_policy(policy_dir, requirements_yaml="requirements: []")
+    validator = PolicyValidator(engine_path=str(tmp_path), policy_pack_path=str(policy_dir))
+    results = validator.validate()
+    pe_results = [r for r in results if r.required_input == "protected_execution"]
+    assert pe_results
+    assert pe_results[0].status == ValidationStatus.DRIFT
+
+
+def test_gate_write_persists_before_write_checks_revisions_and_clears_approval():
+    events: list[tuple[str, str | None, bool]] = []
+    valid_status = {
+        "available": True, "pipeline_id": "demo-kafka", "complete": True, "truncated": False,
+        "requires_revalidation": False,
+        "task": {"task_id": "t1", "status": "VALID", "registered": True, "revision": 2, "requires_revalidation": False},
+    }
+    valid_cov = {
+        "available": True, "pipeline_id": "demo-kafka", "complete": True, "truncated": False, "assessed": True,
+        "counts": {"verified": 1, "contested": 0, "stale": 0, "unverified": 0, "missing": 0, "unknown": 0},
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka", "status": "verified", "independent_count": 1}],
+    }
+    import json as _json
+
+    def _post(url, headers=None, json=None, timeout=None):
+        if json["method"] == "tools/list":
+            return type("_R", (), {
+                "status_code": 200,
+                "json": lambda self: {"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+                    {"name": "ncp_knowledge_status", "inputSchema": {"type": "object", "properties": {"pipeline_id": {"type": "string"}, "task_id": {"type": "string"}}}},
+                    {"name": "ncp_knowledge_coverage", "inputSchema": {"type": "object", "properties": {"pipeline_id": {"type": "string"}, "requirements": {"type": "array"}}}},
+                ]}},
+            })()
+        name = json["params"]["name"]
+        payload = valid_status if name == "ncp_knowledge_status" else valid_cov
+        return type("_R", (), {
+            "status_code": 200,
+            "json": lambda self: {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": _json.dumps(payload)}]}},
+        })()
+
+    client = NCPKnowledgeClient(
+        mode="mcp", endpoint="http://127.0.0.1:4242/mcp",
+        principal=PrincipalContext("agent", "tok"), max_retries=0, http_post=_post,
+    )
+    gate = ProtectedExecutionGate(client=client)
+    policy = ProtectedExecutionPolicy.from_section({
+        "enabled": True, "mode": "protected", "pipeline_id": "demo-kafka",
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+    })
+
+    # 1. persist_fn is invoked before write_fn with pending_write_idempotency_key set
+    state = build_initial_state(policy, "t1")
+    state.approval_granted = True
+    state.approved_by = "rev"
+    state.approval_revision = 2
+    state.planned_contract_revision = 2
+
+    def _persist(s: ProtectedTaskState) -> None:
+        events.append(("persist", s.pending_write_idempotency_key, s.ambiguous_write))
+
+    def _write(rev: Any, key: str) -> dict[str, Any]:
+        events.append(("write", key, False))
+        return {"committed": True, "new_revision": 2}
+
+    out = gate.execute_protected_write(
+        policy, state, "t1",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-1",
+        write_fn=_write, persist_fn=_persist,
+    )
+    assert out.committed is True
+    assert events[0] == ("persist", "idem-1", False)
+    assert events[1] == ("write", "idem-1", False)
+
+    # 2. Caller approval_revision cannot override state.approval_revision
+    s_mm = build_initial_state(policy, "t1")
+    s_mm.approval_granted = True
+    s_mm.approved_by = "rev"
+    s_mm.approval_revision = 1
+    s_mm.planned_contract_revision = 2
+    v_mm = gate.evaluate_before_write(
+        policy, s_mm, "t1",
+        target_supports_cas=True, planned_target_revision=1, idempotency_key="idem-mm",
+        approval_revision=2,
+    )
+    assert v_mm.allowed is False
+    assert v_mm.reason_code == "approval_revision_mismatch"
+
+    # 3. planned_contract_revision mismatch triggers replan_required
+    s_rp = build_initial_state(policy, "t1")
+    s_rp.approval_granted = True
+    s_rp.approved_by = "rev"
+    s_rp.approval_revision = 2
+    s_rp.planned_contract_revision = 1
+    v_rp = gate.evaluate_before_write(
+        policy, s_rp, "t1",
+        target_supports_cas=True, planned_target_revision=1, idempotency_key="idem-rp",
+    )
+    assert v_rp.allowed is False
+    assert v_rp.reason_code == "replan_required"
+
+    # 4. stale approval clears all approval fields
+    s_st = build_initial_state(policy, "t1")
+    s_st.approval_granted = True
+    s_st.approved_by = "rev"
+    s_st.approval_revision = 1
+    s_st.planned_contract_revision = 2
+    v_st = gate.evaluate_before_write(
+        policy, s_st, "t1",
+        target_supports_cas=True, planned_target_revision=1, idempotency_key="idem-st",
+    )
+    assert v_st.allowed is False
+    assert v_st.reason_code == "approval_revision_stale"
+    assert s_st.approval_granted is False
+    assert s_st.approved_by is None
+    assert s_st.approval_revision is None
+
+    # 5. reconcile_fn exception fails closed as ambiguous
+    s_rec = build_initial_state(policy, "t1")
+    s_rec.approval_granted = True
+    s_rec.approved_by = "rev"
+    s_rec.approval_revision = 2
+    s_rec.planned_contract_revision = 2
+    s_rec.pending_write_idempotency_key = "idem-rec"
+    s_rec.ambiguous_write = True
+    out_exc = gate.execute_protected_write(
+        policy, s_rec, "t1",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-rec",
+        write_fn=_write,
+        reconcile_fn=lambda k: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    assert out_exc.committed is False
+    assert out_exc.ambiguous is True
+    assert out_exc.reason_code == "ambiguous_write_reconciliation_required"
+
+    # 6. target_revision_conflict clears approval fields and pending key
+    s_cf = build_initial_state(policy, "t1")
+    s_cf.approval_granted = True
+    s_cf.approved_by = "rev"
+    s_cf.approval_revision = 2
+    s_cf.planned_contract_revision = 2
+    out_cf = gate.execute_protected_write(
+        policy, s_cf, "t1",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-cf",
+        write_fn=lambda rev, key: {"conflict": True, "current_revision": 9},
+    )
+    assert out_cf.committed is False
+    assert out_cf.reason_code == "target_revision_conflict"
+    assert s_cf.approval_granted is False
+    assert s_cf.approved_by is None
+    assert s_cf.approval_revision is None
+    assert s_cf.pending_write_idempotency_key is None
+
+    # 7. applied=False with pending key clears ambiguity and allows retry on next call
+    s_ap = build_initial_state(policy, "t1")
+    s_ap.approval_granted = True
+    s_ap.approved_by = "rev"
+    s_ap.approval_revision = 2
+    s_ap.planned_contract_revision = 2
+    s_ap.pending_write_idempotency_key = "idem-ap"
+    s_ap.ambiguous_write = True
+    out_ap = gate.execute_protected_write(
+        policy, s_ap, "t1",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-ap",
+        write_fn=lambda rev, key: {"committed": True, "new_revision": 2},
+        reconcile_fn=lambda k: {"applied": False},
+    )
+    assert out_ap.reconciled is True
+    assert out_ap.committed is False
+    assert out_ap.reason_code == "reconciled_not_applied"
+    assert s_ap.ambiguous_write is False
+
+    # 8. inconclusive reconciliation stays ambiguous
+    s_inc = build_initial_state(policy, "t1")
+    s_inc.approval_granted = True
+    s_inc.approved_by = "rev"
+    s_inc.approval_revision = 2
+    s_inc.planned_contract_revision = 2
+    s_inc.pending_write_idempotency_key = "idem-inc"
+    s_inc.ambiguous_write = True
+    out_inc = gate.execute_protected_write(
+        policy, s_inc, "t1",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-inc",
+        write_fn=lambda rev, key: {"committed": True, "new_revision": 2},
+        reconcile_fn=lambda k: {"unknown": True},
+    )
+    assert out_inc.committed is False
+    assert out_inc.ambiguous is True
+    assert out_inc.reason_code == "ambiguous_write_reconciliation_required"
+
+
+def test_engine_never_downgrades_persisted_protected_task_and_parse_error_fails_closed(tmp_path):
+    policy_dir = tmp_path / "policy-pack"
+    policy_dir.mkdir()
+    # Case 1: policy file removed/disabled after task entered protected mode
+    engine = Engine(policy_pack_path=str(policy_dir), dispatcher=_CountingDispatcher(), ncp_enabled=False)
+    task = TaskContext(task_id="persisted-p1", description="Protected", complexity=Complexity.LOW)
+    task.protected_state = {
+        "mode": "protected",
+        "pipeline_id": "demo-kafka",
+        "task_id": "persisted-p1",
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+    }
+    res = engine.run_task(task)
+    assert res.stop_reason == PAUSE_STOP_REASON
+    assert res.protected_state["pause_reason"] == "policy_missing_or_disabled"
+
+    # Case 2: YAML parse error in protected-execution.md fails closed
+    bad_dir = tmp_path / "bad-policy"
+    bad_dir.mkdir()
+    (bad_dir / "protected-execution.md").write_text("```yaml\nenabled: [unclosed\n```\n")
+    bad_engine = Engine(policy_pack_path=str(bad_dir), dispatcher=_CountingDispatcher(), ncp_enabled=False)
+    t2 = TaskContext(task_id="bad-yaml-1", description="Protected", complexity=Complexity.LOW)
+    res2 = bad_engine.run_task(t2)
+    assert res2.stop_reason == PAUSE_STOP_REASON
+    assert res2.protected_state["pause_reason"] == "policy_parse_error"
+
+
+def test_engine_record_protected_approval_refuses_ambiguous_and_wrong_revision(tmp_path):
+    policy_dir = tmp_path / "policy-pack"
+    _write_protected_policy(policy_dir, expected_revision=3)
+    engine = Engine(policy_pack_path=str(policy_dir), dispatcher=_CountingDispatcher(), ncp_enabled=False)
+    task = TaskContext(task_id="appr-1", description="Protected", complexity=Complexity.LOW)
+    task.protected_state = {
+        "mode": "protected", "pipeline_id": "demo-kafka", "task_id": "appr-1",
+        "ambiguous_write": True, "expected_contract_revision": 3,
+    }
+    with pytest.raises(ValueError, match="ambiguous"):
+        engine.record_protected_approval(task, approved_by="reviewer", contract_revision=3, approve=True)
+
+    task.protected_state["ambiguous_write"] = False
+    with pytest.raises(ValueError, match="does not match"):
+        engine.record_protected_approval(task, approved_by="reviewer", contract_revision=2, approve=True)
+
+    ok = engine.record_protected_approval(task, approved_by="reviewer", contract_revision=3, approve=True)
+    assert ok.protected_state["approval_granted"] is True
+    assert ok.protected_state["approval_revision"] == 3
+
+
+def test_engine_failover_and_run_task_short_circuit_on_protected_pause(tmp_path):
+    from src.engine import Phase, PhaseResult
+
+    policy_dir = tmp_path / "policy-pack"
+    policy_dir.mkdir()
+    dispatcher = _CountingDispatcher()
+    engine = Engine(policy_pack_path=str(policy_dir), dispatcher=dispatcher, ncp_enabled=False)
+    engine.dispatcher.pre_dispatch_check = lambda req: "contract_stale"
+    engine.dispatcher.fallback_agents = ["fallback"]
+
+    req = DispatchRequest(mode="execute", task_id="t1", phase="Build", prompt="do")
+    failover = engine.dispatcher._attempt_failover(req, DispatchResponse(success=False, error="boom"))
+    assert failover.success is False
+    assert failover.artifacts["stop_reason"] == PAUSE_STOP_REASON
+    assert failover.artifacts["failover_skipped"] == "protected_execution_paused"
+    assert len(dispatcher.calls) == 0
+
+    # run_task short-circuits before _maybe_gate_retry when phase returns PAUSE_STOP_REASON
+    retry_called = {"count": 0}
+    engine.dispatcher.pre_dispatch_check = None
+    orig_exec = engine._execute_phase_with_recovery
+    orig_retry = engine._maybe_gate_retry
+    engine._execute_phase_with_recovery = lambda t, p: [
+        PhaseResult(phase=p, outcome="escalate", artifacts={"stop_reason": PAUSE_STOP_REASON, "pause_execution": True})
+    ]
+    engine._maybe_gate_retry = lambda t, p, r: (retry_called.__setitem__("count", retry_called["count"] + 1) or r)
+    try:
+        t = TaskContext(task_id="short-circuit-1", description="Work", complexity=Complexity.LOW)
+        res = engine.run_task(t)
+        assert res.stop_reason == PAUSE_STOP_REASON
+        assert retry_called["count"] == 0
+    finally:
+        engine._execute_phase_with_recovery = orig_exec
+        engine._maybe_gate_retry = orig_retry
+
+
+def test_build_handler_and_graph_executor_pause_without_failing_node(tmp_path):
+    from src.engine import Phase
+    from src.phases.build import BuildHandler
+    from src.runtime.graph_executor import TaskGraphExecutor
+
+    graph_called = {"count": 0}
+
+    class _PausedDispatcher:
+        def dispatch(self, request):
+            return DispatchResponse(
+                success=False,
+                error="contract_stale",
+                artifacts={"stop_reason": PAUSE_STOP_REASON, "pause_execution": True},
+            )
+
+    class _FakeGraphExecutor:
+        ncp_context_adapter = None
+
+        def execute_some(self, *args, **kwargs):
+            graph_called["count"] += 1
+            raise AssertionError("graph_executor must not run when protected dispatch pauses")
+
+    handler = BuildHandler(
+        dispatcher=_PausedDispatcher(),
+        graph_executor=_FakeGraphExecutor(),
+        policy_pack=None,
+    )
+    from src.engine import PhaseResult
+
+    task = TaskContext(task_id="bh-1", description="Build", complexity=Complexity.LOW)
+    task.phase_results.append(
+        PhaseResult(
+            phase=Phase.PLAN,
+            outcome="pass",
+            artifacts={"implementation_plan": {"steps": ["step-1"]}},
+        )
+    )
+    res = handler.execute(task, Phase.BUILD)
+    assert res.outcome == "escalate"
+    assert res.artifacts["stop_reason"] == PAUSE_STOP_REASON
+    assert res.artifacts["pause_execution"] is True
+    assert graph_called["count"] == 0
+
+    # TaskGraphExecutor._apply_node_result leaves paused node intact (not failed)
+    exec_obj = TaskGraphExecutor(dispatcher=_PausedDispatcher())
+    graph = {"nodes": [{"id": "n1", "title": "Step 1", "status": "pending", "deps": []}], "edges": []}
+    ready = graph["nodes"][0]
+    updated, event, failed = exec_obj._apply_node_result(
+        graph,
+        ready,
+        {"success": False, "error": "contract_stale", "artifacts": {"stop_reason": PAUSE_STOP_REASON}},
+        fail_node_id=None,
+        fail_error=None,
+    )
+    assert failed is True
+    assert event.action == "paused"
+    assert updated["nodes"][0]["status"] == "pending"
+
+
+def test_service_dispatch_skips_direct_ncp_fetch_and_persists_protected_state(tmp_path, monkeypatch):
+    import src.service.providers as providers_mod
+    from src.ncp_adapter.persistence_adapter import NCPPersistenceAdapter
+
+    workspace_dir = tmp_path / "ws"
+    _write_protected_policy(workspace_dir / "policy-pack", endpoint="http://127.0.0.1:1/mcp")
+    (workspace_dir / ".ncp").mkdir(parents=True, exist_ok=True)
+    (workspace_dir / ".ncp" / "config.toml").write_text("[store]\ntype = 'sqlite'\n")
+    (workspace_dir / ".ncp" / "run.py").write_text("# stub\n")
+    monkeypatch.setenv("NCP_TEST_AGENT_TOKEN", "tok-fake")
+
+    fetch_calls = {"count": 0}
+    monkeypatch.setattr(
+        NCPPersistenceAdapter,
+        "_call_fetch",
+        lambda self, *a, **kw: (fetch_calls.__setitem__("count", fetch_calls["count"] + 1) or []),
+    )
+
+    db_path = tmp_path / "sarathi.db"
+    with connect(db_path) as conn:
+        run_migrations(conn)
+        storage = Storage(conn)
+        ws = storage.create_workspace(name="demo", root_path=str(workspace_dir))
+        task = storage.create_task(workspace_id=ws["id"], title="Scale kafka", status="in_progress")
+        subtask = storage.create_subtask(
+            workspace_id=ws["id"],
+            task_id=task["id"],
+            title="Apply change",
+            status="in_progress",
+            metadata={
+                "contract_task_id": "contract-42",
+                "protected_state": {
+                    "mode": "protected", "pipeline_id": "demo-kafka", "task_id": "contract-42",
+                    "ambiguous_write": True,
+                },
+            },
+        )
+        outcome = _dispatch_subtask(storage, subtask, {})
+        assert outcome["paused"] is True
+        assert outcome["reason_code"] == "ambiguous_write_reconciliation_required"
+        assert fetch_calls["count"] == 0
+        reloaded = storage.get_subtask(subtask["id"])
+        assert reloaded is not None
+        assert reloaded["metadata"]["protected_state"]["ambiguous_write"] is True
+        assert reloaded["metadata"]["protected_state"]["task_id"] == "contract-42"
+
+        # Removing policy-pack must NOT downgrade a persisted protected subtask
+        (workspace_dir / "policy-pack" / "protected-execution.md").unlink()
+        subtask2 = storage.update_subtask(subtask["id"], status="in_progress")
+        outcome2 = _dispatch_subtask(storage, subtask2, {})
+        assert outcome2["paused"] is True
+        assert outcome2["reason_code"] == "policy_missing_or_disabled"
+        reloaded2 = storage.get_subtask(subtask["id"])
+        assert reloaded2 is not None
+        assert reloaded2["metadata"]["protected_state"]["ambiguous_write"] is True
+        assert fetch_calls["count"] == 0
+
+
+def test_full_engine_apply_approval_routes_protected_pause(tmp_path, monkeypatch):
+    from src.engine import PersistenceManager
+    from src.service.full_engine import _apply_approval_in_child
+
+    workspace_dir = tmp_path / "ws"
+    _write_protected_policy(workspace_dir / "policy-pack", expected_revision=2)
+    monkeypatch.chdir(workspace_dir)
+    pm = PersistenceManager(str(workspace_dir / ".sarathi" / "tasks"))
+    ctx = TaskContext(task_id="fe-prot-1", description="Scale", complexity=Complexity.LOW)
+    ctx.stop_reason = PAUSE_STOP_REASON
+    ctx.protected_state = {
+        "mode": "protected", "pipeline_id": "demo-kafka", "task_id": "fe-prot-1",
+        "last_check_status": "PAUSED", "expected_contract_revision": 2,
+    }
+    pm.save_task(ctx)
+
+    db_path = tmp_path / "sarathi.db"
+    with connect(db_path) as conn:
+        run_migrations(conn)
+        storage = Storage(conn)
+        ws = storage.create_workspace(name="demo", root_path=str(workspace_dir))
+        task = storage.create_task(
+            workspace_id=ws["id"],
+            title="Scale",
+            status="waiting_human",
+            metadata={"execution_mode": "full_engine", "engine_task_id": "fe-prot-1", "policy_pack": str(workspace_dir / "policy-pack")},
+        )
+        reserved = storage.reserve_full_engine_approval(task["id"])
+        assert reserved is not None
+        res_tok = reserved["metadata"]["approval_reservation"]
+
+        # Missing contract_revision rejected with RuntimeError
+        with pytest.raises(RuntimeError, match="contract_revision"):
+            _apply_approval_in_child(storage, reserved, {"approved": True, "approved_by": "rev"}, reservation=res_tok)
+
+        # Valid contract_revision approves and requeues
+        updated = _apply_approval_in_child(
+            storage, reserved,
+            {"approved": True, "approved_by": "rev", "contract_revision": 2},
+            reservation=res_tok,
+        )
+        assert updated["status"] == "queued"
+        reloaded_ctx = pm.load_task("fe-prot-1")
+        assert reloaded_ctx is not None
+        assert reloaded_ctx.protected_state["approval_granted"] is True
+        assert reloaded_ctx.protected_state["approval_revision"] == 2
+        assert reloaded_ctx.stop_reason is None
+
+
+def test_engine_persistence_restart_roundtrip_with_lost_ack_reconciliation(tmp_path):
+    from src.engine import PersistenceManager
+
+    policy_dir = tmp_path / "policy-pack"
+    _write_protected_policy(policy_dir, expected_revision=1)
+    policy = ProtectedExecutionPolicy.from_section(compile_policy_pack(str(policy_dir)).get("protected_execution"))
+
+    pm = PersistenceManager(str(tmp_path / "tasks"))
+    t1 = TaskContext(task_id="restart-1", description="Scale", complexity=Complexity.LOW)
+    s1 = build_initial_state(policy, "restart-1")
+    s1.approval_granted = True
+    s1.approved_by = "reviewer"
+    s1.approval_revision = 1
+    s1.planned_contract_revision = 1
+    target = _FakeTarget(initial_revision=1)
+    target.drop_next_ack = True
+
+    import json as _json
+    def _post(url, headers=None, json=None, timeout=None):
+        if json["method"] == "tools/list":
+            return type("_R", (), {
+                "status_code": 200,
+                "json": lambda self: {"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+                    {"name": "ncp_knowledge_status", "inputSchema": {"type": "object", "properties": {"pipeline_id": {"type": "string"}, "task_id": {"type": "string"}}}},
+                    {"name": "ncp_knowledge_coverage", "inputSchema": {"type": "object", "properties": {"pipeline_id": {"type": "string"}, "requirements": {"type": "array"}}}},
+                ]}},
+            })()
+        payload = (
+            {"available": True, "pipeline_id": "demo-kafka", "complete": True, "truncated": False, "requires_revalidation": False,
+             "task": {"task_id": "restart-1", "status": "VALID", "registered": True, "revision": 1, "requires_revalidation": False}}
+            if json["params"]["name"] == "ncp_knowledge_status"
+            else {"available": True, "pipeline_id": "demo-kafka", "complete": True, "truncated": False, "assessed": True,
+                  "counts": {"verified": 1, "contested": 0, "stale": 0, "unverified": 0, "missing": 0, "unknown": 0},
+                  "requirements": [{"key": "partition_count", "scope_id": "demo-kafka", "status": "verified", "independent_count": 1}]}
+        )
+        return type("_R", (), {
+            "status_code": 200,
+            "json": lambda self: {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": _json.dumps(payload)}]}},
+        })()
+
+    gate = ProtectedExecutionGate(
+        client=NCPKnowledgeClient(
+            mode="mcp", endpoint="http://127.0.0.1:4242/mcp",
+            principal=PrincipalContext("agent", "tok"), max_retries=0, http_post=_post,
+        )
+    )
+
+    def _persist(st: ProtectedTaskState) -> None:
+        t1.protected_state = st.to_dict()
+        pm.save_task(t1)
+
+    lost = gate.execute_protected_write(
+        policy, s1, "restart-1",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-restart-1",
+        write_fn=lambda rev, key: target.write(rev, key, payload={"partition_count": 500}),
+        reconcile_fn=target.reconcile,
+        persist_fn=_persist,
+    )
+    assert lost.ambiguous is True
+    assert len(target.effects) == 1
+
+    # Simulate fresh process restart via PersistenceManager.load_task
+    loaded = pm.load_task("restart-1")
+    assert loaded is not None
+    assert loaded.protected_state["ambiguous_write"] is True
+    assert loaded.protected_state["pending_write_idempotency_key"] == "idem-restart-1"
+
+    # Engine.resume_task must pause while ambiguous_write is True
+    engine = Engine(policy_pack_path=str(policy_dir), dispatcher=_CountingDispatcher(), protected_gate=gate, ncp_enabled=False)
+    engine.persistence = pm
+    paused = engine.resume_task(loaded)
+    assert paused.stop_reason == PAUSE_STOP_REASON
+    assert paused.protected_state["pause_reason"] == "ambiguous_write_reconciliation_required"
+
+    # Reconciling resolves the write with zero duplicate effects
+    restarted_state = ProtectedTaskState.from_dict(loaded.protected_state)
+    rec = gate.execute_protected_write(
+        policy, restarted_state, "restart-1",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-restart-1",
+        write_fn=lambda rev, key: target.write(rev, key, payload={"partition_count": 500}),
+        reconcile_fn=target.reconcile,
+        persist_fn=_persist,
+    )
+    assert rec.committed is True
+    assert rec.reconciled is True
+    assert len(target.effects) == 1
+

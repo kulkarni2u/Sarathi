@@ -788,6 +788,23 @@ class _HarnessAwareDispatcher:
                 request,
                 constraints={**request.constraints, "provider": fallback_agent},
             )
+            if self.pre_dispatch_check is not None:
+                pause_reason = self.pre_dispatch_check(fallback_request)
+                if pause_reason:
+                    try:
+                        from .runtime import DispatchResponse
+                    except ImportError:
+                        from runtime import DispatchResponse  # type: ignore[no-redef]
+                    return DispatchResponse(
+                        success=False,
+                        error=pause_reason,
+                        artifacts={
+                            "pause_execution": True,
+                            "pause_reason": pause_reason,
+                            "stop_reason": PAUSE_STOP_REASON,
+                            "failover_skipped": "protected_execution_paused",
+                        },
+                    )
             attempted.append(fallback_agent)
             fallback_response = self._base.dispatch(fallback_request)
             self._track_session(fallback_response)
@@ -900,14 +917,27 @@ class Engine:
         if ncp_enabled:
             if not _ncp_explicit:
                 print("[ncp] NCP detected — using NCP adapters for context, memory, and cost tracking")
-            adapter_kwargs = {"mode": ncp_mode, "endpoint": ncp_endpoint}
+            adapter_kwargs: dict[str, Any] = {"mode": ncp_mode, "endpoint": ncp_endpoint}
             if self.ncp_run_path is not None:
                 adapter_kwargs["run_path"] = self.ncp_run_path
+            pe_init_policy = ProtectedExecutionPolicy.from_section(
+                self.compiled_policy.get("protected_execution")
+            )
+            self._ncp_principal_name: str | None = pe_init_policy.principal_name
+            if pe_init_policy.principal_token_env:
+                _tok = os.environ.get(pe_init_policy.principal_token_env, "").strip()
+                if _tok:
+                    adapter_kwargs["bearer_token"] = _tok
+                    adapter_kwargs["principal_name"] = pe_init_policy.principal_name or pe_init_policy.principal_token_env
+                    self._ncp_principal_name = adapter_kwargs["principal_name"]
             self.context_adapter = NCPContextAdapter(
                 **adapter_kwargs,
                 context_tracker=self.ncp_context_tracker,
             )
-            self.persistence = NCPPersistenceAdapter(**adapter_kwargs)
+            self.persistence = NCPPersistenceAdapter(
+                **adapter_kwargs,
+                context_tracker=self.ncp_context_tracker,
+            )
             self.artifact_store = NCPArtifactAdapter(**adapter_kwargs)
             self.whisper_router = NCPWhisperRouter(**adapter_kwargs) if ncp_router else None
             # One ledger shared by every adapter: LEARN credits the chunks this
@@ -936,6 +966,7 @@ class Engine:
                 gate_ratio=learn_policy.post_accept_gate_ratio,
             )
         else:
+            self._ncp_principal_name = None
             self.context_adapter = ContextCompiler()
             self.persistence = PersistenceManager()
             self.artifact_store = ArtifactStore()
@@ -1133,14 +1164,33 @@ class Engine:
         self, task: TaskContext
     ) -> tuple[ProtectedExecutionPolicy, ProtectedTaskState]:
         """Resolve trusted workspace protection policy and restore/init task state."""
-        policy = ProtectedExecutionPolicy.from_section(
-            getattr(self.policy_pack, "protected_execution", None),
-            task_id=task.task_id,
-        )
+        parse_errors = getattr(self.compiled_policy, "parse_errors", None) or {}
+        if "protected-execution.md" in parse_errors:
+            policy = ProtectedExecutionPolicy(
+                enabled=True,
+                mode="protected",
+                pipeline_id=task.pipeline_id,
+                config_errors=("policy_parse_error",),
+            )
+        else:
+            policy = ProtectedExecutionPolicy.from_section(
+                getattr(self.policy_pack, "protected_execution", None),
+                task_id=task.task_id,
+            )
+
         if task.protected_state:
             state = ProtectedTaskState.from_dict(task.protected_state)
-            # Trusted workspace policy always wins over persisted mode (never downgrade).
-            if policy.is_protected:
+            # Never downgrade a persisted protected task even if policy file disappears
+            # or is toggled off.
+            if state.mode == "protected" and not policy.is_protected:
+                policy = ProtectedExecutionPolicy(
+                    enabled=True,
+                    mode="protected",
+                    pipeline_id=state.pipeline_id,
+                    expected_contract_revision=state.expected_contract_revision,
+                    config_errors=("policy_missing_or_disabled",),
+                )
+            elif policy.is_protected:
                 state.mode = "protected"
                 state.pipeline_id = policy.pipeline_id or state.pipeline_id
                 state.task_id = task.task_id
@@ -1155,10 +1205,14 @@ class Engine:
         task.protected_state = state.to_dict()
         return policy, state
 
-    def _sync_protected_context_ids(self, state: ProtectedTaskState) -> None:
+    def _sync_protected_context_ids(self, state: ProtectedTaskState, *, principal: str | None = None) -> None:
         tracker = getattr(self, "ncp_context_tracker", None)
         if tracker is not None:
-            tracked = tracker.get_context_ids(pipeline_id=state.pipeline_id)
+            effective_principal = principal or getattr(self, "_ncp_principal_name", None)
+            tracked = tracker.get_context_ids(
+                principal=effective_principal,
+                pipeline_id=state.pipeline_id,
+            )
             if tracked:
                 state.record_context_ids(tracked)
 
@@ -1168,12 +1222,23 @@ class Engine:
         policy: ProtectedExecutionPolicy,
         state: ProtectedTaskState,
     ) -> None:
-        if not policy.is_protected or not hasattr(self.dispatcher, "pre_dispatch_check"):
+        if not (policy.is_protected or state.mode == "protected") or not hasattr(self.dispatcher, "pre_dispatch_check"):
             return
 
         def _guard(request: DispatchRequest) -> str | None:
-            verdict = self.protected_gate.evaluate_before_dispatch(policy, state, task.task_id)
-            self._sync_protected_context_ids(state)
+            constraints = request.constraints or {}
+            if constraints.get("protected_write"):
+                verdict = self.protected_gate.evaluate_before_write(
+                    policy,
+                    state,
+                    task.task_id,
+                    target_supports_cas=bool(constraints.get("target_supports_cas", False)),
+                    planned_target_revision=constraints.get("expected_target_revision"),
+                    idempotency_key=constraints.get("idempotency_key"),
+                )
+            else:
+                verdict = self.protected_gate.evaluate_before_dispatch(policy, state, task.task_id)
+            self._sync_protected_context_ids(state, principal=policy.principal_name)
             task.protected_state = state.to_dict()
             if not verdict.allowed:
                 task.stop_reason = PAUSE_STOP_REASON
@@ -1199,10 +1264,19 @@ class Engine:
         approve: bool = True,
     ) -> TaskContext:
         """Bind a human approval decision to a specific NCP contract revision."""
-        _, state = self._resolve_protected_execution(task)
+        policy, state = self._resolve_protected_execution(task)
+        if state.ambiguous_write:
+            raise ValueError(
+                f"Task {task.task_id} has an ambiguous write; reconcile before approving or resuming."
+            )
         if isinstance(contract_revision, bool) or not isinstance(contract_revision, int) or contract_revision < 1:
             raise ValueError("contract_revision must be a positive integer")
         if approve:
+            if policy.expected_contract_revision is not None and contract_revision != policy.expected_contract_revision:
+                raise ValueError(
+                    f"Approval contract_revision {contract_revision} does not match "
+                    f"policy expected_contract_revision {policy.expected_contract_revision}"
+                )
             state.approval_granted = True
             state.approved_by = approved_by
             state.approval_revision = contract_revision
@@ -1259,11 +1333,11 @@ class Engine:
 
         # Resolve protected vs advisory policy BEFORE routing.
         pe_policy, pe_state = self._resolve_protected_execution(task)
-        if pe_policy.is_protected:
+        if pe_policy.is_protected or pe_state.mode == "protected":
             verdict = self.protected_gate.evaluate_before_dispatch(
                 pe_policy, pe_state, task.task_id
             )
-            self._sync_protected_context_ids(pe_state)
+            self._sync_protected_context_ids(pe_state, principal=pe_policy.principal_name)
             task.protected_state = pe_state.to_dict()
             if not verdict.allowed:
                 task.stop_reason = PAUSE_STOP_REASON
@@ -1318,11 +1392,11 @@ class Engine:
                     self.persistence.save_task(task)
                     continue
 
-                if pe_policy.is_protected and phase != Phase.ROUTE:
+                if (pe_policy.is_protected or pe_state.mode == "protected") and phase != Phase.ROUTE:
                     verdict = self.protected_gate.evaluate_before_dispatch(
                         pe_policy, pe_state, task.task_id
                     )
-                    self._sync_protected_context_ids(pe_state)
+                    self._sync_protected_context_ids(pe_state, principal=pe_policy.principal_name)
                     task.protected_state = pe_state.to_dict()
                     if not verdict.allowed:
                         task.stop_reason = PAUSE_STOP_REASON
@@ -1331,6 +1405,18 @@ class Engine:
                         return task
 
                 phase_results = self._execute_phase_with_recovery(task, phase)
+                if task.stop_reason == PAUSE_STOP_REASON or (
+                    phase_results[-1].artifacts.get("stop_reason") == PAUSE_STOP_REASON
+                ):
+                    task.stop_reason = PAUSE_STOP_REASON
+                    for phase_result in phase_results:
+                        task.phase_results.append(phase_result)
+                        self._sync_task_state(task, phase_result)
+                    self._sync_protected_context_ids(pe_state, principal=pe_policy.principal_name)
+                    task.protected_state = pe_state.to_dict()
+                    self._log_phase(task, phase, "paused")
+                    self.persistence.save_task(task)
+                    return task
                 # Bounded gate retry for Brainstorm/Plan — runs at most once, advisory on double fail.
                 phase_results[-1] = self._maybe_gate_retry(task, phase, phase_results[-1])
                 for phase_result in phase_results:
@@ -1341,12 +1427,14 @@ class Engine:
                 task.budget_snapshot = budget.to_artifact()
 
                 if task.stop_reason == PAUSE_STOP_REASON:
+                    self._sync_protected_context_ids(pe_state, principal=pe_policy.principal_name)
+                    task.protected_state = pe_state.to_dict()
                     self._log_phase(task, phase, "paused")
                     self.persistence.save_task(task)
                     return task
 
                 # Trust gate handshake after ROUTE (advisory NCP mode only — protected tasks use ProtectedExecutionGate)
-                if phase == Phase.ROUTE and task.harness_config is not None and self.ncp_enabled and not pe_policy.is_protected:
+                if phase == Phase.ROUTE and task.harness_config is not None and self.ncp_enabled and not (pe_policy.is_protected or pe_state.mode == "protected"):
                     gate_action = self._run_trust_gate(task)
                     if gate_action == "ABORT_AND_ESCALATE":
                         self._log_phase(task, phase, "trust_gate_abort")
@@ -1413,7 +1501,7 @@ class Engine:
             self._sync_task_state(task, learn_result)
             task.current_phase = None
             self._log_phase(task, Phase.LEARN, "completed")
-            self._sync_protected_context_ids(pe_state)
+            self._sync_protected_context_ids(pe_state, principal=pe_policy.principal_name)
             task.protected_state = pe_state.to_dict()
             self.persistence.save_task(task)
         finally:
@@ -1455,11 +1543,11 @@ class Engine:
         # Phase 4B: reload protection state, refresh facts, and compare revisions
         # before advancing any resumed or restarted task.
         pe_policy, pe_state = self._resolve_protected_execution(task)
-        if pe_policy.is_protected:
+        if pe_policy.is_protected or pe_state.mode == "protected":
             verdict = self.protected_gate.evaluate_on_resume(
                 pe_policy, pe_state, task.task_id
             )
-            self._sync_protected_context_ids(pe_state)
+            self._sync_protected_context_ids(pe_state, principal=pe_policy.principal_name)
             task.protected_state = pe_state.to_dict()
             if not verdict.allowed:
                 task.stop_reason = PAUSE_STOP_REASON
@@ -1514,11 +1602,11 @@ class Engine:
                     self.persistence.save_task(task)
                     return task
 
-                if pe_policy.is_protected:
+                if pe_policy.is_protected or pe_state.mode == "protected":
                     verdict = self.protected_gate.evaluate_before_dispatch(
                         pe_policy, pe_state, task.task_id
                     )
-                    self._sync_protected_context_ids(pe_state)
+                    self._sync_protected_context_ids(pe_state, principal=pe_policy.principal_name)
                     task.protected_state = pe_state.to_dict()
                     if not verdict.allowed:
                         task.stop_reason = PAUSE_STOP_REASON
@@ -1527,6 +1615,18 @@ class Engine:
                         return task
 
                 phase_results = self._execute_phase_with_recovery(task, phase)
+                if task.stop_reason == PAUSE_STOP_REASON or (
+                    phase_results[-1].artifacts.get("stop_reason") == PAUSE_STOP_REASON
+                ):
+                    task.stop_reason = PAUSE_STOP_REASON
+                    for phase_result in phase_results:
+                        task.phase_results.append(phase_result)
+                        self._sync_task_state(task, phase_result)
+                    self._sync_protected_context_ids(pe_state, principal=pe_policy.principal_name)
+                    task.protected_state = pe_state.to_dict()
+                    self._log_phase(task, phase, "paused")
+                    self.persistence.save_task(task)
+                    return task
                 for phase_result in phase_results:
                     task.phase_results.append(phase_result)
                     self._sync_task_state(task, phase_result)
@@ -1555,7 +1655,7 @@ class Engine:
                 self._sync_task_state(task, learn_result)
                 task.current_phase = None
                 self._log_phase(task, Phase.LEARN, "completed")
-                self._sync_protected_context_ids(pe_state)
+                self._sync_protected_context_ids(pe_state, principal=pe_policy.principal_name)
                 task.protected_state = pe_state.to_dict()
                 self.persistence.save_task(task)
         finally:
@@ -1770,7 +1870,7 @@ class Engine:
             self._attach_agent_role(result)
             self._attach_gate_result(result)
             self._attach_artifact_refs(task, result)
-            self._log_phase_cost(result, phase)
+            self._log_phase_cost(result, phase, pipeline_id=task.pipeline_id)
             return result
         except Exception as e:
             logger.exception(
@@ -1839,11 +1939,14 @@ class Engine:
 
         return chosen
 
-    def _log_phase_cost(self, result: PhaseResult, phase: Phase) -> None:
+    def _log_phase_cost(
+        self, result: PhaseResult, phase: Phase, *, pipeline_id: str | None = None
+    ) -> None:
         """Log token usage from a phase result to NCP cost log."""
+        effective_pipeline_id = pipeline_id or f"sarathi.{phase.value}"
         usage = result.artifacts.get("dispatch_usage")
         if usage is not None and hasattr(self.persistence, "log_cost"):
-            self.persistence.log_cost(usage, pipeline_id=f"sarathi.{phase.value}")
+            self.persistence.log_cost(usage, pipeline_id=effective_pipeline_id)
 
         # Also extract usage from graph executor events (build phase)
         graph_exec = result.artifacts.get("task_graph_execution", {})
@@ -1856,7 +1959,7 @@ class Engine:
                         node_label = provider_result.get("title") or provider_result.get("objective", "graph-node")
                         self.persistence.log_cost(
                             node_usage,
-                            pipeline_id=f"sarathi.{phase.value}",
+                            pipeline_id=effective_pipeline_id,
                             agent_id=node_usage.get("provider_id", "graph_executor"),
                         )
 

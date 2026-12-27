@@ -241,6 +241,7 @@ class NCPContextAdapter(NCPTransportMixin):
         """Call NCP get_context via direct API or MCP."""
         import subprocess, sys
         self._last_context_id = None
+        self._last_pipeline_id = str(args.get("pipeline_id")) if args.get("pipeline_id") else None
         if self.mode == "direct":
             import json as _json
             result = subprocess.run(
@@ -337,9 +338,10 @@ class NCPContextAdapter(NCPTransportMixin):
         if self._last_context_id:
             compilation["ncp_context_id"] = self._last_context_id
         if self.context_tracker is not None:
+            effective_pipeline = conscious_section.get("pipeline_id") or getattr(self, "_last_pipeline_id", None)
             tracked = self.context_tracker.get_context_ids(
                 principal=self.principal_name,
-                pipeline_id=conscious_section.get("pipeline_id"),
+                pipeline_id=effective_pipeline,
             )
             if tracked:
                 compilation["ncp_context_ids"] = tracked

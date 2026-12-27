@@ -20,8 +20,11 @@ Design invariants:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -50,6 +53,14 @@ _REQUIRED_COVERAGE_COUNTS: tuple[str, ...] = (
     "missing",
     "unknown",
 )
+_SAFE_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+
+
+def _sanitize_code(raw: Any, fallback: str) -> str:
+    """Allowlist short lowercase snake_case codes so arbitrary text never leaks to logs."""
+    if isinstance(raw, str) and _SAFE_CODE_RE.fullmatch(raw):
+        return raw
+    return fallback
 
 
 class KnowledgeClientError(RuntimeError):
@@ -227,7 +238,20 @@ class NCPKnowledgeClient:
         self.backoff_seconds = max(0.0, min(float(backoff_seconds), 2.0))
         self._http_post = http_post
         self._sleep = sleep_fn
-        self._negotiated: ToolNegotiationResult | None = None
+        self._negotiate_lock = threading.Lock()
+        self._negotiated_by_principal: dict[tuple[str, str], ToolNegotiationResult] = {}
+
+    @staticmethod
+    def _principal_cache_key(principal: PrincipalContext) -> tuple[str, str]:
+        digest = hashlib.sha256(principal.bearer_token.encode("utf-8")).hexdigest()[:16]
+        return (principal.principal_name, digest)
+
+    def _invalidate_negotiation(self, principal: PrincipalContext | None = None) -> None:
+        with self._negotiate_lock:
+            if principal is None:
+                self._negotiated_by_principal.clear()
+            else:
+                self._negotiated_by_principal.pop(self._principal_cache_key(principal), None)
 
     def _require_supported_mode_and_principal(
         self, principal: PrincipalContext | None
@@ -425,11 +449,20 @@ class NCPKnowledgeClient:
     ) -> ToolNegotiationResult:
         """Negotiate ``tools/list`` and verify required knowledge tool schemas."""
         effective = self._require_supported_mode_and_principal(principal)
-        if self._negotiated is not None and not force:
-            return self._negotiated
+        cache_key = self._principal_cache_key(effective)
+        if not force:
+            with self._negotiate_lock:
+                cached = self._negotiated_by_principal.get(cache_key)
+            if cached is not None:
+                return cached
 
-        envelope, duration_ms = self._post_jsonrpc("tools/list", {}, principal=effective)
+        try:
+            envelope, duration_ms = self._post_jsonrpc("tools/list", {}, principal=effective)
+        except KnowledgeClientError:
+            self._invalidate_negotiation(effective)
+            raise
         if "error" in envelope:
+            self._invalidate_negotiation(effective)
             raise KnowledgeClientError(
                 "unsupported_tools",
                 "NCP server rejected tools/list; verify MCP endpoint and server version.",
@@ -437,6 +470,7 @@ class NCPKnowledgeClient:
         result = envelope.get("result")
         tools = result.get("tools") if isinstance(result, Mapping) else None
         if not isinstance(tools, list):
+            self._invalidate_negotiation(effective)
             raise KnowledgeClientError(
                 "malformed_response",
                 "NCP tools/list response is missing a tools array.",
@@ -449,21 +483,27 @@ class NCPKnowledgeClient:
 
         missing = REQUIRED_KNOWLEDGE_TOOLS - by_name.keys()
         if missing:
+            self._invalidate_negotiation(effective)
             raise KnowledgeClientError(
                 "unsupported_tools",
                 "Start NCP with [knowledge] enabled and tool profile 'standard' or 'full'.",
             )
 
         # Verify expected input schema shapes for required tools.
-        _verify_tool_schema(by_name["ncp_knowledge_status"], {"pipeline_id"})
-        _verify_tool_schema(by_name["ncp_knowledge_coverage"], {"pipeline_id", "requirements"})
+        try:
+            _verify_tool_schema(by_name["ncp_knowledge_status"], {"pipeline_id", "task_id"})
+            _verify_tool_schema(by_name["ncp_knowledge_coverage"], {"pipeline_id", "requirements"})
+        except KnowledgeClientError:
+            self._invalidate_negotiation(effective)
+            raise
 
         negotiated = ToolNegotiationResult(
             supported_tools=frozenset(by_name.keys()),
             debt_supported="ncp_knowledge_debt" in by_name,
             duration_ms=duration_ms,
         )
-        self._negotiated = negotiated
+        with self._negotiate_lock:
+            self._negotiated_by_principal[cache_key] = negotiated
         return negotiated
 
     def check_status(
@@ -506,6 +546,8 @@ class NCPKnowledgeClient:
             )
             payload = self._decode_tool_call_payload(envelope)
         except KnowledgeClientError as exc:
+            if exc.reason_code in ("principal_unauthorized", "access_denied", "unsupported_tools", "mcp_unavailable", "mcp_timeout"):
+                self._invalidate_negotiation(principal or self.principal)
             return StatusCheckResult(
                 ok=False,
                 reason_code=exc.reason_code,
@@ -560,7 +602,11 @@ class NCPKnowledgeClient:
                     next_step="Every coverage requirement must include a non-empty key.",
                 )
             entry = dict(req)
-            entry.setdefault("scope_id", pipeline_id)
+            raw_scope = entry.get("scope_id")
+            if not isinstance(raw_scope, str) or not raw_scope.strip():
+                entry["scope_id"] = pipeline_id
+            else:
+                entry["scope_id"] = raw_scope.strip()
             normalized_reqs.append(entry)
 
         try:
@@ -581,6 +627,8 @@ class NCPKnowledgeClient:
             )
             payload = self._decode_tool_call_payload(envelope)
         except KnowledgeClientError as exc:
+            if exc.reason_code in ("principal_unauthorized", "access_denied", "unsupported_tools", "mcp_unavailable", "mcp_timeout"):
+                self._invalidate_negotiation(principal or self.principal)
             return CoverageCheckResult(
                 ok=False,
                 reason_code=exc.reason_code,
@@ -633,7 +681,7 @@ class NCPKnowledgeClient:
 
         duration_ms = (time.monotonic() - start) * 1000.0
         if payload.get("available") is not True:
-            err_code = str(payload.get("error") or "debt_unavailable")
+            err_code = _sanitize_code(payload.get("error"), "debt_unavailable")
             return DebtDiagnosticResult(
                 available=False,
                 reason_code=err_code,
@@ -674,7 +722,7 @@ def _evaluate_status_payload(
     duration_ms: float,
 ) -> StatusCheckResult:
     if payload.get("available") is not True:
-        code = str(payload.get("error") or "knowledge_unavailable")
+        code = _sanitize_code(payload.get("error"), "knowledge_unavailable")
         return StatusCheckResult(
             ok=False,
             reason_code=code,
@@ -762,7 +810,8 @@ def _evaluate_status_payload(
         )
 
     registered = task_obj.get("registered") is True
-    task_status = task_obj.get("status") if isinstance(task_obj.get("status"), str) else None
+    raw_status = task_obj.get("status")
+    task_status = raw_status if isinstance(raw_status, str) and raw_status in ("VALID", "STALE", "UNKNOWN", "EXPIRED") else None
     raw_rev = task_obj.get("revision")
     revision = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
     warning_codes = _extract_warning_codes(task_obj.get("warnings"))
@@ -861,7 +910,7 @@ def _evaluate_coverage_payload(
     duration_ms: float,
 ) -> CoverageCheckResult:
     if payload.get("available") is not True:
-        code = str(payload.get("error") or "knowledge_unavailable")
+        code = _sanitize_code(payload.get("error"), "knowledge_unavailable")
         return CoverageCheckResult(
             ok=False,
             reason_code=code,
@@ -926,23 +975,72 @@ def _evaluate_coverage_payload(
             duration_ms=duration_ms,
             next_step="NCP coverage response is missing counts or requirements array.",
         )
-    counts = {key: _safe_int(raw_counts.get(key)) for key in _REQUIRED_COVERAGE_COUNTS}
+
+    # Every required count must be a non-negative integer (never bool, missing, or negative).
+    counts: dict[str, int] = {}
+    for key in _REQUIRED_COVERAGE_COUNTS:
+        val = raw_counts.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            return CoverageCheckResult(
+                ok=False,
+                reason_code="malformed_response",
+                pipeline_id=pipeline_id,
+                complete=True,
+                truncated=False,
+                assessed=True,
+                duration_ms=duration_ms,
+                next_step="NCP coverage counts contained missing, non-integer, or negative entries.",
+            )
+        counts[key] = val
+
     ratio = payload.get("coverage_ratio")
     coverage_ratio = float(ratio) if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) else None
 
     indexed: dict[tuple[str, str], Mapping[str, Any]] = {}
     for item in raw_items:
         if not isinstance(item, Mapping):
-            continue
+            return CoverageCheckResult(
+                ok=False,
+                reason_code="malformed_response",
+                pipeline_id=pipeline_id,
+                complete=True,
+                truncated=False,
+                assessed=True,
+                duration_ms=duration_ms,
+                next_step="NCP coverage requirements contained a non-object entry.",
+            )
         scope_id = item.get("scope_id")
-        key = item.get("key")
-        if isinstance(scope_id, str) and isinstance(key, str):
-            indexed[(scope_id, key)] = item
+        item_key = item.get("key")
+        if not isinstance(scope_id, str) or not scope_id or not isinstance(item_key, str) or not item_key:
+            return CoverageCheckResult(
+                ok=False,
+                reason_code="malformed_response",
+                pipeline_id=pipeline_id,
+                complete=True,
+                truncated=False,
+                assessed=True,
+                duration_ms=duration_ms,
+                next_step="NCP coverage entry is missing scope_id or key.",
+            )
+        pair = (scope_id, item_key)
+        if pair in indexed:
+            return CoverageCheckResult(
+                ok=False,
+                reason_code="malformed_response",
+                pipeline_id=pipeline_id,
+                complete=True,
+                truncated=False,
+                assessed=True,
+                duration_ms=duration_ms,
+                next_step="NCP coverage response contained duplicate entries for the same scoped key.",
+            )
+        indexed[pair] = item
 
     failed_keys: list[str] = []
     failure_statuses: dict[str, str] = {}
     for req in requirements:
-        scope_id = str(req.get("scope_id") or pipeline_id)
+        raw_scope = req.get("scope_id")
+        scope_id = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else pipeline_id
         key = str(req["key"])
         scoped_label = f"{scope_id}:{key}"
         min_roots = _safe_int(req.get("min_roots", 1)) or 1
@@ -953,7 +1051,11 @@ def _evaluate_coverage_payload(
             failed_keys.append(scoped_label)
             failure_statuses[scoped_label] = "missing"
             continue
-        status = str(item.get("status") or "unknown").lower()
+        raw_item_status = item.get("status")
+        status = _sanitize_code(
+            raw_item_status.lower() if isinstance(raw_item_status, str) else None,
+            "unknown",
+        )
         independent = _safe_int(item.get("independent_count"))
         if status in _BAD_COVERAGE_STATUSES or (require_verified and status != "verified"):
             failed_keys.append(scoped_label)
@@ -974,7 +1076,7 @@ def _evaluate_coverage_payload(
             if failed_keys
             else str(bad_count_status)
         )
-        reason_code = f"coverage_{primary_status}"
+        reason_code = _sanitize_code(f"coverage_{primary_status}", "coverage_unknown")
         return CoverageCheckResult(
             ok=False,
             reason_code=reason_code,
@@ -1008,8 +1110,8 @@ def _extract_warning_codes(warnings: Any) -> tuple[str, ...]:
         return ()
     codes: list[str] = []
     for entry in warnings:
-        if isinstance(entry, Mapping) and isinstance(entry.get("code"), str):
-            codes.append(entry["code"])
+        if isinstance(entry, Mapping) and "code" in entry:
+            codes.append(_sanitize_code(entry.get("code"), "warning"))
     return tuple(codes)
 
 

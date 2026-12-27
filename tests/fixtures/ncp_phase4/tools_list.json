@@ -43,7 +43,10 @@
               "pipeline_id": {
                 "type": "string"
               },
-              "session_id": "sess_sanitized_001",
+              "session_id": {
+                "type": "string",
+                "description": "Optional fetch-session token"
+              },
               "stream": {
                 "type": "boolean",
                 "description": "Stream sections progressively (NDJSON over HTTP, notifications over stdio)."
@@ -128,7 +131,10 @@
               "calibration_id": {
                 "type": "string"
               },
-              "as_of": 1700000000.0
+              "as_of": {
+                "type": "string",
+                "description": "ISO-8601 timestamp or epoch seconds: bi-temporal view as of that time. Omit for the currently-valid view."
+              }
             },
             "required": [
               "agent_id",
@@ -421,7 +427,9 @@
               "pipeline_id": {
                 "type": "string"
               },
-              "turn_id": "turn_sanitized_001",
+              "turn_id": {
+                "type": "string"
+              },
               "result_summary": {
                 "type": "string"
               },
@@ -436,7 +444,10 @@
                 "type": "boolean",
                 "description": "Default false. true redacts secrets from result_summary, result_full and memory_chunks content before storing."
               },
-              "session_id": "sess_sanitized_001",
+              "session_id": {
+                "type": "string",
+                "description": "Optional; selects the session whose ncp_get_context ids are used."
+              },
               "model": {
                 "type": "string"
               },
@@ -544,13 +555,6 @@
                     "src"
                   ]
                 }
-              },
-              "context_ids": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                },
-                "description": "Required for the turn to be shown again: the context_id of every answer this turn uses (ncp_get_context, ncp_fetch, ncp_recall, ncp_lookup_memo), earlier ones that are still in your transcript included."
               }
             },
             "required": [
@@ -665,7 +669,10 @@
                 "type": "string",
                 "description": "Pipeline identifier to scope fetch budget"
               },
-              "session_id": "sess_sanitized_001",
+              "session_id": {
+                "type": "string",
+                "description": "Optional fetch-session token returned by ncp_get_context"
+              },
               "context_policy": {
                 "type": "string"
               }
@@ -691,7 +698,10 @@
                 },
                 "description": "Credited chunk ids. Exclusive with turn_id."
               },
-              "turn_id": "turn_sanitized_001",
+              "turn_id": {
+                "type": "string",
+                "description": "Turn resolved to chunk_ids. Exclusive with chunk_ids."
+              },
               "decision_id": {
                 "type": "string",
                 "description": "Decision (dec_...) resolved."
@@ -713,10 +723,6 @@
               "ctx": {
                 "type": "object",
                 "description": "Optional: task, slot, model, benchmark, split, eval_source (self_report|verifier|human), output_tokens, input_tokens, turns"
-              },
-              "pipeline_id": {
-                "type": "string",
-                "description": "Required: the pipeline of the chunks."
               }
             }
           }
@@ -806,8 +812,7 @@
                   "module"
                 ],
                 "description": "Optional shape of code in result_summary; it must parse as Python and contain a matching top-level def/class, else the memo is rejected (structural check only)."
-              },
-              "turn_id": "turn_sanitized_001"
+              }
             },
             "required": [
               "task",
@@ -846,10 +851,6 @@
               "outcome": {
                 "type": "number",
                 "description": "Outcome score (default 1.0 = confirmed good)."
-              },
-              "version": {
-                "type": "string",
-                "description": "Required: the version that ncp_record_memo or ncp_lookup_memo returned with the answer you checked. Another answer is not verified."
               }
             }
           }

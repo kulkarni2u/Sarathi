@@ -512,10 +512,21 @@ class TaskGraphExecutor:
     ) -> tuple[dict, GraphExecutionEvent, bool]:
         """Apply one node's execution result to the graph. Returns (graph, event, failed)."""
         node_id = ready["id"]
-        provider_failed = provider_result is not None and not provider_result.get("success", False)
+        pr_artifacts = (provider_result or {}).get("artifacts") if isinstance(provider_result, dict) else None
+        is_protected_pause = isinstance(pr_artifacts, dict) and (
+            pr_artifacts.get("stop_reason") == "protected_execution_paused"
+            or pr_artifacts.get("pause_execution") is True
+        )
+        provider_failed = provider_result is not None and not provider_result.get("success", False) and not is_protected_pause
         injected_failure = fail_node_id is not None and node_id == fail_node_id
 
-        if provider_failed or injected_failure:
+        if is_protected_pause:
+            # Leave the node intact (not failed) so resuming re-runs it after recovery.
+            updated = current
+            action = "paused"
+            finished_key = "paused_at"
+            failed = True
+        elif provider_failed or injected_failure:
             error = (
                 (provider_result or {}).get("error") or "Provider-backed node execution failed"
                 if provider_failed

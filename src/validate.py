@@ -88,6 +88,17 @@ class PolicyValidator:
                 else:
                     results.append(ValidationResult(ValidationStatus.TODO, inp, phase, None, "Not provided"))
 
+        if "protected-execution.md" in semantic_issues:
+            results.append(
+                ValidationResult(
+                    ValidationStatus.DRIFT,
+                    "protected_execution",
+                    "ProtectedExecution",
+                    "protected-execution.md",
+                    semantic_issues["protected-execution.md"],
+                )
+            )
+
         return results
 
     def validate_all(self) -> dict[str, Any]:

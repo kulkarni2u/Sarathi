@@ -331,21 +331,48 @@ def _apply_approval_in_child(
     context = approval_engine.persistence.load_task(engine_task_id)
     if context is None:
         raise RuntimeError(f"Full-Engine task {task['id']} approval state is missing")
-    if not context.phase_results or not context.phase_results[-1].artifacts.get("pause_execution"):
-        raise RuntimeError(f"Full-Engine task {task['id']} is not awaiting approval")
-    last = context.phase_results[-1]
-    if not last.evidence.get("human_attention_required"):
-        raise RuntimeError(f"Full-Engine task {task['id']} is not awaiting approval")
-    context = approval_engine.record_approval(
-        context,
-        approved_by=str(approval.get("approved_by") or "service"),
-        approve=bool(approval["approved"]),
-        note=approval.get("note"),
+    from src.protected_execution import PAUSE_STOP_REASON
+
+    protected_state = context.protected_state if isinstance(context.protected_state, Mapping) else {}
+    is_protected_pause = (
+        context.stop_reason == PAUSE_STOP_REASON
+        or (
+            protected_state.get("mode") == "protected"
+            and protected_state.get("last_check_status") == "PAUSED"
+        )
     )
+    if is_protected_pause:
+        raw_revision = approval.get("contract_revision")
+        if isinstance(raw_revision, bool) or not isinstance(raw_revision, int) or raw_revision < 1:
+            raise RuntimeError(
+                f"Full-Engine protected approval for task {task['id']} requires positive integer contract_revision"
+            )
+        try:
+            context = approval_engine.record_protected_approval(
+                context,
+                approved_by=str(approval.get("approved_by") or "service"),
+                contract_revision=raw_revision,
+                approve=bool(approval["approved"]),
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+    else:
+        if not context.phase_results or not context.phase_results[-1].artifacts.get("pause_execution"):
+            raise RuntimeError(f"Full-Engine task {task['id']} is not awaiting approval")
+        last = context.phase_results[-1]
+        if not last.evidence.get("human_attention_required"):
+            raise RuntimeError(f"Full-Engine task {task['id']} is not awaiting approval")
+        context = approval_engine.record_approval(
+            context,
+            approved_by=str(approval.get("approved_by") or "service"),
+            approve=bool(approval["approved"]),
+            note=approval.get("note"),
+        )
     if approval["approved"]:
         metadata.pop("claimed_by", None)
         metadata.pop("claimed_at", None)
         metadata.pop("heartbeat_at", None)
+        metadata.pop("engine_stop_reason", None)
         next_status = "queued"
     else:
         metadata["engine_stop_reason"] = "rejected"

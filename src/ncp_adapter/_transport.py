@@ -238,6 +238,14 @@ class NCPTransportMixin:
                 }
                 if pipeline_id is not None:
                     post_turn_args["pipeline_id"] = pipeline_id
+                tracker = getattr(self, "context_tracker", None)
+                if tracker is not None:
+                    tracked_ids = tracker.get_context_ids(
+                        principal=getattr(self, "principal_name", None),
+                        pipeline_id=pipeline_id,
+                    )
+                    if tracked_ids:
+                        post_turn_args["context_ids"] = tracked_ids
                 payload = {
                     "jsonrpc": "2.0",
                     "method": "tools/call",
@@ -247,7 +255,12 @@ class NCPTransportMixin:
                     },
                     "id": 1,
                 }
-                resp = httpx.post(self.endpoint, json=payload, timeout=_TRANSPORT_TIMEOUT)
+                resp = httpx.post(
+                    self.endpoint,
+                    headers=self._auth_headers(),
+                    json=payload,
+                    timeout=_TRANSPORT_TIMEOUT,
+                )
                 resp.raise_for_status()
                 result = resp.json()
                 if "error" in result:
@@ -297,7 +310,12 @@ class NCPTransportMixin:
                     },
                     "id": 1,
                 }
-                resp = httpx.post(self.endpoint, json=payload, timeout=_TRANSPORT_TIMEOUT)
+                resp = httpx.post(
+                    self.endpoint,
+                    headers=self._auth_headers(),
+                    json=payload,
+                    timeout=_TRANSPORT_TIMEOUT,
+                )
                 resp.raise_for_status()
                 result = resp.json()
                 if "error" in result:
@@ -551,6 +569,7 @@ class NCPTransportMixin:
         try:
             resp = httpx.post(
                 self.endpoint,
+                headers=self._auth_headers(),
                 json={
                     "jsonrpc": "2.0",
                     "method": "tools/call",
@@ -631,7 +650,12 @@ class NCPTransportMixin:
                 "params": {"name": "ncp_record_outcome", "arguments": args},
                 "id": 1,
             }
-            resp = httpx.post(self.endpoint, json=payload, timeout=_TRANSPORT_TIMEOUT)
+            resp = httpx.post(
+                self.endpoint,
+                headers=self._auth_headers(),
+                json=payload,
+                timeout=_TRANSPORT_TIMEOUT,
+            )
             resp.raise_for_status()
             response = resp.json()
         except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException) as e:

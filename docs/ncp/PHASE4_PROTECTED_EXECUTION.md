@@ -88,3 +88,35 @@ To suspend protected work safely while preserving holds and audit state:
   retired chunk reports `status = "unknown"` (`missing_ancestry`). Keep
   hold-resolution evidence chunks on a distinct condition key and publish a
   fresh observation without retired `source_refs` when replanning.
+
+## 7. Security & fail-closed invariants enforced by Sarathi
+
+- `sarathi validate` (`PolicyValidator`) emits `DRIFT` for malformed,
+  unparseable, or semantically invalid `policy-pack/protected-execution.md`
+  files (including invalid entries inside `tasks:` overrides).
+- Unknown `mode` values fail closed as `protected` (`invalid_mode`), and
+  `tasks:` overrides cannot downgrade a workspace-wide protected policy
+  (`policy_downgrade_forbidden`).
+- Persisted protected tasks (`protected_state.mode == "protected"`) never
+  downgrade if `protected-execution.md` is removed, disabled, or fails to parse.
+- `NCPKnowledgeClient` caches `tools/list` negotiation per `(principal_name, token_sha256_prefix)`
+  and invalidates the cache on authorization, tool-schema, or transport errors.
+  External error, status, and warning strings are sanitized to `[a-z0-9_]{1,64}`.
+- `full_engine._apply_approval_in_child` routes `protected_execution_paused`
+  (or `mode == "protected"` with `last_check_status == "PAUSED"`) approvals
+  through `Engine.record_protected_approval(...)`, requiring a positive integer
+  `contract_revision` matching `expected_contract_revision` and refusing to
+  approve while `ambiguous_write` is `True`.
+- `providers._dispatch_subtask` compiles and validates `protected-execution.md`
+  before any NCP fetch, skips unauthenticated direct-mode NCP fetches for
+  protected subtasks, reloads persisted `protected_state` on retry/resume, and
+  persists updated `protected_state` on both pause and allow outcomes.
+- `ProtectedExecutionGate.execute_protected_write` persists
+  `pending_write_idempotency_key` before invoking `write_fn`, serializes
+  concurrent writes per `(pipeline_id, task_id, key)`, fails closed on
+  `reconcile_fn` errors, and clears all approval fields on stale/conflict
+  verdicts.
+- All MCP HTTP transport calls (`ncp_get_context`, `ncp_post_turn`,
+  `ncp_write_memory`, `ncp_emit_whisper`, `ncp_record_outcome`, `ncp_fetch`)
+  send bearer auth headers when configured, and cost `ncp_post_turn` calls
+  carry tracked `context_ids` for the task's `pipeline_id`.

@@ -16,6 +16,7 @@ policy (``policy-pack/protected-execution.md``). Protected tasks:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -164,23 +165,52 @@ class ProtectedExecutionPolicy:
         if not isinstance(section, Mapping) or not section:
             return cls()
 
+        errors: list[str] = []
+        base_mode_raw = section.get("mode")
+        base_enabled = bool(section.get("enabled", False))
+        base_mode_str = str(base_mode_raw).strip().lower() if base_mode_raw is not None else ""
+        if base_mode_raw is not None and base_mode_str not in ("advisory", "protected"):
+            errors.append("invalid_mode")
+            base_is_protected = True  # fail closed on mode typo
+        else:
+            base_is_protected = base_enabled or base_mode_str == "protected"
+
         # Optional per-task override ONLY inside trusted workspace policy.
         cfg: dict[str, Any] = dict(section)
         tasks_map = cfg.get("tasks")
-        if task_id and isinstance(tasks_map, Mapping) and isinstance(tasks_map.get(task_id), Mapping):
-            cfg.update(tasks_map[task_id])
+        if task_id and isinstance(tasks_map, Mapping) and task_id in tasks_map:
+            override = tasks_map.get(task_id)
+            if not isinstance(override, Mapping):
+                errors.append("invalid_task_override")
+            else:
+                cfg.update(override)
 
-        raw_mode = str(cfg.get("mode") or ("protected" if cfg.get("enabled") else "advisory")).strip().lower()
-        mode: Literal["advisory", "protected"] = "protected" if raw_mode == "protected" else "advisory"
-        enabled = bool(cfg.get("enabled", mode == "protected"))
-        if mode == "protected":
+        raw_mode_val = cfg.get("mode")
+        if raw_mode_val is not None:
+            raw_mode = str(raw_mode_val).strip().lower()
+            if raw_mode not in ("advisory", "protected"):
+                errors.append("invalid_mode")
+                mode: Literal["advisory", "protected"] = "protected"
+                enabled = True
+            else:
+                mode = "protected" if raw_mode == "protected" else "advisory"
+                enabled = bool(cfg.get("enabled", mode == "protected"))
+                if mode == "protected":
+                    enabled = True
+                elif enabled:
+                    mode = "protected"
+        else:
+            enabled = bool(cfg.get("enabled", False))
+            mode = "protected" if enabled else "advisory"
+
+        # Forbid per-task overrides from downgrading a workspace-wide protected policy.
+        if base_is_protected and (not enabled or mode != "protected"):
+            errors.append("policy_downgrade_forbidden")
             enabled = True
-        elif enabled:
             mode = "protected"
 
         pipeline_id = str(cfg.get("pipeline_id") or "").strip() or None
         raw_rev = cfg.get("expected_contract_revision")
-        errors: list[str] = []
         expected_rev: int | None = None
         if raw_rev is not None:
             if isinstance(raw_rev, bool) or not isinstance(raw_rev, int) or raw_rev < 1:
@@ -244,7 +274,7 @@ class ProtectedExecutionPolicy:
 
 
 def validate_protected_execution_config(config: Any) -> list[str]:
-    """Validate a ``protected_execution`` YAML section for ``src/policy/validator.py``."""
+    """Validate a ``protected_execution`` YAML section (including ``tasks:`` overrides)."""
     if config is None:
         return []
     if not isinstance(config, Mapping):
@@ -255,7 +285,20 @@ def validate_protected_execution_config(config: Any) -> list[str]:
         issues.append("missing_pipeline_id")
     if policy.is_protected and not policy.requirements and "empty_requirements" not in issues:
         issues.append("empty_requirements")
-    return issues
+    tasks_map = config.get("tasks")
+    if tasks_map is not None:
+        if not isinstance(tasks_map, Mapping):
+            issues.append("invalid_tasks_map")
+        else:
+            for tid, override in tasks_map.items():
+                if not isinstance(override, Mapping):
+                    issues.append(f"invalid_task_override:{tid}")
+                    continue
+                t_policy = ProtectedExecutionPolicy.from_section(config, task_id=str(tid))
+                for err in t_policy.validate_for_task(str(tid)):
+                    if err not in issues:
+                        issues.append(err)
+    return list(dict.fromkeys(issues))
 
 
 @dataclass
@@ -443,6 +486,36 @@ class ProtectedExecutionGate:
         self._client_factory = client_factory
         self._default_endpoint = default_endpoint
         self._default_mode = default_mode
+        self._write_locks_guard = threading.Lock()
+        self._write_locks: dict[tuple[str, str, str], threading.Lock] = {}
+
+    def _get_write_lock(self, pipeline_id: str, task_id: str, key: str) -> threading.Lock:
+        lock_key = (pipeline_id, task_id, key)
+        with self._write_locks_guard:
+            lock = self._write_locks.get(lock_key)
+            if lock is None:
+                lock = self._write_locks[lock_key] = threading.Lock()
+            return lock
+
+    @staticmethod
+    def _clear_approval(state: ProtectedTaskState) -> None:
+        state.approval_granted = False
+        state.approved_by = None
+        state.approval_revision = None
+
+    @staticmethod
+    def _should_clear_approval(reason_code: str) -> bool:
+        return reason_code in (
+            "revision_mismatch",
+            "contract_evidence_unavailable",
+            "contract_stale",
+            "contract_expired",
+            "revalidation_required",
+            "replan_required",
+            "approval_revision_stale",
+            "approval_revision_mismatch",
+            "target_revision_conflict",
+        ) or reason_code.startswith("coverage_")
 
     def _resolve_principal(
         self, policy: ProtectedExecutionPolicy, principal: PrincipalContext | None
@@ -479,6 +552,7 @@ class ProtectedExecutionGate:
         *,
         stage: str,
         principal: PrincipalContext | None = None,
+        force_negotiate: bool = False,
     ) -> CheckVerdict:
         start = time.monotonic()
         errors = policy.validate_for_task(task_id)
@@ -513,6 +587,20 @@ class ProtectedExecutionGate:
             )
             self._apply_verdict(state, verdict, stage=stage, principal=resolved_principal)
             return verdict
+
+        if force_negotiate:
+            try:
+                client.negotiate_tools(principal=resolved_principal, force=True)
+            except Exception as exc:
+                reason = getattr(exc, "reason_code", "unsupported_tools")
+                verdict = CheckVerdict(
+                    allowed=False,
+                    reason_code=reason,
+                    next_step=getattr(exc, "next_step", "Verify NCP server knowledge tools and retry."),
+                    duration_ms=(time.monotonic() - start) * 1000.0,
+                )
+                self._apply_verdict(state, verdict, stage=stage, principal=resolved_principal)
+                return verdict
 
         pipeline_id = policy.pipeline_id or state.pipeline_id or ""
         req_dicts = [req.to_dict() for req in policy.requirements]
@@ -611,18 +699,12 @@ class ProtectedExecutionGate:
             state.add_audit_event(stage="resume", outcome="advisory", reason_code="advisory_mode")
             return CheckVerdict(allowed=True, reason_code="advisory_mode")
 
-        verdict = self._evaluate_reports(policy, state, task_id, stage="resume", principal=principal)
+        verdict = self._evaluate_reports(
+            policy, state, task_id, stage="resume", principal=principal, force_negotiate=True
+        )
         if not verdict.allowed:
-            if verdict.reason_code in (
-                "revision_mismatch",
-                "contract_evidence_unavailable",
-                "contract_stale",
-                "contract_expired",
-                "revalidation_required",
-            ) or verdict.reason_code.startswith("coverage_"):
-                state.approval_granted = False
-                state.approved_by = None
-                state.approval_revision = None
+            if self._should_clear_approval(verdict.reason_code):
+                self._clear_approval(state)
             return verdict
 
         # If the task was planned against a different contract revision, require a new plan & approval.
@@ -631,9 +713,7 @@ class ProtectedExecutionGate:
             and state.planned_contract_revision is not None
             and verdict.observed_revision != state.planned_contract_revision
         ):
-            state.approval_granted = False
-            state.approved_by = None
-            state.approval_revision = None
+            self._clear_approval(state)
             replan = CheckVerdict(
                 allowed=False,
                 reason_code="replan_required",
@@ -680,11 +760,12 @@ class ProtectedExecutionGate:
 
         verdict = self._evaluate_reports(policy, state, task_id, stage="before_write", principal=principal)
         if not verdict.allowed:
+            if self._should_clear_approval(verdict.reason_code):
+                self._clear_approval(state)
             return verdict
 
-        effective_approval_rev = approval_revision if approval_revision is not None else state.approval_revision
         if policy.require_approval_for_replan:
-            if not state.approval_granted or effective_approval_rev is None:
+            if not state.approval_granted or state.approval_revision is None:
                 denied = CheckVerdict(
                     allowed=False,
                     reason_code="approval_required",
@@ -694,13 +775,46 @@ class ProtectedExecutionGate:
                 )
                 self._apply_verdict(state, denied, stage="before_write", principal=principal)
                 return denied
-            if verdict.observed_revision != effective_approval_rev:
-                state.approval_granted = False
+            # Never allow a caller-supplied approval_revision to override an older persisted approval.
+            if approval_revision is not None and approval_revision != state.approval_revision:
+                self._clear_approval(state)
+                denied = CheckVerdict(
+                    allowed=False,
+                    reason_code="approval_revision_mismatch",
+                    next_step=(
+                        f"Caller approval revision {approval_revision} does not match persisted "
+                        f"approval revision {state.approval_revision}; obtain fresh approval."
+                    ),
+                    duration_ms=verdict.duration_ms,
+                    observed_revision=verdict.observed_revision,
+                )
+                self._apply_verdict(state, denied, stage="before_write", principal=principal)
+                return denied
+            if (
+                state.planned_contract_revision is not None
+                and verdict.observed_revision != state.planned_contract_revision
+            ):
+                self._clear_approval(state)
+                denied = CheckVerdict(
+                    allowed=False,
+                    reason_code="replan_required",
+                    next_step=(
+                        f"Planned revision {state.planned_contract_revision} differs from "
+                        f"observed revision {verdict.observed_revision}; replan and re-approve."
+                    ),
+                    duration_ms=verdict.duration_ms,
+                    observed_revision=verdict.observed_revision,
+                )
+                self._apply_verdict(state, denied, stage="before_write", principal=principal)
+                return denied
+            if verdict.observed_revision != state.approval_revision:
+                old_rev = state.approval_revision
+                self._clear_approval(state)
                 denied = CheckVerdict(
                     allowed=False,
                     reason_code="approval_revision_stale",
                     next_step=(
-                        f"Approval is for revision {effective_approval_rev}, "
+                        f"Approval is for revision {old_rev}, "
                         f"but observed revision is {verdict.observed_revision}; replan and re-approve."
                     ),
                     duration_ms=verdict.duration_ms,
@@ -727,96 +841,188 @@ class ProtectedExecutionGate:
         expected_target_revision: str | int,
         write_fn: Callable[[str | int, str], dict[str, Any]],
         reconcile_fn: Callable[[str], dict[str, Any]] | None = None,
+        persist_fn: Callable[[ProtectedTaskState], None] | None = None,
         approval_revision: int | None = None,
         idempotency_key: str | None = None,
         principal: PrincipalContext | None = None,
     ) -> ProtectedWriteOutcome:
         """Run a guarded write with CAS precondition, durable idempotency key, and lost-ack reconciliation."""
         key = idempotency_key or state.pending_write_idempotency_key or f"idem_{uuid.uuid4().hex}"
-        if key in state.completed_write_keys:
-            state.pending_write_idempotency_key = None
-            state.ambiguous_write = False
-            state.add_audit_event(stage="write", outcome="deduped", reason_code="idempotent_replay")
-            return ProtectedWriteOutcome(
-                committed=True,
-                reconciled=True,
-                reason_code="idempotent_replay",
-                idempotency_key=key,
-            )
+        pipeline_id = policy.pipeline_id or state.pipeline_id or ""
+        lock = self._get_write_lock(pipeline_id, task_id, key)
 
-        if state.ambiguous_write:
-            if reconcile_fn is None:
+        def _persist() -> None:
+            if persist_fn is not None:
+                persist_fn(state)
+
+        with lock:
+            if key in state.completed_write_keys:
+                state.pending_write_idempotency_key = None
+                state.ambiguous_write = False
+                state.add_audit_event(stage="write", outcome="deduped", reason_code="idempotent_replay")
+                _persist()
+                return ProtectedWriteOutcome(
+                    committed=True,
+                    reconciled=True,
+                    reason_code="idempotent_replay",
+                    idempotency_key=key,
+                )
+
+            if state.ambiguous_write:
+                pending_key = state.pending_write_idempotency_key or key
+                if reconcile_fn is None:
+                    return ProtectedWriteOutcome(
+                        committed=False,
+                        reconciled=False,
+                        reason_code="ambiguous_write_reconciliation_required",
+                        next_step="Reconcile pending idempotency key against the target before retrying.",
+                        idempotency_key=pending_key,
+                        ambiguous=True,
+                    )
+                try:
+                    rec = reconcile_fn(pending_key)
+                except Exception:
+                    state.last_check_status = "PAUSED"
+                    state.pause_reason = "ambiguous_write_reconciliation_required"
+                    state.next_step = "Reconciliation failed; keep paused until operator verifies target state."
+                    state.add_audit_event(
+                        stage="reconcile",
+                        outcome="paused",
+                        reason_code="ambiguous_write_reconciliation_required",
+                    )
+                    _persist()
+                    return ProtectedWriteOutcome(
+                        committed=False,
+                        reconciled=False,
+                        reason_code="ambiguous_write_reconciliation_required",
+                        next_step=state.next_step,
+                        idempotency_key=pending_key,
+                        ambiguous=True,
+                    )
+                if isinstance(rec, Mapping) and rec.get("applied") is True:
+                    state.ambiguous_write = False
+                    if pending_key not in state.completed_write_keys:
+                        state.completed_write_keys.append(pending_key)
+                    state.pending_write_idempotency_key = None
+                    state.add_audit_event(stage="reconcile", outcome="applied", reason_code="reconciled_committed")
+                    _persist()
+                    return ProtectedWriteOutcome(
+                        committed=True,
+                        reconciled=True,
+                        reason_code="reconciled_committed",
+                        idempotency_key=pending_key,
+                        new_target_revision=rec.get("revision"),
+                    )
+                if isinstance(rec, Mapping) and rec.get("applied") is False:
+                    state.ambiguous_write = False
+                    state.pending_write_idempotency_key = None
+                    state.add_audit_event(stage="reconcile", outcome="absent", reason_code="reconciled_not_applied")
+                    _persist()
+                    return ProtectedWriteOutcome(
+                        committed=False,
+                        reconciled=True,
+                        reason_code="reconciled_not_applied",
+                        next_step="Confirmed write did not apply; safe to re-check evidence and retry.",
+                        idempotency_key=key,
+                    )
                 return ProtectedWriteOutcome(
                     committed=False,
                     reconciled=False,
                     reason_code="ambiguous_write_reconciliation_required",
-                    next_step="Reconcile pending idempotency key against the target before retrying.",
-                    idempotency_key=state.pending_write_idempotency_key,
+                    next_step="Reconciliation inconclusive; keep paused until operator verifies target state.",
+                    idempotency_key=pending_key,
                     ambiguous=True,
                 )
-            rec = reconcile_fn(state.pending_write_idempotency_key or key)
-            if rec.get("applied") is True:
-                state.ambiguous_write = False
-                applied_key = state.pending_write_idempotency_key or key
-                if applied_key not in state.completed_write_keys:
-                    state.completed_write_keys.append(applied_key)
-                state.pending_write_idempotency_key = None
-                state.add_audit_event(stage="reconcile", outcome="applied", reason_code="reconciled_committed")
-                return ProtectedWriteOutcome(
-                    committed=True,
-                    reconciled=True,
-                    reason_code="reconciled_committed",
-                    idempotency_key=applied_key,
-                    new_target_revision=rec.get("revision"),
-                )
-            if rec.get("applied") is False:
-                state.ambiguous_write = False
-                state.pending_write_idempotency_key = None
-                state.add_audit_event(stage="reconcile", outcome="absent", reason_code="reconciled_not_applied")
+
+            verdict = self.evaluate_before_write(
+                policy,
+                state,
+                task_id,
+                target_supports_cas=target_supports_cas,
+                planned_target_revision=expected_target_revision,
+                approval_revision=approval_revision,
+                idempotency_key=key,
+                principal=principal,
+            )
+            if not verdict.allowed:
+                _persist()
                 return ProtectedWriteOutcome(
                     committed=False,
-                    reconciled=True,
-                    reason_code="reconciled_not_applied",
-                    next_step="Confirmed write did not apply; safe to re-check evidence and retry.",
+                    reconciled=False,
+                    reason_code=verdict.reason_code,
+                    next_step=verdict.next_step,
                     idempotency_key=key,
                 )
-            return ProtectedWriteOutcome(
-                committed=False,
-                reconciled=False,
-                reason_code="ambiguous_write_reconciliation_required",
-                next_step="Reconciliation inconclusive; keep paused until operator verifies target state.",
-                idempotency_key=state.pending_write_idempotency_key,
-                ambiguous=True,
-            )
 
-        verdict = self.evaluate_before_write(
-            policy,
-            state,
-            task_id,
-            target_supports_cas=target_supports_cas,
-            planned_target_revision=expected_target_revision,
-            approval_revision=approval_revision,
-            idempotency_key=key,
-            principal=principal,
-        )
-        if not verdict.allowed:
-            return ProtectedWriteOutcome(
-                committed=False,
-                reconciled=False,
-                reason_code=verdict.reason_code,
-                next_step=verdict.next_step,
-                idempotency_key=key,
-            )
+            # Persist the pending idempotency key durably BEFORE invoking write_fn so a
+            # crash mid-write still leaves the key needed for reconciliation on restart.
+            state.pending_write_idempotency_key = key
+            _persist()
 
-        try:
-            result = write_fn(expected_target_revision, key)
-        except Exception:
-            # Lost acknowledgement or transport failure during write: MUST reconcile before retrying.
+            try:
+                result = write_fn(expected_target_revision, key)
+            except Exception:
+                # Lost acknowledgement or transport failure during write: MUST reconcile before retrying.
+                state.ambiguous_write = True
+                state.last_check_status = "PAUSED"
+                state.pause_reason = "ambiguous_write_reconciliation_required"
+                state.next_step = "Write acknowledgement lost; reconcile idempotency key before any retry."
+                state.add_audit_event(
+                    stage="write",
+                    outcome="paused",
+                    reason_code="ambiguous_write_reconciliation_required",
+                )
+                _persist()
+                return ProtectedWriteOutcome(
+                    committed=False,
+                    reconciled=False,
+                    reason_code="ambiguous_write_reconciliation_required",
+                    next_step=state.next_step,
+                    idempotency_key=key,
+                    ambiguous=True,
+                )
+
+            if isinstance(result, Mapping) and result.get("conflict") is True:
+                self._clear_approval(state)
+                state.pending_write_idempotency_key = None
+                state.last_check_status = "PAUSED"
+                state.pause_reason = "target_revision_conflict"
+                state.next_step = "Target revision changed after final read; refresh target state, replan, and re-approve."
+                state.add_audit_event(stage="write", outcome="paused", reason_code="target_revision_conflict")
+                _persist()
+                return ProtectedWriteOutcome(
+                    committed=False,
+                    reconciled=False,
+                    reason_code="target_revision_conflict",
+                    next_step=state.next_step,
+                    idempotency_key=key,
+                )
+
+            if isinstance(result, Mapping) and result.get("committed") is True:
+                if key not in state.completed_write_keys:
+                    state.completed_write_keys.append(key)
+                state.pending_write_idempotency_key = None
+                state.ambiguous_write = False
+                state.add_audit_event(stage="write", outcome="committed", reason_code="committed")
+                _persist()
+                return ProtectedWriteOutcome(
+                    committed=True,
+                    reconciled=False,
+                    reason_code="committed",
+                    idempotency_key=key,
+                    new_target_revision=result.get("new_revision"),
+                )
+
             state.ambiguous_write = True
             state.last_check_status = "PAUSED"
             state.pause_reason = "ambiguous_write_reconciliation_required"
-            state.next_step = "Write acknowledgement lost; reconcile idempotency key before any retry."
-            state.add_audit_event(stage="write", outcome="paused", reason_code="ambiguous_write_reconciliation_required")
+            state.next_step = "Target returned an unrecognized write outcome; reconcile before retrying."
+            state.add_audit_event(
+                stage="write",
+                outcome="paused",
+                reason_code="ambiguous_write_reconciliation_required",
+            )
+            _persist()
             return ProtectedWriteOutcome(
                 committed=False,
                 reconciled=False,
@@ -825,47 +1031,6 @@ class ProtectedExecutionGate:
                 idempotency_key=key,
                 ambiguous=True,
             )
-
-        if result.get("conflict") is True:
-            state.last_check_status = "PAUSED"
-            state.pause_reason = "target_revision_conflict"
-            state.next_step = "Target revision changed after final read; refresh target state, replan, and re-approve."
-            state.add_audit_event(stage="write", outcome="paused", reason_code="target_revision_conflict")
-            return ProtectedWriteOutcome(
-                committed=False,
-                reconciled=False,
-                reason_code="target_revision_conflict",
-                next_step=state.next_step,
-                idempotency_key=key,
-            )
-
-        if result.get("committed") is True:
-            if key not in state.completed_write_keys:
-                state.completed_write_keys.append(key)
-            state.pending_write_idempotency_key = None
-            state.ambiguous_write = False
-            state.add_audit_event(stage="write", outcome="committed", reason_code="committed")
-            return ProtectedWriteOutcome(
-                committed=True,
-                reconciled=False,
-                reason_code="committed",
-                idempotency_key=key,
-                new_target_revision=result.get("new_revision"),
-            )
-
-        state.ambiguous_write = True
-        state.last_check_status = "PAUSED"
-        state.pause_reason = "ambiguous_write_reconciliation_required"
-        state.next_step = "Target returned an unrecognized write outcome; reconcile before retrying."
-        state.add_audit_event(stage="write", outcome="paused", reason_code="ambiguous_write_reconciliation_required")
-        return ProtectedWriteOutcome(
-            committed=False,
-            reconciled=False,
-            reason_code="ambiguous_write_reconciliation_required",
-            next_step=state.next_step,
-            idempotency_key=key,
-            ambiguous=True,
-        )
 
     @staticmethod
     def _apply_verdict(

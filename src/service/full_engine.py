@@ -61,6 +61,7 @@ _COMPLEXITY_BY_NAME = {
 _TASK_STATUS_FOR_STOP_REASON = {
     "approval_required": "waiting_human",
     "rejected": "waiting_human",
+    "protected_execution_paused": "waiting_human",
     "cancelled": "blocked",
     "timeout": "blocked",
 }

@@ -148,6 +148,69 @@ def _dispatch_subtask(
         },
     )
 
+    protected_audit: dict[str, Any] | None = None
+    if workspace_root is not None:
+        policy_dir = workspace_root / "policy-pack"
+        if policy_dir.is_dir():
+            from src.policy import compile_policy_pack
+            from src.protected_execution import (
+                PAUSE_STOP_REASON,
+                ProtectedExecutionGate,
+                ProtectedExecutionPolicy,
+                build_initial_state,
+            )
+
+            compiled = compile_policy_pack(str(policy_dir))
+            pe_policy = ProtectedExecutionPolicy.from_section(
+                compiled.get("protected_execution"),
+                task_id=subtask["id"],
+            )
+            pe_state = build_initial_state(pe_policy, subtask["id"])
+            if pe_policy.is_protected:
+                gate = ProtectedExecutionGate(
+                    default_endpoint=pe_policy.endpoint or "http://127.0.0.1:4242/mcp",
+                    default_mode=pe_policy.ncp_mode,
+                )
+                verdict = gate.evaluate_before_dispatch(pe_policy, pe_state, subtask["id"])
+                protected_audit = pe_state.to_dict()
+                if not verdict.allowed:
+                    from .scheduling import _transition_subtask
+
+                    _transition_subtask(
+                        storage,
+                        subtask,
+                        {
+                            "status": "waiting_human",
+                            "actor": "Sarathi",
+                            "reason": f"Protected execution paused ({verdict.reason_code}).",
+                        },
+                    )
+                    storage.create_lifecycle_event(
+                        workspace_id=subtask["workspace_id"],
+                        task_id=subtask["task_id"],
+                        event_type="protected_execution.paused",
+                        payload={
+                            "object_id": subtask["id"],
+                            "reason_code": verdict.reason_code,
+                            "duration_ms": round(verdict.duration_ms, 3),
+                        },
+                    )
+                    return {
+                        "paused": True,
+                        "stop_reason": PAUSE_STOP_REASON,
+                        "reason_code": verdict.reason_code,
+                        "next_step": verdict.next_step,
+                        "protected_state": protected_audit,
+                        "dispatched": False,
+                        "dispatch": {
+                            "status": "paused",
+                            "reason_code": verdict.reason_code,
+                            "next_step": verdict.next_step,
+                        },
+                    }
+            else:
+                protected_audit = pe_state.to_dict()
+
     response = LocalDispatcher(provider_config=provider_config).dispatch(
         DispatchRequest(
             mode="execute",

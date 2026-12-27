@@ -1,0 +1,15 @@
+{
+  "http_status": 200,
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"available\": true, \"truncated\": false, \"pipeline_id\": \"demo-kafka\", \"as_of\": \"2026-12-27T00:00:00+00:00\", \"complete\": true, \"issue_count\": 1, \"issues\": [{\"issue\": \"weak_evidence:demo-kafka:ev_brokers_unv\", \"category\": \"weak_evidence\", \"cause_id\": \"ev_brokers_unv\", \"scope_id\": \"demo-kafka\", \"severity\": 2, \"affected_tasks\": [], \"score\": 2.0, \"score_breakdown\": {\"severity\": 2, \"affected_active_tasks\": 0, \"base_score\": 2, \"weight\": 1.0, \"total_score\": 2.0}, \"next_check\": {\"action\": \"reverify_source\", \"target_id\": \"ev_brokers_unv\", \"reason\": \"Source is unverified or below trust threshold.\", \"advisory\": true}, \"affected_task_count\": 0}], \"incomplete_coverage_count\": 0, \"incomplete_coverage\": [], \"unknown_utility_count\": 0, \"unknown_utility_ids\": []}"
+        }
+      ]
+    }
+  }
+}

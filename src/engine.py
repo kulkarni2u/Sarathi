@@ -117,6 +117,7 @@ try:
         NCPAdapterConfig,
         NCPNotAvailableError,
         NCPContextAdapter,
+        NCPContextTracker,
         NCPPersistenceAdapter,
         NCPArtifactAdapter,
         NCPWhisperRouter,
@@ -124,17 +125,32 @@ try:
         NCPOutcomeReporter,
         NCPImprovementTracker,
     )
+    from .protected_execution import (
+        PAUSE_STOP_REASON,
+        ProtectedExecutionGate,
+        ProtectedExecutionPolicy,
+        ProtectedTaskState,
+        build_initial_state,
+    )
 except ImportError:
     from ncp_adapter import (
         NCPAdapterConfig,
         NCPNotAvailableError,
         NCPContextAdapter,
+        NCPContextTracker,
         NCPPersistenceAdapter,
         NCPArtifactAdapter,
         NCPWhisperRouter,
         NCPOutcomeLedger,
         NCPOutcomeReporter,
         NCPImprovementTracker,
+    )
+    from protected_execution import (  # type: ignore[no-redef]
+        PAUSE_STOP_REASON,
+        ProtectedExecutionGate,
+        ProtectedExecutionPolicy,
+        ProtectedTaskState,
+        build_initial_state,
     )
 
 
@@ -195,6 +211,7 @@ class PolicyPack:
     learning_feedback: dict[str, Any] = field(default_factory=dict)
     workflow_patterns: dict[str, Any] = field(default_factory=dict)
     notifications: dict[str, Any] = field(default_factory=dict)
+    protected_execution: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -399,6 +416,8 @@ class PersistenceManager:
             "task_graph_state": task.task_graph_state,
             "current_phase": task.current_phase.value if task.current_phase else None,
             "task_class": getattr(task, "task_class", TaskClass.ANALYSIS).value,
+            "pipeline_id": getattr(task, "pipeline_id", None),
+            "protected_state": getattr(task, "protected_state", None),
             "harness_config": harness_dict,
             "provider_session_ids": task.provider_session_ids,
             "phase_results": [
@@ -417,8 +436,12 @@ class PersistenceManager:
             "last_updated": datetime.now().isoformat(),
         }
 
-        with open(task_file, 'w') as f:
+        tmp_file = task_file.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        with open(tmp_file, 'w') as f:
             json.dump(task_data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_file, task_file)
 
     def load_task(self, task_id: str) -> TaskContext | None:
         """Load a task context from disk."""
@@ -449,6 +472,8 @@ class PersistenceManager:
                 budget_snapshot=task_data.get("budget_snapshot"),
                 crash_reconciliation=task_data.get("crash_reconciliation"),
                 provider_session_ids=task_data.get("provider_session_ids", {}),
+                pipeline_id=task_data.get("pipeline_id"),
+                protected_state=task_data.get("protected_state"),
             )
 
             task.current_phase = Phase(task_data["current_phase"]) if task_data.get("current_phase") else None
@@ -530,10 +555,15 @@ class TaskContext:
     # silently loses claude/codex conversation continuity even though every
     # other part of the task's state survives the restart.
     provider_session_ids: dict[str, str] = field(default_factory=dict)
+    # Stable pipeline ID (distinct from task_id) and durable Phase 4B
+    # protected-execution state (mode, requirements, revision, pause reason,
+    # approval, idempotency key, context_ids, and redacted audit events).
+    pipeline_id: str | None = None
+    protected_state: dict[str, Any] | None = None
     # Why run_task/resume_task returned early this call: "cancelled",
-    # "timeout", "rejected", or "approval_required". None means either the
-    # run hasn't stopped early, or it completed/paused for an ordinary
-    # in-lifecycle reason (see PhaseResult.outcome / current_phase instead).
+    # "timeout", "rejected", "approval_required", or "protected_execution_paused".
+    # None means either the run hasn't stopped early, or it completed/paused for
+    # an ordinary in-lifecycle reason (see PhaseResult.outcome / current_phase instead).
     stop_reason: str | None = None
     # Declarative user agent (set by the CLI for `--agent <name>` runs).
     # Transient: not persisted by PersistenceManager.save_task/load_task.
@@ -608,6 +638,9 @@ class _HarnessAwareDispatcher:
         # phase-level dispatch stays traceable to the declared harness even
         # though phase modules don't set it themselves.
         self.harness_id: str | None = None
+        # Optional centralized pre-dispatch guard (Phase 4B). When it returns
+        # a non-empty reason code, dispatch stops without invoking _base.
+        self.pre_dispatch_check: Callable[[DispatchRequest], str | None] | None = None
 
     def reset_task_state(self) -> None:
         """Clear per-task routing/session state before a new task starts."""
@@ -616,8 +649,25 @@ class _HarnessAwareDispatcher:
         self.session_ids = {}
         self.fallback_agents = []
         self.harness_id = None
+        self.pre_dispatch_check = None
 
     def dispatch(self, request: DispatchRequest) -> Any:
+        if self.pre_dispatch_check is not None:
+            pause_reason = self.pre_dispatch_check(request)
+            if pause_reason:
+                try:
+                    from .runtime import DispatchResponse
+                except ImportError:
+                    from runtime import DispatchResponse  # type: ignore[no-redef]
+                return DispatchResponse(
+                    success=False,
+                    error=pause_reason,
+                    artifacts={
+                        "pause_execution": True,
+                        "pause_reason": pause_reason,
+                        "stop_reason": PAUSE_STOP_REASON,
+                    },
+                )
         injected_provider = False
         if self.preferred_agent and not request.constraints.get("provider"):
             request = _dc_replace(
@@ -795,6 +845,7 @@ class Engine:
         ncp_mode: str = "direct",
         ncp_router: bool = False,
         ncp_endpoint: str = "http://127.0.0.1:4242/mcp",
+        protected_gate: ProtectedExecutionGate | None = None,
     ):
         self.policy_pack_path = policy_pack_path or "policy-pack"
         self.compiled_policy = compile_policy_pack(self.policy_pack_path)
@@ -838,6 +889,13 @@ class Engine:
                 ncp_enabled = False
 
         self.ncp_enabled = ncp_enabled
+        self.ncp_context_tracker: NCPContextTracker | None = NCPContextTracker() if ncp_enabled else None
+
+        # Phase 4B opt-in protected execution gate (centralized across run/resume/dispatch)
+        self.protected_gate = protected_gate or ProtectedExecutionGate(
+            default_endpoint=self.ncp_endpoint,
+            default_mode=self.ncp_mode,
+        )
 
         if ncp_enabled:
             if not _ncp_explicit:
@@ -845,7 +903,10 @@ class Engine:
             adapter_kwargs = {"mode": ncp_mode, "endpoint": ncp_endpoint}
             if self.ncp_run_path is not None:
                 adapter_kwargs["run_path"] = self.ncp_run_path
-            self.context_adapter = NCPContextAdapter(**adapter_kwargs)
+            self.context_adapter = NCPContextAdapter(
+                **adapter_kwargs,
+                context_tracker=self.ncp_context_tracker,
+            )
             self.persistence = NCPPersistenceAdapter(**adapter_kwargs)
             self.artifact_store = NCPArtifactAdapter(**adapter_kwargs)
             self.whisper_router = NCPWhisperRouter(**adapter_kwargs) if ncp_router else None
@@ -932,6 +993,7 @@ class Engine:
             "workflow_patterns",
             "permissions",
             "notifications",
+            "protected_execution",
         ):
             setattr(pack, attr, self.compiled_policy.get(attr))
 
@@ -1067,6 +1129,112 @@ class Engine:
         except Exception:
             logger.exception("Failed to persist task %s after dispatch journal reconciliation", task.task_id)
 
+    def _resolve_protected_execution(
+        self, task: TaskContext
+    ) -> tuple[ProtectedExecutionPolicy, ProtectedTaskState]:
+        """Resolve trusted workspace protection policy and restore/init task state."""
+        policy = ProtectedExecutionPolicy.from_section(
+            getattr(self.policy_pack, "protected_execution", None),
+            task_id=task.task_id,
+        )
+        if task.protected_state:
+            state = ProtectedTaskState.from_dict(task.protected_state)
+            # Trusted workspace policy always wins over persisted mode (never downgrade).
+            if policy.is_protected:
+                state.mode = "protected"
+                state.pipeline_id = policy.pipeline_id or state.pipeline_id
+                state.task_id = task.task_id
+                if policy.requirements:
+                    state.requirements = [r.to_dict() for r in policy.requirements]
+                if policy.expected_contract_revision is not None:
+                    state.expected_contract_revision = policy.expected_contract_revision
+        else:
+            state = build_initial_state(policy, task.task_id)
+        if state.pipeline_id:
+            task.pipeline_id = state.pipeline_id
+        task.protected_state = state.to_dict()
+        return policy, state
+
+    def _sync_protected_context_ids(self, state: ProtectedTaskState) -> None:
+        tracker = getattr(self, "ncp_context_tracker", None)
+        if tracker is not None:
+            tracked = tracker.get_context_ids(pipeline_id=state.pipeline_id)
+            if tracked:
+                state.record_context_ids(tracked)
+
+    def _install_protected_dispatch_guard(
+        self,
+        task: TaskContext,
+        policy: ProtectedExecutionPolicy,
+        state: ProtectedTaskState,
+    ) -> None:
+        if not policy.is_protected or not hasattr(self.dispatcher, "pre_dispatch_check"):
+            return
+
+        def _guard(request: DispatchRequest) -> str | None:
+            verdict = self.protected_gate.evaluate_before_dispatch(policy, state, task.task_id)
+            self._sync_protected_context_ids(state)
+            task.protected_state = state.to_dict()
+            if not verdict.allowed:
+                task.stop_reason = PAUSE_STOP_REASON
+                try:
+                    self.persistence.save_task(task)
+                except Exception:
+                    logger.exception("Failed to persist paused task %s", task.task_id)
+                return verdict.reason_code
+            return None
+
+        self.dispatcher.pre_dispatch_check = _guard
+
+    def _clear_protected_dispatch_guard(self) -> None:
+        if hasattr(self.dispatcher, "pre_dispatch_check"):
+            self.dispatcher.pre_dispatch_check = None
+
+    def record_protected_approval(
+        self,
+        task: TaskContext,
+        *,
+        approved_by: str,
+        contract_revision: int,
+        approve: bool = True,
+    ) -> TaskContext:
+        """Bind a human approval decision to a specific NCP contract revision."""
+        _, state = self._resolve_protected_execution(task)
+        if isinstance(contract_revision, bool) or not isinstance(contract_revision, int) or contract_revision < 1:
+            raise ValueError("contract_revision must be a positive integer")
+        if approve:
+            state.approval_granted = True
+            state.approved_by = approved_by
+            state.approval_revision = contract_revision
+            state.planned_contract_revision = contract_revision
+            state.pause_reason = None
+            state.next_step = None
+            state.last_check_status = "READY"
+            task.stop_reason = None
+            state.add_audit_event(
+                stage="approval",
+                outcome="approved",
+                reason_code="approval_recorded",
+                principal=approved_by,
+            )
+        else:
+            state.approval_granted = False
+            state.approved_by = approved_by
+            state.approval_revision = None
+            state.last_check_status = "PAUSED"
+            state.pause_reason = "approval_rejected"
+            state.next_step = "Replan and request approval before resuming."
+            task.stop_reason = "rejected"
+            state.add_audit_event(
+                stage="approval",
+                outcome="rejected",
+                reason_code="approval_rejected",
+                principal=approved_by,
+            )
+        task.protected_state = state.to_dict()
+        self.persistence.save_task(task)
+        return task
+
     def run_task(
         self,
         task: TaskContext,
@@ -1088,6 +1256,24 @@ class Engine:
         if hasattr(self.dispatcher, "reset_task_state"):
             self.dispatcher.reset_task_state()
         self._reconcile_inflight_dispatches(task)
+
+        # Resolve protected vs advisory policy BEFORE routing.
+        pe_policy, pe_state = self._resolve_protected_execution(task)
+        if pe_policy.is_protected:
+            verdict = self.protected_gate.evaluate_before_dispatch(
+                pe_policy, pe_state, task.task_id
+            )
+            self._sync_protected_context_ids(pe_state)
+            task.protected_state = pe_state.to_dict()
+            if not verdict.allowed:
+                task.stop_reason = PAUSE_STOP_REASON
+                self._log_phase(task, Phase.ROUTE, "paused")
+                self.persistence.save_task(task)
+                return task
+            if pe_state.planned_contract_revision is None and verdict.observed_revision is not None:
+                pe_state.planned_contract_revision = verdict.observed_revision
+                task.protected_state = pe_state.to_dict()
+
         if not task.preflight_validation:
             task.preflight_validation = self.preflight_validate_policy(task.task_id)
         self.persistence.save_task(task)
@@ -1101,115 +1287,137 @@ class Engine:
 
         task.current_phase = Phase.ROUTE
         deadline = time.monotonic() + task_timeout if task_timeout else None
+        self._install_protected_dispatch_guard(task, pe_policy, pe_state)
+        try:
+            while task.current_phase is not None and task.current_phase != Phase.LEARN:
+                phase = task.current_phase
 
-        while task.current_phase is not None and task.current_phase != Phase.LEARN:
-            phase = task.current_phase
+                if cancel_check is not None and cancel_check():
+                    task.stop_reason = "cancelled"
+                    self._log_phase(task, phase, "cancelled")
+                    self.persistence.save_task(task)
+                    return task
+                if deadline is not None and time.monotonic() >= deadline:
+                    task.stop_reason = "timeout"
+                    self._log_phase(task, phase, "timed_out")
+                    self.persistence.save_task(task)
+                    return task
 
-            if cancel_check is not None and cancel_check():
-                task.stop_reason = "cancelled"
-                self._log_phase(task, phase, "cancelled")
-                self.persistence.save_task(task)
-                return task
-            if deadline is not None and time.monotonic() >= deadline:
-                task.stop_reason = "timeout"
-                self._log_phase(task, phase, "timed_out")
-                self.persistence.save_task(task)
-                return task
+                if self._should_skip_phase(task, phase):
+                    skip_result = PhaseResult(
+                        phase=phase,
+                        outcome="skip",
+                        decisions=[f"Skipped for {task.complexity.value} complexity"]
+                    )
+                    self._attach_agent_role(skip_result)
+                    self._attach_artifact_refs(task, skip_result)
+                    task.phase_results.append(skip_result)
+                    self._sync_task_state(task, skip_result)
+                    self._log_phase(task, phase, "skipped")
+                    task.current_phase = PHASE_TRANSITIONS.get(phase, Phase.LEARN)
+                    self.persistence.save_task(task)
+                    continue
 
-            if self._should_skip_phase(task, phase):
-                skip_result = PhaseResult(
-                    phase=phase,
-                    outcome="skip",
-                    decisions=[f"Skipped for {task.complexity.value} complexity"]
-                )
-                self._attach_agent_role(skip_result)
-                self._attach_artifact_refs(task, skip_result)
-                task.phase_results.append(skip_result)
-                self._sync_task_state(task, skip_result)
-                self._log_phase(task, phase, "skipped")
-                task.current_phase = PHASE_TRANSITIONS.get(phase, Phase.LEARN)
-                self.persistence.save_task(task)
-                continue
+                if pe_policy.is_protected and phase != Phase.ROUTE:
+                    verdict = self.protected_gate.evaluate_before_dispatch(
+                        pe_policy, pe_state, task.task_id
+                    )
+                    self._sync_protected_context_ids(pe_state)
+                    task.protected_state = pe_state.to_dict()
+                    if not verdict.allowed:
+                        task.stop_reason = PAUSE_STOP_REASON
+                        self._log_phase(task, phase, "paused")
+                        self.persistence.save_task(task)
+                        return task
 
-            phase_results = self._execute_phase_with_recovery(task, phase)
-            # Bounded gate retry for Brainstorm/Plan — runs at most once, advisory on double fail.
-            phase_results[-1] = self._maybe_gate_retry(task, phase, phase_results[-1])
-            for phase_result in phase_results:
-                task.phase_results.append(phase_result)
-                self._sync_task_state(task, phase_result)
-                budget.add_phase_result_usage(phase_result.artifacts)
-            result = phase_results[-1]
-            task.budget_snapshot = budget.to_artifact()
+                phase_results = self._execute_phase_with_recovery(task, phase)
+                # Bounded gate retry for Brainstorm/Plan — runs at most once, advisory on double fail.
+                phase_results[-1] = self._maybe_gate_retry(task, phase, phase_results[-1])
+                for phase_result in phase_results:
+                    task.phase_results.append(phase_result)
+                    self._sync_task_state(task, phase_result)
+                    budget.add_phase_result_usage(phase_result.artifacts)
+                result = phase_results[-1]
+                task.budget_snapshot = budget.to_artifact()
 
-            # Trust gate handshake after ROUTE (NCP mode only — degrades gracefully when NCP is off)
-            if phase == Phase.ROUTE and task.harness_config is not None and self.ncp_enabled:
-                gate_action = self._run_trust_gate(task)
-                if gate_action == "ABORT_AND_ESCALATE":
-                    self._log_phase(task, phase, "trust_gate_abort")
+                if task.stop_reason == PAUSE_STOP_REASON:
+                    self._log_phase(task, phase, "paused")
+                    self.persistence.save_task(task)
+                    return task
+
+                # Trust gate handshake after ROUTE (advisory NCP mode only — protected tasks use ProtectedExecutionGate)
+                if phase == Phase.ROUTE and task.harness_config is not None and self.ncp_enabled and not pe_policy.is_protected:
+                    gate_action = self._run_trust_gate(task)
+                    if gate_action == "ABORT_AND_ESCALATE":
+                        self._log_phase(task, phase, "trust_gate_abort")
+                        task.current_phase = Phase.LEARN
+                        self.persistence.save_task(task)
+                        break
+
+                # Check for early exit conditions
+                if result.outcome == "fail":
+                    # Log failure and move to Learn phase
+                    self._log_phase(task, phase, "failed")
                     task.current_phase = Phase.LEARN
                     self.persistence.save_task(task)
                     break
 
-            # Check for early exit conditions
-            if result.outcome == "fail":
-                # Log failure and move to Learn phase
-                self._log_phase(task, phase, "failed")
-                task.current_phase = Phase.LEARN
-                self.persistence.save_task(task)
-                break
-
-            if self._should_pause_after_phase(result):
-                self._log_phase(task, phase, "paused")
-                task.current_phase = self._phase_override(result, phase)
-                self.persistence.save_task(task)
-                return task
-
-            if result.outcome == "escalate":
-                self._log_phase(task, phase, "escalated")
-            else:
-                self._log_phase(task, phase, "completed")
-            task.current_phase = PHASE_TRANSITIONS.get(phase, Phase.LEARN)
-
-            budget_state = budget.state()
-            if budget_state == "warning" and not budget_warned:
-                budget_warned = True
-                logger.warning(
-                    "Task %s budget warning: consumed %s/%s tokens",
-                    task.task_id,
-                    budget.consumed_tokens,
-                    budget.max_total_tokens,
-                )
-            elif budget_state == "exhausted":
-                result.artifacts["budget_exhausted"] = budget.to_artifact()
-                logger.warning(
-                    "Task %s budget exhausted: consumed %s/%s tokens (on_exhausted=%s)",
-                    task.task_id,
-                    budget.consumed_tokens,
-                    budget.max_total_tokens,
-                    budget.on_exhausted,
-                )
-                if budget.on_exhausted == "pause":
-                    if self.notifier is not None:
-                        self.notifier.notify(
-                            budget_exhausted_event(
-                                task.task_id,
-                                task.description,
-                                budget.consumed_tokens,
-                                budget.max_total_tokens,
-                            )
-                        )
+                if self._should_pause_after_phase(result):
+                    self._log_phase(task, phase, "paused")
+                    task.current_phase = self._phase_override(result, phase)
                     self.persistence.save_task(task)
                     return task
 
-            self.persistence.save_task(task)
+                if result.outcome == "escalate":
+                    self._log_phase(task, phase, "escalated")
+                else:
+                    self._log_phase(task, phase, "completed")
+                task.current_phase = PHASE_TRANSITIONS.get(phase, Phase.LEARN)
 
-        # Execute final Learn phase
-        learn_result = self._execute_phase(task, Phase.LEARN)
-        task.phase_results.append(learn_result)
-        self._sync_task_state(task, learn_result)
-        task.current_phase = None
-        self._log_phase(task, Phase.LEARN, "completed")
-        self.persistence.save_task(task)
+                budget_state = budget.state()
+                if budget_state == "warning" and not budget_warned:
+                    budget_warned = True
+                    logger.warning(
+                        "Task %s budget warning: consumed %s/%s tokens",
+                        task.task_id,
+                        budget.consumed_tokens,
+                        budget.max_total_tokens,
+                    )
+                elif budget_state == "exhausted":
+                    result.artifacts["budget_exhausted"] = budget.to_artifact()
+                    logger.warning(
+                        "Task %s budget exhausted: consumed %s/%s tokens (on_exhausted=%s)",
+                        task.task_id,
+                        budget.consumed_tokens,
+                        budget.max_total_tokens,
+                        budget.on_exhausted,
+                    )
+                    if budget.on_exhausted == "pause":
+                        if self.notifier is not None:
+                            self.notifier.notify(
+                                budget_exhausted_event(
+                                    task.task_id,
+                                    task.description,
+                                    budget.consumed_tokens,
+                                    budget.max_total_tokens,
+                                )
+                            )
+                        self.persistence.save_task(task)
+                        return task
+
+                self.persistence.save_task(task)
+
+            # Execute final Learn phase
+            learn_result = self._execute_phase(task, Phase.LEARN)
+            task.phase_results.append(learn_result)
+            self._sync_task_state(task, learn_result)
+            task.current_phase = None
+            self._log_phase(task, Phase.LEARN, "completed")
+            self._sync_protected_context_ids(pe_state)
+            task.protected_state = pe_state.to_dict()
+            self.persistence.save_task(task)
+        finally:
+            self._clear_protected_dispatch_guard()
 
         return task
 
@@ -1244,6 +1452,20 @@ class Engine:
 
         self._reconcile_inflight_dispatches(task)
 
+        # Phase 4B: reload protection state, refresh facts, and compare revisions
+        # before advancing any resumed or restarted task.
+        pe_policy, pe_state = self._resolve_protected_execution(task)
+        if pe_policy.is_protected:
+            verdict = self.protected_gate.evaluate_on_resume(
+                pe_policy, pe_state, task.task_id
+            )
+            self._sync_protected_context_ids(pe_state)
+            task.protected_state = pe_state.to_dict()
+            if not verdict.allowed:
+                task.stop_reason = PAUSE_STOP_REASON
+                self.persistence.save_task(task)
+                return task
+
         if Phase.LEARN in task.get_completed_phases():
             task.current_phase = None
             return task
@@ -1276,47 +1498,68 @@ class Engine:
             next_phase = PHASE_TRANSITIONS.get(next_phase, Phase.LEARN)
         task.current_phase = next_phase
         deadline = time.monotonic() + task_timeout if task_timeout else None
+        self._install_protected_dispatch_guard(task, pe_policy, pe_state)
+        try:
+            while task.current_phase is not None and task.current_phase != Phase.LEARN:
+                phase = task.current_phase
 
-        while task.current_phase is not None and task.current_phase != Phase.LEARN:
-            phase = task.current_phase
+                if cancel_check is not None and cancel_check():
+                    task.stop_reason = "cancelled"
+                    self._log_phase(task, phase, "cancelled")
+                    self.persistence.save_task(task)
+                    return task
+                if deadline is not None and time.monotonic() >= deadline:
+                    task.stop_reason = "timeout"
+                    self._log_phase(task, phase, "timed_out")
+                    self.persistence.save_task(task)
+                    return task
 
-            if cancel_check is not None and cancel_check():
-                task.stop_reason = "cancelled"
-                self._log_phase(task, phase, "cancelled")
-                self.persistence.save_task(task)
-                return task
-            if deadline is not None and time.monotonic() >= deadline:
-                task.stop_reason = "timeout"
-                self._log_phase(task, phase, "timed_out")
-                self.persistence.save_task(task)
-                return task
+                if pe_policy.is_protected:
+                    verdict = self.protected_gate.evaluate_before_dispatch(
+                        pe_policy, pe_state, task.task_id
+                    )
+                    self._sync_protected_context_ids(pe_state)
+                    task.protected_state = pe_state.to_dict()
+                    if not verdict.allowed:
+                        task.stop_reason = PAUSE_STOP_REASON
+                        self._log_phase(task, phase, "paused")
+                        self.persistence.save_task(task)
+                        return task
 
-            phase_results = self._execute_phase_with_recovery(task, phase)
-            for phase_result in phase_results:
-                task.phase_results.append(phase_result)
-                self._sync_task_state(task, phase_result)
-            result = phase_results[-1]
-            if result.outcome == "fail":
-                self._log_phase(task, phase, "failed")
-                task.current_phase = Phase.LEARN
+                phase_results = self._execute_phase_with_recovery(task, phase)
+                for phase_result in phase_results:
+                    task.phase_results.append(phase_result)
+                    self._sync_task_state(task, phase_result)
+                result = phase_results[-1]
+                if task.stop_reason == PAUSE_STOP_REASON:
+                    self._log_phase(task, phase, "paused")
+                    self.persistence.save_task(task)
+                    return task
+                if result.outcome == "fail":
+                    self._log_phase(task, phase, "failed")
+                    task.current_phase = Phase.LEARN
+                    self.persistence.save_task(task)
+                    break
+                if self._should_pause_after_phase(result):
+                    self._log_phase(task, phase, "paused")
+                    task.current_phase = self._phase_override(result, phase)
+                    self.persistence.save_task(task)
+                    return task
+                self._log_phase(task, phase, "escalated" if result.outcome == "escalate" else "completed")
+                task.current_phase = PHASE_TRANSITIONS.get(phase, Phase.LEARN)
                 self.persistence.save_task(task)
-                break
-            if self._should_pause_after_phase(result):
-                self._log_phase(task, phase, "paused")
-                task.current_phase = self._phase_override(result, phase)
-                self.persistence.save_task(task)
-                return task
-            self._log_phase(task, phase, "escalated" if result.outcome == "escalate" else "completed")
-            task.current_phase = PHASE_TRANSITIONS.get(phase, Phase.LEARN)
-            self.persistence.save_task(task)
 
-        if task.current_phase == Phase.LEARN and Phase.LEARN not in task.get_completed_phases():
-            learn_result = self._execute_phase(task, Phase.LEARN)
-            task.phase_results.append(learn_result)
-            self._sync_task_state(task, learn_result)
-            task.current_phase = None
-            self._log_phase(task, Phase.LEARN, "completed")
-            self.persistence.save_task(task)
+            if task.current_phase == Phase.LEARN and Phase.LEARN not in task.get_completed_phases():
+                learn_result = self._execute_phase(task, Phase.LEARN)
+                task.phase_results.append(learn_result)
+                self._sync_task_state(task, learn_result)
+                task.current_phase = None
+                self._log_phase(task, Phase.LEARN, "completed")
+                self._sync_protected_context_ids(pe_state)
+                task.protected_state = pe_state.to_dict()
+                self.persistence.save_task(task)
+        finally:
+            self._clear_protected_dispatch_guard()
 
         return task
 

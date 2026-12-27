@@ -55,15 +55,33 @@ except ImportError as e:
 
 from .improvement import NCPImprovementTracker
 from .outcome import NCPOutcomeLedger, NCPOutcomeReporter
+from ._transport import NCPContextTracker
+from .knowledge_client import (
+    CoverageCheckResult,
+    DebtDiagnosticResult,
+    KnowledgeClientError,
+    NCPKnowledgeClient,
+    PrincipalContext,
+    StatusCheckResult,
+    ToolNegotiationResult,
+)
 
 __all__ = [
     "NCPAdapterConfig",
     "NCPNotAvailableError",
     "NCPContextAdapter",
+    "NCPContextTracker",
     "NCPPersistenceAdapter",
     "NCPArtifactAdapter",
     "NCPWhisperRouter",
     "NCPOutcomeLedger",
     "NCPOutcomeReporter",
     "NCPImprovementTracker",
+    "NCPKnowledgeClient",
+    "PrincipalContext",
+    "KnowledgeClientError",
+    "StatusCheckResult",
+    "CoverageCheckResult",
+    "DebtDiagnosticResult",
+    "ToolNegotiationResult",
 ]

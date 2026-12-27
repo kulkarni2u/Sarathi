@@ -1,0 +1,15 @@
+{
+  "http_status": 200,
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"posted\": true, \"turn_id\": \"turn_sanitized_001\", \"acknowledged_whisper_ids\": [], \"sources_recorded\": true}"
+        }
+      ]
+    }
+  }
+}

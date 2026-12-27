@@ -142,4 +142,13 @@ def semantic_issues(policy_pack_path: str) -> dict[str, str]:
                     )
             except (TypeError, ValueError):
                 issues[Path(section.path).name] = "confidence_threshold must be numeric"
+    protected_section = compiled.get_section("protected_execution")
+    if protected_section is not None:
+        try:
+            from src.protected_execution import validate_protected_execution_config
+        except ImportError:
+            from protected_execution import validate_protected_execution_config  # type: ignore[import-not-found,no-redef]
+        pe_issues = validate_protected_execution_config(protected_section.typed_data.as_dict())
+        if pe_issues:
+            issues[Path(protected_section.path).name] = "; ".join(pe_issues)
     return issues

@@ -1,0 +1,970 @@
+{
+  "http_status": 200,
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "tools": [
+        {
+          "name": "ncp_get_context",
+          "description": "Assemble bounded NCP context at turn start (before provider calls). Pass pending_whisper_ids as ack_whisper_ids and retrieved_chunk_ids to ncp_post_turn.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "owns": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "must_not": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "task": {
+                "type": "string"
+              },
+              "slot": {
+                "type": "string",
+                "description": "What is being resolved (snake_case, no spaces)"
+              },
+              "intent": {
+                "type": "string",
+                "description": "Why this action (snake_case, no spaces)"
+              },
+              "pipeline_id": {
+                "type": "string"
+              },
+              "session_id": "sess_sanitized_001",
+              "stream": {
+                "type": "boolean",
+                "description": "Stream sections progressively (NDJSON over HTTP, notifications over stdio)."
+              },
+              "k": {
+                "type": "integer",
+                "description": "Subconscious chunks to retrieve (overrides the pressure-based default)."
+              },
+              "diversity_limit": {
+                "type": "integer",
+                "description": "Max chunks per author (default 2)."
+              },
+              "max_tokens": {
+                "type": "integer",
+                "description": "Estimated token ceiling for the context block. Omit to let the adaptive budget decide (see response budget_tokens)."
+              },
+              "compact": {
+                "type": "boolean",
+                "description": "Compact telemetry (default); false requests full diagnostics."
+              },
+              "delta": {
+                "type": "boolean",
+                "description": "Default false. true renders chunks this session already received unchanged as 'chunk:<id> seen:1'; false resets that state. Needs an explicit session_id."
+              },
+              "echo_ids": {
+                "type": "boolean",
+                "description": "Default true. false omits pending_whisper_ids and retrieved_chunk_ids; ncp_post_turn then uses the ids the server holds for this session."
+              },
+              "response_max_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Estimated token ceiling for the whole serialized response; diagnostics are dropped first, then context is re-fitted before streaming."
+              },
+              "context_policy": {
+                "type": "string",
+                "description": "Name of a [context_policies.<name>] entry applied to this request only. Unknown or invalid names are rejected."
+              },
+              "recent": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "tried": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "failed": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "slot_age": {
+                "type": "integer"
+              },
+              "slot_confidence": {
+                "type": "number"
+              },
+              "goal_version": {
+                "type": "integer"
+              },
+              "drift_score": {
+                "type": "number",
+                "description": "Override hydrated drift score (ignored when [drift].drift_computed_enabled)."
+              },
+              "ctx_used": {
+                "type": "number",
+                "description": "Context window usage ratio 0.0-1.0."
+              },
+              "steps_completed": {
+                "type": "integer"
+              },
+              "steps_total": {
+                "type": "integer"
+              },
+              "escalate_to": {
+                "type": "string"
+              },
+              "calibration_id": {
+                "type": "string"
+              },
+              "as_of": 1700000000.0
+            },
+            "required": [
+              "agent_id",
+              "role",
+              "task",
+              "slot",
+              "intent"
+            ]
+          }
+        },
+        {
+          "name": "ncp_write_memory",
+          "description": "Write a durable subconscious chunk. Content is filtered at ingestion; when reduced, the response carries filtered, reduction_ratio and a raw_ref chunk id recoverable via ncp_fetch.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "Content (max 2000 chars)"
+              },
+              "layer": {
+                "type": "string",
+                "enum": [
+                  "episodic",
+                  "procedural",
+                  "semantic",
+                  "social",
+                  "reasoning_trace"
+                ]
+              },
+              "src": {
+                "type": "string",
+                "enum": [
+                  "user_verified",
+                  "tool_result",
+                  "agent_inferred",
+                  "synthesis",
+                  "subcon_retrieved",
+                  "skill_ref"
+                ]
+              },
+              "written_by": {
+                "type": "string"
+              },
+              "chunk_id": {
+                "type": "string",
+                "description": "Optional (auto-generated if omitted)"
+              },
+              "pipeline_id": {
+                "type": "string"
+              },
+              "base_trust": {
+                "type": "number",
+                "description": "Optional trust 0.0-1.0; capped at the default for src (can lower, never raise)."
+              },
+              "signature": {
+                "type": "string",
+                "description": "Optional base64 Ed25519 signature over written_by | sha256(content) | pipeline_id. Required only if [identity].require_signatures."
+              },
+              "valid_from": {
+                "type": "string",
+                "description": "Optional ISO-8601/epoch: when the fact became true."
+              },
+              "valid_to": {
+                "type": "string",
+                "description": "Optional ISO-8601/epoch: when the fact stops being true."
+              },
+              "supersedes": {
+                "type": "string",
+                "description": "Chunk id this write replaces (kept, marked superseded). user_verified needs a user_verified write."
+              },
+              "edges": {
+                "type": "array",
+                "description": "Optional typed edges to existing chunks: {dst, type, weight?}.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "dst": {
+                      "type": "string",
+                      "description": "Target chunk_id"
+                    },
+                    "type": {
+                      "type": "string",
+                      "enum": [
+                        "caused_by",
+                        "supersedes",
+                        "supports",
+                        "contradicts",
+                        "refines",
+                        "derived_from"
+                      ]
+                    },
+                    "weight": {
+                      "type": "number",
+                      "description": "Default 1.0"
+                    }
+                  },
+                  "required": [
+                    "dst",
+                    "type"
+                  ]
+                }
+              },
+              "owner": {
+                "type": "string"
+              },
+              "valid_while": {
+                "type": "string",
+                "description": "Optional condition under which this chunk stays valid."
+              },
+              "evidence_id": {
+                "type": "string"
+              },
+              "conditions": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "result_confidence": {
+                "type": "number"
+              },
+              "result_attempts": {
+                "type": "integer"
+              },
+              "caused_by": {
+                "type": "string"
+              },
+              "chunk_type": {
+                "type": "string",
+                "enum": [
+                  "prose",
+                  "json",
+                  "code",
+                  "table",
+                  "auto"
+                ]
+              }
+            },
+            "required": [
+              "content",
+              "layer",
+              "src"
+            ]
+          }
+        },
+        {
+          "name": "ncp_emit_whisper",
+          "description": "Emit a whisper signal to another agent in the same pipeline. Payload (max 600 chars) is a string or a type-validated object: share/request {ask, files?, slice?}; dissent {issue, alternatives?}; alert {alert_code, description}; world_check {anchor_intent, detected_drift}; progress {status: working|blocked|waiting, pct?, note?} and result {status: succeeded|failed|partial|declined, summary, result_chunk_ids?, turn_id?} (object only; need in_reply_to, thread_id or task_id); nudge/consolidation_ready string only.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "string",
+                "description": "Sending agent ID"
+              },
+              "target": {
+                "type": "string",
+                "description": "Receiving agent ID or '*' for pipeline broadcast"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "nudge",
+                  "alert",
+                  "share",
+                  "request",
+                  "dissent",
+                  "world_check",
+                  "consolidation_ready",
+                  "progress",
+                  "result"
+                ]
+              },
+              "payload": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object"
+                  }
+                ],
+                "description": "String or structured object (see tool description)."
+              },
+              "confidence": {
+                "type": "number",
+                "description": "Confidence 0.0-1.0"
+              },
+              "pipeline_id": {
+                "type": "string"
+              },
+              "ttl_seconds": {
+                "type": "integer",
+                "description": "Seconds before expiry (default 1800)."
+              },
+              "ref": {
+                "type": "string",
+                "description": "Optional chunk_id referred to; for dissent, the disputed chunk (debits its trust)."
+              },
+              "in_reply_to": {
+                "type": "string",
+                "description": "Optional whisper_id this answers; joins that thread."
+              },
+              "thread_id": {
+                "type": "string",
+                "description": "Optional explicit thread key (bound by signature_version=2)."
+              },
+              "task_id": {
+                "type": "string",
+                "description": "Optional claimed task this progress/result reports on; `from` must own it (needs [tasks].enabled)."
+              },
+              "signature": {
+                "type": "string",
+                "description": "Ed25519 signature. v1 covers sender/payload/pipeline; v2 binds routing and delivery (ncp.identity.canonical_whisper_payload)."
+              },
+              "signature_version": {
+                "type": "integer",
+                "enum": [
+                  1,
+                  2
+                ],
+                "description": "Default 1 (legacy); use 2 to bind routing (requires explicit positive integer ttl_seconds). Required with [identity].require_routing_signatures."
+              }
+            },
+            "required": [
+              "from",
+              "target",
+              "type",
+              "payload",
+              "confidence"
+            ]
+          }
+        },
+        {
+          "name": "ncp_wait_whispers",
+          "description": "Long-poll doorbell: block until a whisper is queued for this agent or the timeout elapses. Peeks only (no payloads, no ack); follow with ncp_get_context.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "pipeline_id": {
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Default 30, clamped to [notify].max_wait_seconds; 0 = non-blocking."
+              },
+              "types": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Only count these types."
+              },
+              "thread_id": {
+                "type": "string",
+                "description": "Only count this thread."
+              }
+            },
+            "required": [
+              "agent_id"
+            ]
+          }
+        },
+        {
+          "name": "ncp_post_turn",
+          "description": "Record the completed turn, update conscious state, log cost and acknowledge whispers. Omit ack_whisper_ids and retrieved_chunk_ids to use the ids from this session's last ncp_get_context (needs agent_id or session_id). result_full is optional and for harnesses that already have the text; do not retype your answer (omit it, or pass result_ref, a chunk id). Longer than [turns].result_full_max_chars is truncated. Dedup-suppressed writes are listed in suppressed_chunk_ids.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "task": {
+                "type": "string"
+              },
+              "slot": {
+                "type": "string"
+              },
+              "intent": {
+                "type": "string"
+              },
+              "pipeline_id": {
+                "type": "string"
+              },
+              "turn_id": "turn_sanitized_001",
+              "result_summary": {
+                "type": "string"
+              },
+              "result_full": {
+                "type": "string"
+              },
+              "result_ref": {
+                "type": "string",
+                "description": "Id of a chunk already written this turn, used as the full result."
+              },
+              "redact": {
+                "type": "boolean",
+                "description": "Default false. true redacts secrets from result_summary, result_full and memory_chunks content before storing."
+              },
+              "session_id": "sess_sanitized_001",
+              "model": {
+                "type": "string"
+              },
+              "input_tokens": {
+                "type": "integer"
+              },
+              "output_tokens": {
+                "type": "integer"
+              },
+              "cache_read_tokens": {
+                "type": "integer"
+              },
+              "cost_usd": {
+                "type": "number"
+              },
+              "latency_ms": {
+                "type": "integer"
+              },
+              "escalate_to": {
+                "type": "string"
+              },
+              "calibration_id": {
+                "type": "string"
+              },
+              "ack_whisper_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "retrieved_chunk_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "retrieved_chunk_ids from ncp_get_context (lets ncp_record_outcome(turn_id) resolve them)."
+              },
+              "memory_chunks": {
+                "type": "array",
+                "description": "Optional chunks to persist with this turn.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "content": {
+                      "type": "string",
+                      "description": "Content (max 2000 chars)"
+                    },
+                    "layer": {
+                      "type": "string",
+                      "enum": [
+                        "episodic",
+                        "procedural",
+                        "semantic",
+                        "social",
+                        "reasoning_trace"
+                      ]
+                    },
+                    "src": {
+                      "type": "string",
+                      "enum": [
+                        "user_verified",
+                        "tool_result",
+                        "agent_inferred",
+                        "synthesis",
+                        "subcon_retrieved",
+                        "skill_ref"
+                      ]
+                    },
+                    "chunk_id": {
+                      "type": "string",
+                      "description": "Optional (auto-generated)"
+                    },
+                    "written_by": {
+                      "type": "string",
+                      "description": "Defaults to agent_id"
+                    },
+                    "chunk_type": {
+                      "type": "string",
+                      "enum": [
+                        "prose",
+                        "json",
+                        "code",
+                        "table",
+                        "auto"
+                      ]
+                    },
+                    "base_trust": {
+                      "type": "number",
+                      "description": "Optional 0-1, capped at the default for src."
+                    },
+                    "signature": {
+                      "type": "string",
+                      "description": "Optional authorship signature, as in ncp_write_memory."
+                    },
+                    "evidence_id": {
+                      "type": "string"
+                    },
+                    "caused_by": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "content",
+                    "layer",
+                    "src"
+                  ]
+                }
+              },
+              "context_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Required for the turn to be shown again: the context_id of every answer this turn uses (ncp_get_context, ncp_fetch, ncp_recall, ncp_lookup_memo), earlier ones that are still in your transcript included."
+              }
+            },
+            "required": [
+              "agent_id",
+              "role",
+              "task",
+              "slot",
+              "intent",
+              "result_summary"
+            ]
+          }
+        },
+        {
+          "name": "ncp_remember",
+          "description": "Semantic memory layer: compile content into deterministic atoms, write them to the store with derived_from edges, and return the compilation result. No model call.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "Raw text content to compile into semantic memory"
+              },
+              "written_by": {
+                "type": "string",
+                "description": "Agent writing this memory"
+              },
+              "pipeline_id": {
+                "type": "string"
+              },
+              "max_atoms": {
+                "type": "integer",
+                "description": "Max atom chunks to produce (default 8)"
+              },
+              "signature": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "content"
+            ]
+          }
+        },
+        {
+          "name": "ncp_recall",
+          "description": "Semantic memory layer: query the store for previously compiled semantic memory atoms matching the given query. Returns the top-k chunks.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string",
+                "description": "Search query text"
+              },
+              "k": {
+                "type": "integer",
+                "description": "Number of results (default 5, max 20)"
+              },
+              "pipeline_id": {
+                "type": "string"
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "hybrid",
+                  "graph"
+                ],
+                "description": "Retrieval mode (default auto)"
+              },
+              "context_policy": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ]
+          }
+        },
+        {
+          "name": "ncp_fetch",
+          "description": "Retrieve additional chunks from the store mid-turn. Max 3 calls per turn.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string",
+                "description": "Specific description of needed context"
+              },
+              "layer": {
+                "type": "string",
+                "enum": [
+                  "episodic",
+                  "procedural",
+                  "semantic",
+                  "social",
+                  "any"
+                ],
+                "description": "Optional layer filter"
+              },
+              "k": {
+                "type": "integer",
+                "description": "Number of chunks (default 2, max 4)"
+              },
+              "diversity_limit": {
+                "type": "integer",
+                "description": "Max chunks per author. Default 2."
+              },
+              "agent_id": {
+                "type": "string",
+                "description": "Agent identifier to scope fetch budget"
+              },
+              "pipeline_id": {
+                "type": "string",
+                "description": "Pipeline identifier to scope fetch budget"
+              },
+              "session_id": "sess_sanitized_001",
+              "context_policy": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ]
+          }
+        },
+        {
+          "name": "ncp_record_outcome",
+          "description": "Record a task outcome. Give chunk_ids or turn_id; success raises author reputation, failure lowers it.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "success": {
+                "type": "boolean"
+              },
+              "chunk_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Credited chunk ids. Exclusive with turn_id."
+              },
+              "turn_id": "turn_sanitized_001",
+              "decision_id": {
+                "type": "string",
+                "description": "Decision (dec_...) resolved."
+              },
+              "outcome_id": {
+                "type": "string"
+              },
+              "weight": {
+                "type": "number",
+                "description": "0 < weight <= 1 (default 1)."
+              },
+              "note": {
+                "type": "string"
+              },
+              "agent_id": {
+                "type": "string",
+                "description": "Pipeline/task/slot default from its last context."
+              },
+              "ctx": {
+                "type": "object",
+                "description": "Optional: task, slot, model, benchmark, split, eval_source (self_report|verifier|human), output_tokens, input_tokens, turns"
+              },
+              "pipeline_id": {
+                "type": "string",
+                "description": "Required: the pipeline of the chunks."
+              }
+            }
+          }
+        },
+        {
+          "name": "ncp_lookup_memo",
+          "description": "Look up a recorded work memo by task+context signature (or explicit signature); returns it if fresh and verified.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task": {
+                "type": "string",
+                "description": "Task text for the signature (ignored if signature given)"
+              },
+              "context": {
+                "type": "string",
+                "description": "Optional context for the signature"
+              },
+              "signature": {
+                "type": "string",
+                "description": "Explicit signature (overrides task+context)"
+              },
+              "pipeline_id": {
+                "type": "string",
+                "description": "Optional scope; with model/provider it is hashed into the signature. Use the same values on record, lookup and verify."
+              },
+              "model": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "context_policy": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "name": "ncp_record_memo",
+          "description": "Record a signature-keyed work memo so redundant work can be skipped later.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task": {
+                "type": "string",
+                "description": "Task text for the signature (ignored if signature given)"
+              },
+              "context": {
+                "type": "string",
+                "description": "Optional context for the signature"
+              },
+              "chunk_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Chunk ids produced by this work"
+              },
+              "result_summary": {
+                "type": "string",
+                "description": "Optional result summary"
+              },
+              "signature": {
+                "type": "string",
+                "description": "Explicit signature (overrides task+context)"
+              },
+              "pipeline_id": {
+                "type": "string",
+                "description": "Optional scope; with model/provider it is hashed into the signature. Use the same values on record, lookup and verify."
+              },
+              "model": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "output_tokens_est": {
+                "type": "integer",
+                "description": "Optional real output token count (estimated from result_summary if omitted)"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "function",
+                  "class",
+                  "module"
+                ],
+                "description": "Optional shape of code in result_summary; it must parse as Python and contain a matching top-level def/class, else the memo is rejected (structural check only)."
+              },
+              "turn_id": "turn_sanitized_001"
+            },
+            "required": [
+              "task",
+              "chunk_ids"
+            ]
+          }
+        },
+        {
+          "name": "ncp_verify_memo",
+          "description": "Mark a recorded memo verified with an outcome score. Unverified memos are not returned by ncp_lookup_memo (unless [memoization].allow_unverified); call this after confirming the result was correct.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task": {
+                "type": "string",
+                "description": "Task text for the signature (ignored if signature given)"
+              },
+              "context": {
+                "type": "string",
+                "description": "Optional context for the signature"
+              },
+              "signature": {
+                "type": "string",
+                "description": "Explicit signature (overrides task+context)"
+              },
+              "pipeline_id": {
+                "type": "string",
+                "description": "Optional scope; with model/provider it is hashed into the signature. Use the same values on record, lookup and verify."
+              },
+              "model": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "outcome": {
+                "type": "number",
+                "description": "Outcome score (default 1.0 = confirmed good)."
+              },
+              "version": {
+                "type": "string",
+                "description": "Required: the version that ncp_record_memo or ncp_lookup_memo returned with the answer you checked. Another answer is not verified."
+              }
+            }
+          }
+        },
+        {
+          "name": "ncp_knowledge_status",
+          "description": "Unresolved dependency changes in a pipeline and, with task_id, whether what that task assumed still holds. requires_revalidation=true: check the task's sources again before you go on. Counts only what you may read. complete=false means the answer may miss something. Returns {available:false, error} when protected knowledge cannot be checked; then do not assume that anything is clear.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "pipeline_id": {
+                "type": "string",
+                "description": "Pipeline to report on."
+              },
+              "task_id": {
+                "type": "string",
+                "description": "Task whose registered assumptions are checked."
+              }
+            },
+            "required": [
+              "pipeline_id"
+            ]
+          }
+        },
+        {
+          "name": "ncp_knowledge_coverage",
+          "description": "Which requirements have enough current, independent evidence, and which are contested, stale, unverified or missing. Counts only what you may read. complete=false means the answer may miss something. Returns {available:false, error} when protected knowledge cannot be checked; then do not assume that anything is clear.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "pipeline_id": {
+                "type": "string",
+                "description": "Pipeline to report on."
+              },
+              "requirements": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 100,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "key": {
+                      "type": "string",
+                      "description": "What the evidence is about (its key: condition)."
+                    },
+                    "scope_id": {
+                      "type": "string",
+                      "description": "Default: the pipeline."
+                    },
+                    "freshness_seconds": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "min_roots": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Independent sources needed."
+                    },
+                    "severity": {
+                      "type": "string",
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high",
+                        "critical"
+                      ]
+                    },
+                    "require_verified": {
+                      "type": "boolean"
+                    },
+                    "description": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "key"
+                  ]
+                }
+              },
+              "checklist_id": {
+                "type": "string"
+              },
+              "checklist_version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "pipeline_id",
+              "requirements"
+            ]
+          }
+        },
+        {
+          "name": "ncp_knowledge_debt",
+          "description": "Ranked weak spots of a pipeline's knowledge: conflicts, stale or weak sources and unresolved dependency changes, each with the tasks it affects and a suggested check. Counts only what you may read. complete=false means the answer may miss something. Returns {available:false, error} when protected knowledge cannot be checked; then do not assume that anything is clear.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "pipeline_id": {
+                "type": "string",
+                "description": "Pipeline to report on."
+              },
+              "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "default": 20
+              }
+            },
+            "required": [
+              "pipeline_id"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

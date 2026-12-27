@@ -1,0 +1,15 @@
+{
+  "http_status": 200,
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"available\": true, \"truncated\": false, \"pipeline_id\": \"demo-kafka\", \"as_of\": \"2026-12-27T00:00:00+00:00\", \"complete\": true, \"checklist_id\": \"explicit\", \"checklist_version\": \"1\", \"assessed\": true, \"coverage_ratio\": 1.0, \"reasons\": [], \"counts\": {\"verified\": 1, \"contested\": 0, \"stale\": 0, \"unverified\": 0, \"missing\": 0, \"unknown\": 0}, \"requirements\": [{\"key\": \"partition_count\", \"scope_id\": \"demo-kafka\", \"status\": \"verified\", \"severity\": \"medium\", \"min_roots\": 1, \"independent_count\": 1, \"root_ids\": [\"ev_partition_250\"], \"evidence_ids\": [\"ev_partition_250\"], \"reasons\": [\"verified_independent\"], \"observed_at\": \"2026-12-27T00:00:00+00:00\", \"root_id_count\": 1, \"evidence_id_count\": 1}]}"
+        }
+      ]
+    }
+  }
+}

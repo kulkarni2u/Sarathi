@@ -1,0 +1,15 @@
+{
+  "http_status": 200,
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"available\": true, \"pipeline_id\": \"demo-kafka\", \"as_of\": \"2026-12-27T00:00:00+00:00\", \"complete\": true, \"truncated\": false, \"unresolved_impacts\": 0, \"requires_revalidation\": false, \"task\": {\"task_id\": \"task-scale-kafka-001\", \"status\": \"VALID\", \"checked_at\": \"2026-12-27T00:00:00+00:00\", \"registered\": true, \"revision\": 1, \"requires_revalidation\": false, \"warnings\": [], \"authorizes_write\": false, \"warning_count\": 0}}"
+        }
+      ]
+    }
+  }
+}

@@ -22,10 +22,22 @@ class NCPContextAdapter(NCPTransportMixin):
         mode: str = "direct",
         endpoint: str = "http://127.0.0.1:4242/mcp",
         run_path: str | Path = ".ncp/run.py",
+        *,
+        bearer_token: str | None = None,
+        principal_name: str | None = None,
+        context_tracker: Any = None,
     ):
         if mode not in ("direct", "mcp"):
             raise ValueError("mode must be 'direct' or 'mcp'")
-        super().__init__(mode=mode, endpoint=endpoint, run_path=run_path)
+        super().__init__(
+            mode=mode,
+            endpoint=endpoint,
+            run_path=run_path,
+            bearer_token=bearer_token,
+            principal_name=principal_name,
+            context_tracker=context_tracker,
+        )
+        self._last_context_id: str | None = None
 
     def check_available(self) -> bool:
         """Validate NCP connectivity. Returns True if reachable."""
@@ -228,6 +240,7 @@ class NCPContextAdapter(NCPTransportMixin):
     def _call_get_context(self, args: dict) -> str:
         """Call NCP get_context via direct API or MCP."""
         import subprocess, sys
+        self._last_context_id = None
         if self.mode == "direct":
             import json as _json
             result = subprocess.run(
@@ -247,11 +260,24 @@ class NCPContextAdapter(NCPTransportMixin):
                     "params": {"name": "ncp_get_context", "arguments": args},
                     "id": 1,
                 }
-                resp = httpx.post(self.endpoint, json=payload, timeout=30)
+                resp = httpx.post(
+                    self.endpoint,
+                    headers=self._auth_headers(),
+                    json=payload,
+                    timeout=30,
+                )
                 resp.raise_for_status()
                 result = resp.json()
-                # ncp_get_context returns {"context": "<pidgin>", "retrieved_chunk_ids": [...]}.
+                # ncp_get_context returns {"context": "<pidgin>", "retrieved_chunk_ids": [...], "context_id": "..."}.
                 decoded = _mcp_tool_result(result)
+                context_id = decoded.get("context_id")
+                if isinstance(context_id, str) and context_id:
+                    self._last_context_id = context_id
+                    self._note_context_id(
+                        context_id,
+                        principal=self.principal_name,
+                        pipeline_id=str(args.get("pipeline_id")) if args.get("pipeline_id") else None,
+                    )
                 context = decoded.get("context", "")
                 retrieved = decoded.get("retrieved_chunk_ids")
                 if isinstance(retrieved, list):
@@ -304,6 +330,20 @@ class NCPContextAdapter(NCPTransportMixin):
         constraints = task_packet.get("review_criteria", [])
         acceptance_criteria = task_packet.get("acceptance_criteria", [])
 
+        compilation: dict[str, Any] = {
+            "ncp_mode": self.mode,
+            "ncp_conscious": conscious_section,
+        }
+        if self._last_context_id:
+            compilation["ncp_context_id"] = self._last_context_id
+        if self.context_tracker is not None:
+            tracked = self.context_tracker.get_context_ids(
+                principal=self.principal_name,
+                pipeline_id=conscious_section.get("pipeline_id"),
+            )
+            if tracked:
+                compilation["ncp_context_ids"] = tracked
+
         return {
             "role": role,
             "phase": phase,
@@ -318,9 +358,6 @@ class NCPContextAdapter(NCPTransportMixin):
                 "token_budget": token_budget if token_budget is not None else 3000,
             },
             "source_artifacts": [],
-            "compilation": {
-                "ncp_mode": self.mode,
-                "ncp_conscious": conscious_section,
-            },
+            "compilation": compilation,
         }
 

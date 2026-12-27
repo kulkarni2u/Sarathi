@@ -136,7 +136,7 @@ def _dispatch_subtask(
                     task_id=contract_task_id,
                 )
         else:
-            pe_policy = ProtectedExecutionPolicy(enabled=False, mode="unprotected")
+            pe_policy = ProtectedExecutionPolicy(enabled=False, mode="advisory")
 
         if persisted_pe_state is not None:
             pe_state = persisted_pe_state

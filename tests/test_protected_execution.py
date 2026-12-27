@@ -1147,7 +1147,7 @@ def test_full_engine_apply_approval_routes_protected_pause(tmp_path, monkeypatch
         assert reloaded_ctx is not None
         assert reloaded_ctx.protected_state["approval_granted"] is True
         assert reloaded_ctx.protected_state["approval_revision"] == 2
-        assert reloaded_ctx.stop_reason is None
+        assert reloaded_ctx.protected_state["last_check_status"] == "READY"
 
 
 def test_engine_persistence_restart_roundtrip_with_lost_ack_reconciliation(tmp_path):

@@ -113,6 +113,21 @@ def test_fixture_status_valid_passes_and_never_authorizes_write():
     assert res.authorizes_write is False
 
 
+def test_fixture_tools_list_preserves_protected_schemas():
+    tools = _load_fixture("tools_list")["body"]["result"]["tools"]
+    by_name = {t["name"]: t for t in tools}
+    assert len(tools) == 15
+    assert "context_ids" in by_name["ncp_post_turn"]["inputSchema"]["properties"]
+    assert "pipeline_id" in by_name["ncp_record_outcome"]["inputSchema"]["properties"]
+    assert "turn_id" in by_name["ncp_record_memo"]["inputSchema"]["properties"]
+    assert "version" in by_name["ncp_verify_memo"]["inputSchema"]["properties"]
+    for name in ("ncp_get_context", "ncp_post_turn", "ncp_fetch", "ncp_record_outcome", "ncp_record_memo"):
+        props = by_name[name]["inputSchema"]["properties"]
+        for key in ("session_id", "as_of", "turn_id"):
+            if key in props:
+                assert isinstance(props[key], dict), f"{name}.{key} must be a schema dict"
+
+
 def test_fixture_status_revision_mismatch_pauses():
     client = _make_client("status_valid")
     res = client.check_status(

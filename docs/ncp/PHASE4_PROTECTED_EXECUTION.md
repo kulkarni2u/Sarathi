@@ -120,3 +120,11 @@ To suspend protected work safely while preserving holds and audit state:
   `ncp_write_memory`, `ncp_emit_whisper`, `ncp_record_outcome`, `ncp_fetch`)
   send bearer auth headers when configured, and cost `ncp_post_turn` calls
   carry tracked `context_ids` for the task's `pipeline_id`.
+- Explicit scope notes for built-in phases:
+  - Target CAS write gating runs when callers invoke
+    `ProtectedExecutionGate.execute_protected_write(...)` or dispatch with
+    `constraints={"protected_write": True, ...}`; built-in coding-agent
+    dispatches and `providers._dispatch_subtask` run pre-dispatch gating.
+  - Standalone `ncp_post_turn` emission on zero-usage turns is deferred; cost
+    `ncp_post_turn` calls emit tracked `context_ids` whenever token usage is
+    recorded for the task's `pipeline_id`.

@@ -555,6 +555,13 @@
                     "src"
                   ]
                 }
+              },
+              "context_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Required for the turn to be shown again: the context_id of every answer this turn uses (ncp_get_context, ncp_fetch, ncp_recall, ncp_lookup_memo), earlier ones that are still in your transcript included."
               }
             },
             "required": [
@@ -723,6 +730,10 @@
               "ctx": {
                 "type": "object",
                 "description": "Optional: task, slot, model, benchmark, split, eval_source (self_report|verifier|human), output_tokens, input_tokens, turns"
+              },
+              "pipeline_id": {
+                "type": "string",
+                "description": "Required: the pipeline of the chunks."
               }
             }
           }
@@ -812,6 +823,10 @@
                   "module"
                 ],
                 "description": "Optional shape of code in result_summary; it must parse as Python and contain a matching top-level def/class, else the memo is rejected (structural check only)."
+              },
+              "turn_id": {
+                "type": "string",
+                "description": "Required: the posted turn this memo is about. It rests on the same chunks."
               }
             },
             "required": [
@@ -851,6 +866,10 @@
               "outcome": {
                 "type": "number",
                 "description": "Outcome score (default 1.0 = confirmed good)."
+              },
+              "version": {
+                "type": "string",
+                "description": "Required: the version that ncp_record_memo or ncp_lookup_memo returned with the answer you checked. Another answer is not verified."
               }
             }
           }

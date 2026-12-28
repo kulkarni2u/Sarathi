@@ -5,8 +5,8 @@ protected execution policy (`policy-pack/protected-execution.md`) against an NCP
 Phase 3+ server (`neural-context-protocol >= 1.9.7,<2.0.0`).
 
 Tested NCP baseline commit: `103bcfcfe21dc7a0aa8a3ba2f0cfa7570fc9fc87`
-(Python 3.11+, SQLite backend, `[knowledge]` enabled with `profile = "standard"`
-or `"full"`).
+(Python 3.11+, SQLite and pgvector + Redis backends, `[knowledge]` enabled with
+`profile = "standard"` or `"full"`).
 
 ## 1. Enable NCP knowledge tools and authenticated principals
 
@@ -82,9 +82,10 @@ To suspend protected work safely while preserving holds and audit state:
   restarts (causing NCP to record `sources_recorded=false` for unknown IDs).
 - `ncp_knowledge_status` requires `expected_contract_revision` to match an
   integer revision; floating-point or boolean revisions are rejected.
-- `tests/fixtures/ncp_phase4/` fixtures were captured against SQLite backend;
-  live pgvector + Redis joint acceptance requires Phase 4A candidate services
-  and is marked pending.
+- `tests/fixtures/ncp_phase4/` fixtures were captured against the SQLite backend.
+  The joint tests in `tests/test_protected_execution.py` run a live NCP server on
+  SQLite, and on pgvector + Redis when `SARATHI_NCP_PGVECTOR_DSN` and
+  `SARATHI_NCP_REDIS_URL` name disposable services (CI provides both).
 - In NCP's coverage engine, a chunk whose `source_refs` cites a subsequently
   retired chunk reports `status = "unknown"` (`missing_ancestry`). Keep
   hold-resolution evidence chunks on a distinct condition key and publish a

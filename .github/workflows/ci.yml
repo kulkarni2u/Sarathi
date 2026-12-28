@@ -48,7 +48,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@103bcfcfe21dc7a0aa8a3ba2f0cfa7570fc9fc87"
+          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@554fb4d1edae205bfa088e4c219893dc581978be"
           python -m pip install -e ".[tui]"
           python -c "import ncp.consistency, ncp.integration.service"
           python -m pip install pytest
@@ -57,7 +57,24 @@ jobs:
         env:
           SARATHI_NCP_PGVECTOR_DSN: postgresql://postgres:postgres@127.0.0.1:5432/ncp
           SARATHI_NCP_REDIS_URL: redis://127.0.0.1:6379/0
-        run: pytest -q
+        run: pytest -q -rs --junitxml=tests.xml
+
+      # A skip would leave the job green, so the four cases are required by name.
+      - name: Require the restored-sidecar cases to have run
+        run: |
+          python - <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          test = "test_joint_restored_sidecar_pauses_until_a_reviewer_reopens_it"
+          wanted = {f"{test}[{store}-{how}]" for store in ("sqlite", "pgvector")
+                    for how in ("copied_by_hand", "with_restore")}
+          passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
+                    if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}
+          for name in sorted(wanted):
+              print("passed " if name in passed else "MISSING", name)
+          sys.exit(bool(wanted - passed))
+          EOF
 
   web:
     runs-on: ubuntu-latest

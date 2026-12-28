@@ -4,7 +4,7 @@ This document describes how to enable, operate, and roll back Sarathi's opt-in
 protected execution policy (`policy-pack/protected-execution.md`) against an NCP
 Phase 3+ server (`neural-context-protocol >= 1.9.7,<2.0.0`).
 
-Tested NCP baseline commit: `103bcfcfe21dc7a0aa8a3ba2f0cfa7570fc9fc87`
+Tested NCP baseline commit: `554fb4d1edae205bfa088e4c219893dc581978be`
 (Python 3.11+, SQLite and pgvector + Redis backends, `[knowledge]` enabled with
 `profile = "standard"` or `"full"`).
 
@@ -92,7 +92,8 @@ To suspend protected work safely while preserving holds and audit state:
   SQLite, and on pgvector + Redis when `SARATHI_NCP_PGVECTOR_DSN` and
   `SARATHI_NCP_REDIS_URL` name disposable services (CI provides both).
   The scenario with a restored sidecar is skipped if the installed NCP has no
-  `ncp knowledge reopen`, as is the case for the baseline named above.
+  `ncp knowledge reopen`. The baseline named above has it, and CI fails if one of
+  its four cases did not run.
 - In NCP's coverage engine, a chunk whose `source_refs` cites a subsequently
   retired chunk reports `status = "unknown"` (`missing_ancestry`). Keep
   hold-resolution evidence chunks on a distinct condition key and publish a

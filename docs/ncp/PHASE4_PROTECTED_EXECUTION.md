@@ -4,7 +4,7 @@ This document describes how to enable, operate, and roll back Sarathi's opt-in
 protected execution policy (`policy-pack/protected-execution.md`) against an NCP
 Phase 3+ server (`neural-context-protocol >= 1.9.7,<2.0.0`).
 
-Tested NCP baseline commit: `7a729d3737ff832d9eddeb7e04b8ca6d863f5990`
+Tested NCP baseline commit: `103bcfcfe21dc7a0aa8a3ba2f0cfa7570fc9fc87`
 (Python 3.11+, SQLite backend, `[knowledge]` enabled with `profile = "standard"`
 or `"full"`).
 

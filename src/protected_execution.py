@@ -16,11 +16,13 @@ policy (``policy-pack/protected-execution.md``). Protected tasks:
 from __future__ import annotations
 
 import logging
+import random
 import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -473,6 +475,25 @@ def build_initial_state(policy: ProtectedExecutionPolicy, task_id: str) -> Prote
     )
 
 
+class ClaimStoreUnavailable(sqlite3.OperationalError):
+    """The claim store stayed locked by another worker for its whole time limit.
+
+    Nothing was changed. Protected work pauses; the claims file must be kept.
+    """
+
+    reason_code = "claim_store_unavailable"
+    next_step = (
+        "Claim store is locked by another worker or process; find what holds it, keep the "
+        "claims file, and retry with the same idempotency_key."
+    )
+
+
+def _is_lock_contention(exc: sqlite3.Error) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    # The low byte is the primary code; BUSY_SNAPSHOT, BUSY_RECOVERY and the like extend it.
+    return code is not None and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 class DurableWriteClaimStore:
     """SQLite WAL durable claim store shared across workers and processes.
 
@@ -481,22 +502,46 @@ class DurableWriteClaimStore:
     or replays of completed operations from clearing another unresolved claim.
     """
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, lock_timeout_seconds: float = 30.0) -> None:
         self.db_path = Path(db_path)
+        self.lock_timeout_seconds = lock_timeout_seconds
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=FULL")
-        conn.execute("PRAGMA busy_timeout=30000")
-        return conn
+    def _initialize(self) -> None:
+        """Create the database, switch it to WAL and create the schema, once per file.
 
-    def _init_schema(self) -> None:
-        conn = self._connect()
+        Any number of threads and processes may do this together. SQLite refuses the
+        switch to WAL at once, without waiting for the busy timeout, while a peer holds
+        the reserved lock, so contention is retried here until ``lock_timeout_seconds``.
+        """
+        deadline = time.monotonic() + self.lock_timeout_seconds
+        delay = 0.005
+        while True:
+            remaining = deadline - time.monotonic()
+            try:
+                # Short waits per statement keep one attempt from overrunning the deadline.
+                self._initialize_once(busy_seconds=min(max(remaining, 0.0), 1.0))
+                return
+            except sqlite3.OperationalError as exc:
+                if not _is_lock_contention(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ClaimStoreUnavailable(
+                        f"claim store still locked after {self.lock_timeout_seconds:g}s: {exc}"
+                    ) from exc
+            # Jitter keeps workers that collided once from colliding in step again.
+            time.sleep(min(delay * random.uniform(0.5, 1.5), remaining))
+            delay = min(delay * 2, 0.25)
+
+    def _initialize_once(self, *, busy_seconds: float) -> None:
+        conn = sqlite3.connect(str(self.db_path), timeout=busy_seconds, isolation_level=None)
         try:
+            if self._journal_mode(conn) != "wal":
+                conn.execute("PRAGMA journal_mode=WAL")
+                self._require_wal(conn)
+            conn.execute("PRAGMA synchronous=FULL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS protected_write_claims (
@@ -516,12 +561,45 @@ class DurableWriteClaimStore:
             conn.close()
 
     @staticmethod
+    def _journal_mode(conn: sqlite3.Connection) -> str:
+        return str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+
+    def _require_wal(self, conn: sqlite3.Connection) -> None:
+        mode = self._journal_mode(conn)
+        if mode != "wal":
+            raise sqlite3.DatabaseError(f"claim store requires WAL journal mode, found {mode!r}")
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Open the initialized store for one operation, and always close it.
+
+        Closing rolls back a transaction that an error left open.
+        Never creates the file: an empty replacement would forget unresolved writes.
+        """
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(
+                f"{self.db_path.absolute().as_uri()}?mode=rw",
+                uri=True, timeout=self.lock_timeout_seconds, isolation_level=None,
+            )
+            conn.row_factory = sqlite3.Row
+            self._require_wal(conn)
+            conn.execute("PRAGMA synchronous=FULL")
+            yield conn
+        except sqlite3.OperationalError as exc:
+            if _is_lock_contention(exc):
+                raise ClaimStoreUnavailable(f"claim store is locked: {exc}") from exc
+            raise
+        finally:
+            if conn is not None:
+                conn.close()
+
+    @staticmethod
     def _row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return dict(row) if row is not None else None
 
     def get(self, pipeline_id: str, task_id: str, idempotency_key: str) -> dict[str, Any] | None:
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT pipeline_id, task_id, idempotency_key, owner_id, status,
@@ -532,14 +610,11 @@ class DurableWriteClaimStore:
                 (pipeline_id, task_id, idempotency_key),
             ).fetchone()
             return self._row_dict(row)
-        finally:
-            conn.close()
 
     def find_other_in_flight(
         self, pipeline_id: str, task_id: str, *, exclude_key: str | None = None
     ) -> dict[str, Any] | None:
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             if exclude_key is None:
                 row = conn.execute(
                     """
@@ -564,8 +639,6 @@ class DurableWriteClaimStore:
                     (pipeline_id, task_id, exclude_key),
                 ).fetchone()
             return self._row_dict(row)
-        finally:
-            conn.close()
 
     def acquire(
         self,
@@ -578,8 +651,7 @@ class DurableWriteClaimStore:
     ) -> tuple[str, dict[str, Any] | None]:
         """Atomically inspect or acquire an ``in_flight`` claim for ``idempotency_key``."""
         now = datetime.now(timezone.utc).isoformat()
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 """
@@ -645,12 +717,6 @@ class DurableWriteClaimStore:
             ).fetchone()
             conn.execute("COMMIT")
             return "acquired", self._row_dict(row)
-        except Exception:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
 
     def _set_status(
         self,
@@ -664,8 +730,7 @@ class DurableWriteClaimStore:
         allowed_from_statuses: tuple[str, ...] | None = None,
     ) -> bool:
         now = datetime.now(timezone.utc).isoformat()
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             clauses = [
                 "pipeline_id = ?",
@@ -699,12 +764,6 @@ class DurableWriteClaimStore:
             updated = cur.rowcount > 0
             conn.execute("COMMIT")
             return updated
-        except Exception:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
 
     def mark_committed(
         self,
@@ -771,8 +830,10 @@ class ProtectedExecutionGate:
         client_factory: Callable[[ProtectedExecutionPolicy, PrincipalContext | None], NCPKnowledgeClient] | None = None,
         default_endpoint: str = "http://127.0.0.1:4242/mcp",
         default_mode: str = "mcp",
-        claim_store: DurableWriteClaimStore | None = None,
+        claim_store: DurableWriteClaimStore | str | Path | None = None,
     ) -> None:
+        """``claim_store`` given as a path is opened by the first protected write, so that a
+        store which cannot be opened yet pauses the task instead of raising here."""
         self._client = client
         self._claim_store = claim_store
         self._client_factory = client_factory
@@ -1160,7 +1221,7 @@ class ProtectedExecutionGate:
         write_fn: Callable[[str | int, str], dict[str, Any]],
         reconcile_fn: Callable[[str], dict[str, Any]] | None = None,
         persist_fn: Callable[[ProtectedTaskState], None] | None = None,
-        claim_store: DurableWriteClaimStore | None = None,
+        claim_store: DurableWriteClaimStore | str | Path | None = None,
         owner_id: str | None = None,
         claim_lease_seconds: float | None = None,
         allow_takeover: bool = False,
@@ -1168,8 +1229,78 @@ class ProtectedExecutionGate:
         idempotency_key: str | None = None,
         principal: PrincipalContext | None = None,
     ) -> ProtectedWriteOutcome:
-        """Run a guarded write with CAS precondition, durable claim, and lost-ack reconciliation."""
-        active_claim_store = claim_store if claim_store is not None else self._claim_store
+        """Run a guarded write with CAS precondition, durable claim, and lost-ack reconciliation.
+
+        A claim store that stays locked pauses the task (``claim_store_unavailable``) before
+        the target is called. If the target may already have been called, the write stays
+        pending and must be reconciled.
+        """
+        try:
+            return self._execute_protected_write(
+                policy,
+                state,
+                task_id,
+                target_supports_cas=target_supports_cas,
+                expected_target_revision=expected_target_revision,
+                write_fn=write_fn,
+                reconcile_fn=reconcile_fn,
+                persist_fn=persist_fn,
+                claim_store=self._open_claim_store(claim_store),
+                owner_id=owner_id,
+                claim_lease_seconds=claim_lease_seconds,
+                allow_takeover=allow_takeover,
+                approval_revision=approval_revision,
+                idempotency_key=idempotency_key,
+                principal=principal,
+            )
+        except ClaimStoreUnavailable as exc:
+            # A pending key is recorded before the target is called or reconciled.
+            unresolved = state.pending_write_idempotency_key if state.ambiguous_write else None
+            reason = "ambiguous_write_reconciliation_required" if state.ambiguous_write else exc.reason_code
+            state.last_check_status = "PAUSED"
+            state.pause_reason = reason
+            state.next_step = exc.next_step
+            state.add_audit_event(stage="write", outcome="paused", reason_code=exc.reason_code)
+            if persist_fn is not None:
+                persist_fn(state)
+            return ProtectedWriteOutcome(
+                committed=False,
+                reconciled=False,
+                reason_code=reason,
+                next_step=exc.next_step,
+                idempotency_key=unresolved or idempotency_key,
+                ambiguous=state.ambiguous_write,
+            )
+
+    def _open_claim_store(
+        self, claim_store: DurableWriteClaimStore | str | Path | None
+    ) -> DurableWriteClaimStore | None:
+        if claim_store is not None:
+            return claim_store if isinstance(claim_store, DurableWriteClaimStore) else DurableWriteClaimStore(claim_store)
+        if isinstance(self._claim_store, (str, Path)):
+            self._claim_store = DurableWriteClaimStore(self._claim_store)
+        return self._claim_store
+
+    def _execute_protected_write(
+        self,
+        policy: ProtectedExecutionPolicy,
+        state: ProtectedTaskState,
+        task_id: str,
+        *,
+        target_supports_cas: bool,
+        expected_target_revision: str | int,
+        write_fn: Callable[[str | int, str], dict[str, Any]],
+        reconcile_fn: Callable[[str], dict[str, Any]] | None,
+        persist_fn: Callable[[ProtectedTaskState], None] | None,
+        claim_store: DurableWriteClaimStore | None,
+        owner_id: str | None,
+        claim_lease_seconds: float | None,
+        allow_takeover: bool,
+        approval_revision: int | None,
+        idempotency_key: str | None,
+        principal: PrincipalContext | None,
+    ) -> ProtectedWriteOutcome:
+        active_claim_store = claim_store
         if persist_fn is None and active_claim_store is None:
             return ProtectedWriteOutcome(
                 committed=False,
@@ -1250,6 +1381,10 @@ class ProtectedExecutionGate:
         def _reconcile_pending(
             pending_key: str, *, claim_row: dict[str, Any] | None = None
         ) -> ProtectedWriteOutcome:
+            # Unresolved until proven otherwise, also if the claim store fails underneath.
+            if state.pending_write_idempotency_key in (None, pending_key):
+                state.pending_write_idempotency_key = pending_key
+                state.ambiguous_write = True
             if reconcile_fn is None:
                 state.pending_write_idempotency_key = pending_key
                 state.ambiguous_write = True

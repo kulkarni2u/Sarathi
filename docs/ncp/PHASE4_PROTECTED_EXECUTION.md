@@ -58,6 +58,7 @@ pauses with `stop_reason = "protected_execution_paused"` and
 | `approval_required` | Write attempted without revision-bound approval | Record human approval bound to current contract revision |
 | `target_precondition_missing` / `target_revision_conflict` | Target lacks CAS or revision moved before write | Refresh target state, replan, and re-approve |
 | `ambiguous_write_reconciliation_required` | Write ack lost or unrecognized outcome | Reconcile durable `pending_write_idempotency_key` against target before retrying |
+| `claim_store_unavailable` | The claims database stayed locked for its whole `lock_timeout_seconds` (default 30). The target was not called | Find what holds the lock, keep the claims file, and retry with the same `idempotency_key` |
 | `unsupported_tools` / `missing_principal` / `principal_unauthorized` / `access_denied` | Server missing knowledge tools or auth failed | Enable `[knowledge]` + `profile="standard"/"full"` and verify principal grants |
 | `truncated_response` / `incomplete_report` / `malformed_response` | Response incomplete or invalid | Fix report scope/limits or server issue; truncated data never passes |
 | `mcp_unavailable` / `mcp_timeout` | Transport outage after bounded retries | Restore MCP server connectivity and retry |
@@ -116,6 +117,14 @@ To suspend protected work safely while preserving holds and audit state:
   concurrent writes per `(pipeline_id, task_id, key)`, fails closed on
   `reconcile_fn` errors, and clears all approval fields on stale/conflict
   verdicts.
+- `DurableWriteClaimStore` may be opened by any number of threads and processes
+  at once, also when the file does not exist yet. First use retries lock
+  contention for `lock_timeout_seconds` and then raises `ClaimStoreUnavailable`;
+  every other error is raised at once. Later connections never create the file.
+  Give `ProtectedExecutionGate` or `execute_protected_write` the claims **path**
+  instead of an open store, and a store that cannot be opened pauses the task
+  (`claim_store_unavailable`) without calling the target.
+  `scripts/claim_store_cold_start.py` stresses this.
 - All MCP HTTP transport calls (`ncp_get_context`, `ncp_post_turn`,
   `ncp_write_memory`, `ncp_emit_whisper`, `ncp_record_outcome`, `ncp_fetch`)
   send bearer auth headers when configured, and cost `ncp_post_turn` calls

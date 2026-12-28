@@ -1233,25 +1233,17 @@ class Engine:
             is_controlled_write = bool(
                 constraints.get("protected_write") or constraints.get("controlled_writer")
             )
-            if is_controlled_write:
-                verdict = self.protected_gate.evaluate_before_write(
-                    policy,
-                    state,
-                    task.task_id,
-                    target_supports_cas=bool(constraints.get("target_supports_cas", False)),
-                    planned_target_revision=constraints.get("expected_target_revision"),
-                    approval_revision=constraints.get("approval_revision"),
-                    idempotency_key=constraints.get("idempotency_key"),
-                    require_idempotency_key=True,
-                )
-            elif perm_mode in ("read_write", "full"):
-                # Evidence check at dispatch time cannot authorize a later mutation.
+            if perm_mode in ("read_write", "full"):
+                # A dispatch request cannot self-authorize read_write/full permissions by
+                # declaring controlled_writer/protected_write; mutations must execute
+                # through ProtectedExecutionGate.execute_protected_write (durable writer).
                 self._sync_protected_context_ids(state, principal=policy.principal_name)
                 state.last_check_status = "PAUSED"
                 state.pause_reason = "controlled_writer_required"
                 state.next_step = (
-                    "Protected agents run read-only; route mutations through a controlled writer "
-                    "with current approval, concrete target revision, CAS, and idempotency_key."
+                    "Protected agents run read-only; route mutations through "
+                    "ProtectedExecutionGate.execute_protected_write with current approval, "
+                    "concrete target revision, CAS, durable persistence, and idempotency_key."
                 )
                 state.add_audit_event(
                     stage="before_dispatch",
@@ -1266,12 +1258,23 @@ class Engine:
                 except Exception:
                     logger.exception("Failed to persist paused task %s", task.task_id)
                 return "controlled_writer_required"
+            if is_controlled_write:
+                verdict = self.protected_gate.evaluate_before_write(
+                    policy,
+                    state,
+                    task.task_id,
+                    target_supports_cas=bool(constraints.get("target_supports_cas", False)),
+                    planned_target_revision=constraints.get("expected_target_revision"),
+                    approval_revision=constraints.get("approval_revision"),
+                    idempotency_key=constraints.get("idempotency_key"),
+                    require_idempotency_key=True,
+                )
             else:
                 verdict = self.protected_gate.evaluate_before_dispatch(policy, state, task.task_id)
-                if verdict.allowed:
-                    # Clamp non-writer protected dispatches to read_only so agents cannot mutate directly.
-                    constraints["permission_mode"] = "read_only"
-                    request.constraints = constraints
+            if verdict.allowed:
+                # Every allowed protected agent dispatch runs strictly read_only.
+                constraints["permission_mode"] = "read_only"
+                request.constraints = constraints
             self._sync_protected_context_ids(state, principal=policy.principal_name)
             task.protected_state = state.to_dict()
             if not verdict.allowed:

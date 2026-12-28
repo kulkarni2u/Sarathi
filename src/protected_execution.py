@@ -661,45 +661,41 @@ class DurableWriteClaimStore:
         *,
         new_target_revision: str | int | None = None,
         expected_owner_id: str | None = None,
+        allowed_from_statuses: tuple[str, ...] | None = None,
     ) -> bool:
         now = datetime.now(timezone.utc).isoformat()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            clauses = [
+                "pipeline_id = ?",
+                "task_id = ?",
+                "idempotency_key = ?",
+            ]
+            params: list[Any] = [
+                status,
+                str(new_target_revision) if new_target_revision is not None else None,
+                now,
+                pipeline_id,
+                task_id,
+                idempotency_key,
+            ]
             if expected_owner_id is not None:
-                cur = conn.execute(
-                    """
-                    UPDATE protected_write_claims
-                    SET status = ?, new_target_revision = ?, updated_at = ?
-                    WHERE pipeline_id = ? AND task_id = ? AND idempotency_key = ?
-                      AND owner_id = ?
-                    """,
-                    (
-                        status,
-                        str(new_target_revision) if new_target_revision is not None else None,
-                        now,
-                        pipeline_id,
-                        task_id,
-                        idempotency_key,
-                        expected_owner_id,
-                    ),
-                )
-            else:
-                cur = conn.execute(
-                    """
-                    UPDATE protected_write_claims
-                    SET status = ?, new_target_revision = ?, updated_at = ?
-                    WHERE pipeline_id = ? AND task_id = ? AND idempotency_key = ?
-                    """,
-                    (
-                        status,
-                        str(new_target_revision) if new_target_revision is not None else None,
-                        now,
-                        pipeline_id,
-                        task_id,
-                        idempotency_key,
-                    ),
-                )
+                clauses.append("owner_id = ?")
+                params.append(expected_owner_id)
+            if allowed_from_statuses:
+                placeholders = ", ".join("?" for _ in allowed_from_statuses)
+                clauses.append(f"status IN ({placeholders})")
+                params.extend(allowed_from_statuses)
+            where_sql = " AND ".join(clauses)
+            cur = conn.execute(
+                f"""
+                UPDATE protected_write_claims
+                SET status = ?, new_target_revision = ?, updated_at = ?
+                WHERE {where_sql}
+                """,
+                params,
+            )
             updated = cur.rowcount > 0
             conn.execute("COMMIT")
             return updated
@@ -717,9 +713,15 @@ class DurableWriteClaimStore:
         idempotency_key: str,
         *,
         new_target_revision: str | int | None = None,
-    ) -> None:
-        self._set_status(
-            pipeline_id, task_id, idempotency_key, "committed", new_target_revision=new_target_revision
+    ) -> bool:
+        # Once committed, a claim is terminal and must not be overwritten.
+        return self._set_status(
+            pipeline_id,
+            task_id,
+            idempotency_key,
+            "committed",
+            new_target_revision=new_target_revision,
+            allowed_from_statuses=("in_flight", "absent", "conflict"),
         )
 
     def mark_absent(
@@ -730,16 +732,33 @@ class DurableWriteClaimStore:
         *,
         expected_owner_id: str | None = None,
     ) -> bool:
+        # Delayed reconciliation may only release an in_flight claim, never a committed one.
         return self._set_status(
             pipeline_id,
             task_id,
             idempotency_key,
             "absent",
             expected_owner_id=expected_owner_id,
+            allowed_from_statuses=("in_flight",),
         )
 
-    def mark_conflict(self, pipeline_id: str, task_id: str, idempotency_key: str) -> None:
-        self._set_status(pipeline_id, task_id, idempotency_key, "conflict")
+    def mark_conflict(
+        self,
+        pipeline_id: str,
+        task_id: str,
+        idempotency_key: str,
+        *,
+        expected_owner_id: str | None = None,
+    ) -> bool:
+        # A conflict update may only transition an in_flight claim, never a committed one.
+        return self._set_status(
+            pipeline_id,
+            task_id,
+            idempotency_key,
+            "conflict",
+            expected_owner_id=expected_owner_id,
+            allowed_from_statuses=("in_flight",),
+        )
 
 
 class ProtectedExecutionGate:
@@ -1315,20 +1334,25 @@ class ProtectedExecutionGate:
                             ambiguous=True,
                         )
                     owner_guard = (
-                        None
-                        if (allow_takeover or claim_lease_seconds is not None or effective_row is None)
+                        str(effective_row["owner_id"])
+                        if effective_row is not None and effective_row.get("owner_id") is not None
                         else claim_owner
                     )
                     released = active_claim_store.mark_absent(
                         pipeline_id, task_id, pending_key, expected_owner_id=owner_guard
                     )
                     if not released:
+                        latest = active_claim_store.get(pipeline_id, task_id, pending_key)
+                        if latest is not None and latest.get("status") == "committed":
+                            return _replay_completed(
+                                pending_key, new_rev=latest.get("new_target_revision")
+                            )
                         state.pending_write_idempotency_key = pending_key
                         state.ambiguous_write = True
                         state.last_check_status = "PAUSED"
                         state.pause_reason = "ambiguous_write_reconciliation_required"
                         state.next_step = (
-                            "Claim owner changed during reconciliation; keep paused until operator verifies target state."
+                            "Claim state changed during reconciliation; keep paused until operator verifies target state."
                         )
                         _persist()
                         return ProtectedWriteOutcome(
@@ -1511,7 +1535,15 @@ class ProtectedExecutionGate:
 
             if isinstance(result, Mapping) and result.get("conflict") is True:
                 if active_claim_store is not None:
-                    active_claim_store.mark_conflict(pipeline_id, task_id, key)
+                    marked = active_claim_store.mark_conflict(
+                        pipeline_id, task_id, key, expected_owner_id=claim_owner
+                    )
+                    if not marked:
+                        latest = active_claim_store.get(pipeline_id, task_id, key)
+                        if latest is not None and latest.get("status") == "committed":
+                            return _replay_completed(
+                                key, new_rev=latest.get("new_target_revision")
+                            )
                 self._clear_approval(state)
                 state.pending_write_idempotency_key = None
                 state.ambiguous_write = False

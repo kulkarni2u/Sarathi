@@ -1740,5 +1740,132 @@ def test_reconcile_absent_does_not_clear_another_live_owners_claim(tmp_path):
     assert claim_store.get("demo-kafka", "t-live-own", "op-1")["status"] == "absent"
 
 
+def test_self_declared_controlled_writer_cannot_retain_read_write_or_full_permissions(tmp_path):
+    policy_dir = tmp_path / "policy-pack"
+    _write_protected_policy(policy_dir, expected_revision=1)
+    rev = {"value": 1}
+    gate = ProtectedExecutionGate(client=_mock_valid_client(rev))
+    dispatcher = _CountingDispatcher()
+    engine = Engine(policy_pack_path=str(policy_dir), dispatcher=dispatcher, protected_gate=gate, ncp_enabled=False)
+    task = TaskContext(task_id="guard-spoof-1", description="Scale", complexity=Complexity.LOW)
+    policy, state = engine._resolve_protected_execution(task)
+    state.approval_granted = True
+    state.approved_by = "reviewer"
+    state.approval_revision = 1
+    state.planned_contract_revision = 1
+    engine._install_protected_dispatch_guard(task, policy, state)
+    try:
+        for flag in ("controlled_writer", "protected_write"):
+            for mode in ("read_write", "full"):
+                resp = engine.dispatcher.dispatch(
+                    DispatchRequest(
+                        mode="execute",
+                        task_id="guard-spoof-1",
+                        phase="Build",
+                        prompt="mutate without durable writer",
+                        constraints={
+                            flag: True,
+                            "permission_mode": mode,
+                            "target_supports_cas": True,
+                            "expected_target_revision": 1,
+                            "idempotency_key": "idem-spoof",
+                            "approval_revision": 1,
+                        },
+                    )
+                )
+                assert resp.success is False, f"{flag} + {mode} must be blocked"
+                assert resp.error == "controlled_writer_required"
+        assert len(dispatcher.calls) == 0
+
+        # Even with valid write preconditions and omitted permission_mode, allowed dispatch is clamped read_only.
+        ok_resp = engine.dispatcher.dispatch(
+            DispatchRequest(
+                mode="execute",
+                task_id="guard-spoof-1",
+                phase="Build",
+                prompt="check write preconditions",
+                constraints={
+                    "controlled_writer": True,
+                    "target_supports_cas": True,
+                    "expected_target_revision": 1,
+                    "idempotency_key": "idem-spoof-ro",
+                    "approval_revision": 1,
+                },
+            )
+        )
+        assert ok_resp.success is True
+        assert dispatcher.calls[-1].constraints["permission_mode"] == "read_only"
+    finally:
+        engine._clear_protected_dispatch_guard()
+
+
+def test_delayed_reconciliation_cannot_overwrite_committed_claim(tmp_path):
+    from src.protected_execution import DurableWriteClaimStore
+
+    rev = {"value": 1}
+    db_path = tmp_path / "terminal_committed.db"
+    claim_store = DurableWriteClaimStore(db_path)
+
+    # 1. Direct SQLite claim-store invariants: committed is strictly terminal.
+    status, _ = claim_store.acquire("demo-kafka", "t-term", "op-1", owner_id="w1", expected_target_revision=1)
+    assert status == "acquired"
+    assert claim_store.mark_committed("demo-kafka", "t-term", "op-1", new_target_revision=2) is True
+    assert claim_store.mark_absent("demo-kafka", "t-term", "op-1") is False
+    assert claim_store.mark_absent("demo-kafka", "t-term", "op-1", expected_owner_id="w1") is False
+    assert claim_store.mark_conflict("demo-kafka", "t-term", "op-1") is False
+    assert claim_store.mark_conflict("demo-kafka", "t-term", "op-1", expected_owner_id="w1") is False
+    row = claim_store.get("demo-kafka", "t-term", "op-1")
+    assert row is not None and row["status"] == "committed" and row["new_target_revision"] == "2"
+
+    next_status, _ = claim_store.acquire("demo-kafka", "t-term", "op-1", owner_id="w2", expected_target_revision=1)
+    assert next_status == "committed"
+
+    # 2. Delayed reconciliation returning applied=False after concurrent commit stays committed.
+    policy = ProtectedExecutionPolicy.from_section({
+        "enabled": True, "mode": "protected", "pipeline_id": "demo-kafka",
+        "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+    })
+    claim_store.acquire("demo-kafka", "t-delayed", "op-2", owner_id="worker-1", expected_target_revision=1)
+    gate = ProtectedExecutionGate(client=_mock_valid_client(rev), claim_store=claim_store)
+    state = build_initial_state(policy, "t-delayed")
+    state.approval_granted = True
+    state.approved_by = "rev"
+    state.approval_revision = 1
+    state.planned_contract_revision = 1
+    target = _FakeTarget(initial_revision=1)
+    target.write(1, "op-2", payload={"x": 1})
+
+    def _delayed_reconcile(key: str) -> dict[str, Any]:
+        # Worker 1 commits while Worker 2's reconcile call is in flight.
+        claim_store.mark_committed("demo-kafka", "t-delayed", key, new_target_revision=2)
+        return {"applied": False}
+
+    out = gate.execute_protected_write(
+        policy, state, "t-delayed",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="op-2",
+        owner_id="worker-2",
+        allow_takeover=True,
+        write_fn=lambda r, k: target.write(r, k, payload={"x": 1}),
+        reconcile_fn=_delayed_reconcile,
+    )
+    assert out.committed is True
+    assert out.reconciled is True
+    assert out.reason_code == "idempotent_replay"
+    assert claim_store.get("demo-kafka", "t-delayed", "op-2")["status"] == "committed"
+    assert len(target.effects) == 1
+
+    # Worker 3 cannot re-acquire op-2 or execute a second write.
+    w3_out = gate.execute_protected_write(
+        policy, state, "t-delayed",
+        target_supports_cas=True, expected_target_revision=1, idempotency_key="op-2",
+        owner_id="worker-3",
+        write_fn=lambda r, k: target.write(r, k, payload={"x": 1}),
+    )
+    assert w3_out.committed is True
+    assert w3_out.reason_code == "idempotent_replay"
+    assert len(target.effects) == 1
+
+
+
 
 

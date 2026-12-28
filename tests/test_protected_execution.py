@@ -12,6 +12,7 @@ import logging
 import subprocess
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 
@@ -1641,34 +1642,48 @@ def test_two_independent_workers_racing_same_operation_produce_one_effect_includ
     base_state.planned_contract_revision = 1
     snapshot = base_state.to_dict()
 
-    barrier = threading.Barrier(2)
-    results: list[Any] = []
-    lock = threading.Lock()
+    # Two separate races: opening a claims database that does not exist yet, then the write.
+    open_barrier = threading.Barrier(2)
+    write_barrier = threading.Barrier(2)
+    futures: dict[str, Future[Any]] = {"worker-1": Future(), "worker-2": Future()}
 
     def _worker(name: str) -> None:
-        gate = ProtectedExecutionGate(
-            client=_mock_valid_client(rev),
-            claim_store=DurableWriteClaimStore(db_path),
-        )
-        st = ProtectedTaskState.from_dict(snapshot)
-        barrier.wait(timeout=5.0)
-        out = gate.execute_protected_write(
-            policy, st, "t-race",
-            target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-race-lost-ack",
-            owner_id=name,
-            write_fn=lambda r, k: target.write(r, k, payload={"partition_count": 500}),
-            reconcile_fn=target.reconcile,
-        )
-        with lock:
-            results.append(out)
+        try:
+            open_barrier.wait(timeout=10.0)
+            gate = ProtectedExecutionGate(
+                client=_mock_valid_client(rev),
+                claim_store=DurableWriteClaimStore(db_path),
+            )
+            st = ProtectedTaskState.from_dict(snapshot)
+            write_barrier.wait(timeout=10.0)
+            out = gate.execute_protected_write(
+                policy, st, "t-race",
+                target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-race-lost-ack",
+                owner_id=name,
+                write_fn=lambda r, k: target.write(r, k, payload={"partition_count": 500}),
+                reconcile_fn=target.reconcile,
+            )
+        except BaseException as exc:
+            # Release the peer now, so that the first error is the one reported.
+            open_barrier.abort()
+            write_barrier.abort()
+            futures[name].set_exception(exc)
+        else:
+            futures[name].set_result(out)
 
-    t1 = threading.Thread(target=_worker, args=("worker-1",))
-    t2 = threading.Thread(target=_worker, args=("worker-2",))
-    t1.start()
-    t2.start()
-    t1.join(timeout=5.0)
-    t2.join(timeout=5.0)
+    threads = [threading.Thread(target=_worker, args=(name,), daemon=True) for name in futures]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30.0)
+    assert not [thread.name for thread in threads if thread.is_alive()], "worker still running after cleanup"
+    errors = [exc for future in futures.values() if (exc := future.exception(timeout=0)) is not None]
+    # A peer released by abort() reports only a broken barrier; raise the cause.
+    errors.sort(key=lambda exc: isinstance(exc, threading.BrokenBarrierError))
+    if errors:
+        raise errors[0]
 
+    results = [future.result(timeout=0) for future in futures.values()]
     assert len(results) == 2
     assert len(target.effects) == 1
 
@@ -1688,6 +1703,8 @@ def test_two_independent_workers_racing_same_operation_produce_one_effect_includ
     assert rec_out.committed is True
     assert rec_out.reconciled is True
     assert len(target.effects) == 1
+    claim = DurableWriteClaimStore(db_path).get("demo-kafka", "t-race", "idem-race-lost-ack")
+    assert claim is not None and claim["status"] == "committed"
 
 
 def test_reconcile_absent_does_not_clear_another_live_owners_claim(tmp_path):

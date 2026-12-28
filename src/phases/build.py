@@ -40,7 +40,7 @@ def _ncp_build_context(
 
     Uses the NCPContextAdapter when available; falls back to direct subprocess.
     """
-    args = {
+    args: dict[str, Any] = {
         "agent_id": "s.builder",
         "role": "builder",
         "owns": [task.task_id],
@@ -49,6 +49,9 @@ def _ncp_build_context(
         "slot": "Build",
         "intent": f"build:{task.task_id}",
     }
+    pipeline_id = getattr(task, "pipeline_id", None)
+    if pipeline_id:
+        args["pipeline_id"] = pipeline_id
     if ncp_adapter is not None and hasattr(ncp_adapter, "_call_get_context"):
         try:
             return ncp_adapter._call_get_context(args)
@@ -150,6 +153,23 @@ class BuildHandler:
                 evidence["provider_dispatch"] = True
                 evidence["provider"] = dispatch_response.artifacts.get("provider", "opencode")
             elif dispatch_response is not None:
+                artifacts_map = getattr(dispatch_response, "artifacts", None) or {}
+                if artifacts_map.get("stop_reason") == "protected_execution_paused" or artifacts_map.get("pause_execution") is True:
+                    pause_reason = artifacts_map.get("pause_reason") or dispatch_response.error or "protected_execution_paused"
+                    evidence["provider_dispatch"] = False
+                    evidence["pause_reason"] = pause_reason
+                    return PhaseResult(
+                        phase=phase,
+                        outcome="escalate",
+                        evidence=evidence,
+                        artifacts={
+                            "pause_execution": True,
+                            "pause_reason": pause_reason,
+                            "stop_reason": "protected_execution_paused",
+                            "task_graph": task_graph,
+                        },
+                        decisions=[f"Paused before graph execution ({pause_reason})"],
+                    )
                 evidence["provider_dispatch"] = False
                 evidence["provider_error"] = dispatch_response.error
 

@@ -1,0 +1,15 @@
+{
+  "http_status": 200,
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"available\": true, \"pipeline_id\": \"demo-kafka\", \"as_of\": \"2026-12-27T00:00:00+00:00\", \"complete\": true, \"truncated\": false, \"unresolved_impacts\": 0, \"requires_revalidation\": true, \"task\": {\"task_id\": \"unknown-task\", \"status\": \"UNKNOWN\", \"checked_at\": \"2026-12-27T00:00:00+00:00\", \"registered\": false, \"revision\": null, \"requires_revalidation\": true, \"warnings\": [{\"code\": \"contract_unavailable\"}], \"authorizes_write\": false, \"warning_count\": 1}}"
+        }
+      ]
+    }
+  }
+}

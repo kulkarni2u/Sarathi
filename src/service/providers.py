@@ -97,6 +97,73 @@ def _dispatch_subtask(
         and (workspace_root / ".ncp" / "config.toml").exists()
     )
 
+    subtask_metadata = dict(subtask.get("metadata") or {})
+    contract_task_id = str(subtask_metadata.get("contract_task_id") or task["id"])
+    pe_policy = None
+    pe_state = None
+    is_protected_execution = False
+    protected_audit: dict[str, Any] | None = None
+
+    if workspace_root is not None:
+        from src.protected_execution import (
+            ProtectedExecutionPolicy,
+            ProtectedTaskState,
+            build_initial_state,
+        )
+
+        raw_persisted_pe = subtask_metadata.get("protected_state")
+        persisted_pe_state = (
+            ProtectedTaskState.from_dict(raw_persisted_pe)
+            if isinstance(raw_persisted_pe, Mapping)
+            else None
+        )
+        policy_dir = workspace_root / "policy-pack"
+        if policy_dir.is_dir():
+            from src.policy import compile_policy_pack
+
+            compiled = compile_policy_pack(str(policy_dir))
+            parse_errors = getattr(compiled, "parse_errors", None) or {}
+            if "protected-execution.md" in parse_errors:
+                pe_policy = ProtectedExecutionPolicy(
+                    enabled=True,
+                    mode="protected",
+                    pipeline_id=persisted_pe_state.pipeline_id if persisted_pe_state else None,
+                    config_errors=("policy_parse_error",),
+                )
+            else:
+                pe_policy = ProtectedExecutionPolicy.from_section(
+                    compiled.get("protected_execution"),
+                    task_id=contract_task_id,
+                )
+        else:
+            pe_policy = ProtectedExecutionPolicy(enabled=False, mode="advisory")
+
+        if persisted_pe_state is not None:
+            pe_state = persisted_pe_state
+            if pe_state.mode == "protected" and not pe_policy.is_protected:
+                pe_policy = ProtectedExecutionPolicy(
+                    enabled=True,
+                    mode="protected",
+                    pipeline_id=pe_state.pipeline_id,
+                    expected_contract_revision=pe_state.expected_contract_revision,
+                    config_errors=("policy_missing_or_disabled",),
+                )
+            elif pe_policy.is_protected:
+                pe_state.mode = "protected"
+                pe_state.pipeline_id = pe_policy.pipeline_id or pe_state.pipeline_id
+                pe_state.task_id = contract_task_id
+                if pe_policy.requirements:
+                    pe_state.requirements = [r.to_dict() for r in pe_policy.requirements]
+                if pe_policy.expected_contract_revision is not None:
+                    pe_state.expected_contract_revision = pe_policy.expected_contract_revision
+        else:
+            pe_state = build_initial_state(pe_policy, contract_task_id)
+
+        is_protected_execution = bool(pe_policy.is_protected or pe_state.mode == "protected")
+        if is_protected_execution:
+            # Never run unauthenticated direct-mode NCP fetch for protected subtasks.
+            use_ncp_handoff = False
+
     ncp_run_path = workspace_root / ".ncp" / "run.py" if workspace_root is not None else None
     ncp_config_present = bool(
         workspace_root is not None
@@ -108,7 +175,7 @@ def _dispatch_subtask(
     ncp_adapter = None
     ncp_available = False
     ncp_prior_findings_fetched = 0
-    if ncp_config_present:
+    if ncp_config_present and not is_protected_execution:
         from src.ncp_adapter.persistence_adapter import NCPPersistenceAdapter
 
         ncp_adapter = NCPPersistenceAdapter(run_path=ncp_run_path)
@@ -148,6 +215,59 @@ def _dispatch_subtask(
         },
     )
 
+    if pe_policy is not None and pe_state is not None:
+        if is_protected_execution:
+            from src.protected_execution import (
+                PAUSE_STOP_REASON,
+                ProtectedExecutionGate,
+            )
+
+            gate = ProtectedExecutionGate(
+                default_endpoint=pe_policy.endpoint or "http://127.0.0.1:4242/mcp",
+                default_mode=pe_policy.ncp_mode,
+            )
+            verdict = gate.evaluate_before_dispatch(pe_policy, pe_state, contract_task_id)
+            protected_audit = pe_state.to_dict()
+            subtask_metadata["protected_state"] = protected_audit
+            subtask = storage.update_subtask(subtask["id"], metadata=subtask_metadata)
+            if not verdict.allowed:
+                from .scheduling import _transition_subtask
+
+                _transition_subtask(
+                    storage,
+                    subtask,
+                    {
+                        "status": "waiting_human",
+                        "actor": "Sarathi",
+                        "reason": f"Protected execution paused ({verdict.reason_code}).",
+                    },
+                )
+                storage.create_lifecycle_event(
+                    workspace_id=subtask["workspace_id"],
+                    task_id=subtask["task_id"],
+                    event_type="protected_execution.paused",
+                    payload={
+                        "object_id": subtask["id"],
+                        "reason_code": verdict.reason_code,
+                        "duration_ms": round(verdict.duration_ms, 3),
+                    },
+                )
+                return {
+                    "paused": True,
+                    "stop_reason": PAUSE_STOP_REASON,
+                    "reason_code": verdict.reason_code,
+                    "next_step": verdict.next_step,
+                    "protected_state": protected_audit,
+                    "dispatched": False,
+                    "dispatch": {
+                        "status": "paused",
+                        "reason_code": verdict.reason_code,
+                        "next_step": verdict.next_step,
+                    },
+                }
+        else:
+            protected_audit = pe_state.to_dict()
+
     response = LocalDispatcher(provider_config=provider_config).dispatch(
         DispatchRequest(
             mode="execute",
@@ -162,7 +282,9 @@ def _dispatch_subtask(
             constraints={
                 "purpose": "child_task_execution",
                 "provider": provider,
-                "permission_mode": _permission_mode_for_service_dispatch(task, subtask),
+                "permission_mode": _permission_mode_for_service_dispatch(
+                    task, subtask, protected=is_protected_execution
+                ),
                 **(
                     {
                         "ncp_handoff_enabled": True,
@@ -220,6 +342,7 @@ def _dispatch_subtask(
             "artifact_index": artifact_index,
             **({"usage": response.usage.to_artifact()} if response.usage else {}),
             **({"error": response.error} if response.error else {}),
+            **({"protected_state": protected_audit} if protected_audit is not None else {}),
             **(
                 {
                     "ncp": {
@@ -397,8 +520,14 @@ _EXECUTOR_ROLES = {"pravaha", "samanvaya"}
 def _permission_mode_for_service_dispatch(
     task: Mapping[str, Any],
     subtask: Mapping[str, Any],
+    *,
+    protected: bool = False,
 ) -> str:
     """Derive provider permissions for service-triggered child-agent dispatch."""
+    if protected:
+        # Dispatch-time evidence checks cannot authorize later direct mutations.
+        return PermissionMode.READ_ONLY.value
+
     subtask_metadata = _mapping(subtask.get("metadata"))
     task_metadata = _mapping(task.get("metadata"))
 

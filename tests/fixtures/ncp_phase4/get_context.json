@@ -1,0 +1,15 @@
+{
+  "http_status": 200,
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"context\": \"[NCP:CONSCIOUS]\\nid:sarathi-agent role:engineer ncp_v:1.0\\ntask:task-scale-kafka-001\\nslot:plan\\nintent:scale_kafka_partitions\\n\\n[NCP:SUBCONSCIOUS]\\nchunk:ev_ctx_work layer:episodic src:user_verified trust:0.9 verified:1\\n  kafka partition count is 250 in demo-kafka\\n\\n[NCP:BUDGET] ctx_used:0.0 elapsed:0s pressure:low\", \"session_id\": \"session_sanitized_001\", \"pending_whisper_ids\": [], \"retrieved_chunk_ids\": [\"ev_ctx_work\"], \"telemetry\": {\"fetch_budget_remaining\": 3, \"retrieval_used_fallback\": true, \"conscious_tokens\": 44}, \"tier_hint\": \"light\", \"complexity_signal\": 0.176, \"budget_tokens\": {\"requested\": 840, \"adjusted\": 446, \"reason_factors\": {\"query_length_chars\": 25, \"query_length_norm\": 0.1042, \"drift_score\": 0.0, \"pressure\": \"low\", \"pressure_norm\": 0.0, \"slot_age\": 0, \"cadence_norm\": 0.0, \"task_signal\": 0.0312, \"scale\": 0.5312, \"dollar_budget_fraction_used\": null, \"conserved_scale\": 0.5312, \"unproven\": false, \"floor_tokens\": 300, \"ceiling_tokens\": 840}, \"budget_unproven_protected\": false}, \"context_sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"context_id\": \"context_sanitized_001\"}"
+        }
+      ]
+    }
+  }
+}

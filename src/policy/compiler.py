@@ -22,6 +22,7 @@ POLICY_FILES = {
     "task_tracking": "task-tracking.md",
     "permissions": "permissions.md",
     "notifications": "notifications.md",
+    "protected_execution": "protected-execution.md",
 }
 
 

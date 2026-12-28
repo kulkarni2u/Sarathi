@@ -26,7 +26,9 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
+          python -m pip install --force-reinstall "neural-context-protocol @ git+https://github.com/kulkarni2u/neural-context-protocol.git@7a729d3737ff832d9eddeb7e04b8ca6d863f5990"
           python -m pip install -e ".[tui]"
+          python -c "import ncp.consistency, ncp.integration.service"
           python -m pip install pytest
 
       - name: Run tests

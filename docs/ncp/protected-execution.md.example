@@ -1,0 +1,42 @@
+# Protected Execution Policy (Phase 4B — Opt-in)
+
+Place this file at `policy-pack/protected-execution.md` to opt a workspace or
+specific task IDs into fail-closed NCP knowledge checks before dispatch, before
+each write, and on resume/restart.
+
+Advisory mode remains the default when this file is absent or `enabled: false`.
+
+```yaml
+enabled: true
+mode: protected
+pipeline_id: demo-kafka
+ncp_mode: mcp
+endpoint: http://127.0.0.1:4242/mcp
+principal_token_env: NCP_PRINCIPAL_TOKEN
+principal_name: sarathi-agent
+expected_contract_revision: 1
+require_target_cas: true
+require_approval_for_replan: true
+max_retries: 2
+timeout_seconds: 10.0
+include_debt_diagnostics: false
+requirements:
+  - key: partition_count
+    scope_id: demo-kafka
+    freshness_seconds: 3600
+    min_roots: 1
+    require_verified: true
+```
+
+## Notes
+
+- `pipeline_id` must be a stable pipeline identifier **distinct** from `task_id`.
+- `requirements` must be non-empty when `enabled: true` / `mode: protected`.
+- `principal_token_env` names an environment variable holding the bearer token
+  for an authenticated NCP principal. Never place raw tokens in policy files.
+- `include_debt_diagnostics` records sanitized debt counts for diagnostics only.
+  Debt scores are **never** used as permission to execute.
+- `ncp_mode: direct` is rejected for protected tasks (direct mode cannot run
+  protected knowledge checks). Protected tasks never downgrade to advisory mode.
+- Per-task overrides may be declared under a `tasks:` map inside this trusted
+  workspace policy file only.

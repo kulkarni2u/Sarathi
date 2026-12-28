@@ -1,0 +1,130 @@
+# Phase 4B — Protected Execution Operator Guide
+
+This document describes how to enable, operate, and roll back Sarathi's opt-in
+protected execution policy (`policy-pack/protected-execution.md`) against an NCP
+Phase 3+ server (`neural-context-protocol >= 1.9.7,<2.0.0`).
+
+Tested NCP baseline commit: `7a729d3737ff832d9eddeb7e04b8ca6d863f5990`
+(Python 3.11+, SQLite backend, `[knowledge]` enabled with `profile = "standard"`
+or `"full"`).
+
+## 1. Enable NCP knowledge tools and authenticated principals
+
+Configure `<repo>/.ncp/config.toml` with:
+- `[knowledge]` `enabled = true`, `sidecar`, `principal_scope`, and `access_policy`.
+- `[principals.<name>]` entries using `token_sha256` (never plaintext tokens).
+- `[tools]` `profile = "standard"` or `"full"` (required for
+  `ncp_knowledge_status`, `ncp_knowledge_coverage`, and `ncp_knowledge_debt`).
+- Bind the sidecar once with an authorized reviewer principal via NCP's
+  `ncp.integration.service.bind(..., create=True)`.
+
+Export each worker's token via environment variable (e.g., `NCP_PRINCIPAL_TOKEN`).
+
+## 2. Opt in via trusted workspace policy
+
+Copy `docs/ncp/protected-execution.md.example` to
+`policy-pack/protected-execution.md`, set a stable `pipeline_id` distinct from
+`task_id`, and declare non-empty `requirements`.
+
+Verify the policy file:
+
+```bash
+sarathi validate ./policy-pack
+```
+
+Advisory tasks remain explicit and visible (`protected_state.mode == "advisory"`).
+Protected tasks never downgrade to advisory mode or fall back to an unprotected
+provider.
+
+## 3. Register task contracts through a trusted host
+
+Sarathi's `ncp_knowledge_status` and `ncp_knowledge_coverage` calls are strictly
+read-only. Before executing a protected task, register its contract via a
+trusted host using NCP's Python `Consistency.register(...)` API (or equivalent
+trusted control plane).
+
+If no registration exists for the calling principal and `task_id`, Sarathi
+pauses with `stop_reason = "protected_execution_paused"` and
+`pause_reason = "contract_unregistered"`.
+
+## 4. Handle pauses, recovery, and ambiguous writes
+
+| Pause reason | Cause | Operator action |
+| --- | --- | --- |
+| `contract_unregistered` | No active contract for `(principal, pipeline_id, task_id)` | Register contract via trusted host |
+| `contract_evidence_unavailable` / `contract_stale` / `contract_expired` | Dependency changed, quarantined, or expired | Resolve hold with evidence, revalidate contract, replan, and re-approve |
+| `coverage_missing` / `coverage_stale` / `coverage_contested` / `coverage_unverified` / `coverage_unknown` | Required evidence failed coverage check | Provide fresh verified evidence matching exact `(scope_id, key)` |
+| `revision_mismatch` / `replan_required` / `approval_revision_stale` | Contract revision moved since plan/approval | Replan against new revision and call `record_protected_approval(..., contract_revision=<new>)` |
+| `approval_required` | Write attempted without revision-bound approval | Record human approval bound to current contract revision |
+| `target_precondition_missing` / `target_revision_conflict` | Target lacks CAS or revision moved before write | Refresh target state, replan, and re-approve |
+| `ambiguous_write_reconciliation_required` | Write ack lost or unrecognized outcome | Reconcile durable `pending_write_idempotency_key` against target before retrying |
+| `unsupported_tools` / `missing_principal` / `principal_unauthorized` / `access_denied` | Server missing knowledge tools or auth failed | Enable `[knowledge]` + `profile="standard"/"full"` and verify principal grants |
+| `truncated_response` / `incomplete_report` / `malformed_response` | Response incomplete or invalid | Fix report scope/limits or server issue; truncated data never passes |
+| `mcp_unavailable` / `mcp_timeout` | Transport outage after bounded retries | Restore MCP server connectivity and retry |
+| `direct_mode_unsupported` | Protected task configured for `ncp_mode: direct` | Switch task policy to `ncp_mode: mcp` |
+
+## 5. Rollback
+
+To suspend protected work safely while preserving holds and audit state:
+1. Keep the NCP sidecar, holds, and `.sarathi/tasks/*.json` intact.
+2. Restore strict reads on NCP if needed.
+3. Do **not** delete sidecar files or initialize an empty replacement.
+
+## 6. Known limitations
+
+- NCP `authorizes_write` is always `False`; Sarathi enforces its own
+  permissions, revision-bound approvals, and target CAS preconditions.
+- Direct mode (`.ncp/run.py`) does not expose protected knowledge checks and is
+  explicitly rejected for protected tasks.
+- Cross-process context tracking persists `ncp_context_ids` on `TaskContext`,
+  but NCP's in-memory `ProtectedReads` context map resets across NCP server
+  restarts (causing NCP to record `sources_recorded=false` for unknown IDs).
+- `ncp_knowledge_status` requires `expected_contract_revision` to match an
+  integer revision; floating-point or boolean revisions are rejected.
+- `tests/fixtures/ncp_phase4/` fixtures were captured against SQLite backend;
+  live pgvector + Redis joint acceptance requires Phase 4A candidate services
+  and is marked pending.
+- In NCP's coverage engine, a chunk whose `source_refs` cites a subsequently
+  retired chunk reports `status = "unknown"` (`missing_ancestry`). Keep
+  hold-resolution evidence chunks on a distinct condition key and publish a
+  fresh observation without retired `source_refs` when replanning.
+
+## 7. Security & fail-closed invariants enforced by Sarathi
+
+- `sarathi validate` (`PolicyValidator`) emits `DRIFT` for malformed,
+  unparseable, or semantically invalid `policy-pack/protected-execution.md`
+  files (including invalid entries inside `tasks:` overrides).
+- Unknown `mode` values fail closed as `protected` (`invalid_mode`), and
+  `tasks:` overrides cannot downgrade a workspace-wide protected policy
+  (`policy_downgrade_forbidden`).
+- Persisted protected tasks (`protected_state.mode == "protected"`) never
+  downgrade if `protected-execution.md` is removed, disabled, or fails to parse.
+- `NCPKnowledgeClient` caches `tools/list` negotiation per `(principal_name, token_sha256_prefix)`
+  and invalidates the cache on authorization, tool-schema, or transport errors.
+  External error, status, and warning strings are sanitized to `[a-z0-9_]{1,64}`.
+- `full_engine._apply_approval_in_child` routes `protected_execution_paused`
+  (or `mode == "protected"` with `last_check_status == "PAUSED"`) approvals
+  through `Engine.record_protected_approval(...)`, requiring a positive integer
+  `contract_revision` matching `expected_contract_revision` and refusing to
+  approve while `ambiguous_write` is `True`.
+- `providers._dispatch_subtask` compiles and validates `protected-execution.md`
+  before any NCP fetch, skips unauthenticated direct-mode NCP fetches for
+  protected subtasks, reloads persisted `protected_state` on retry/resume, and
+  persists updated `protected_state` on both pause and allow outcomes.
+- `ProtectedExecutionGate.execute_protected_write` persists
+  `pending_write_idempotency_key` before invoking `write_fn`, serializes
+  concurrent writes per `(pipeline_id, task_id, key)`, fails closed on
+  `reconcile_fn` errors, and clears all approval fields on stale/conflict
+  verdicts.
+- All MCP HTTP transport calls (`ncp_get_context`, `ncp_post_turn`,
+  `ncp_write_memory`, `ncp_emit_whisper`, `ncp_record_outcome`, `ncp_fetch`)
+  send bearer auth headers when configured, and cost `ncp_post_turn` calls
+  carry tracked `context_ids` for the task's `pipeline_id`.
+- Explicit scope notes for built-in phases:
+  - Target CAS write gating runs when callers invoke
+    `ProtectedExecutionGate.execute_protected_write(...)` or dispatch with
+    `constraints={"protected_write": True, ...}`; built-in coding-agent
+    dispatches and `providers._dispatch_subtask` run pre-dispatch gating.
+  - Standalone `ncp_post_turn` emission on zero-usage turns is deferred; cost
+    `ncp_post_turn` calls emit tracked `context_ids` whenever token usage is
+    recorded for the task's `pipeline_id`.

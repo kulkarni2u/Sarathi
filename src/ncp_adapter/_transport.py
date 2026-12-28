@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,84 @@ def _mcp_tool_result(response: dict[str, Any]) -> dict[str, Any]:
     return decoded if isinstance(decoded, dict) else {}
 
 
+class NCPContextTracker:
+    """Thread-safe tracker for NCP ``context_id``s, turn IDs, and versions.
+
+    Entries are strictly partitioned by ``(principal, pipeline_id)`` so
+    concurrent workers operating under different principals never mix context
+    dependencies.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._context_ids: dict[tuple[str, str], list[str]] = {}
+        self._last_turn_id: dict[tuple[str, str], str] = {}
+        self._versions: dict[tuple[str, str], dict[str, str]] = {}
+
+    @staticmethod
+    def _key(principal: str | None, pipeline_id: str | None) -> tuple[str, str]:
+        return (principal or "default", pipeline_id or "default")
+
+    def record_context_id(
+        self, context_id: str | None, *, principal: str | None = None, pipeline_id: str | None = None
+    ) -> None:
+        if not context_id or not isinstance(context_id, str):
+            return
+        key = self._key(principal, pipeline_id)
+        with self._lock:
+            bucket = self._context_ids.setdefault(key, [])
+            if context_id not in bucket:
+                bucket.append(context_id)
+
+    def get_context_ids(
+        self, *, principal: str | None = None, pipeline_id: str | None = None
+    ) -> list[str]:
+        key = self._key(principal, pipeline_id)
+        with self._lock:
+            return list(self._context_ids.get(key, ()))
+
+    def record_turn_id(
+        self, turn_id: str | None, *, principal: str | None = None, pipeline_id: str | None = None
+    ) -> None:
+        if not turn_id or not isinstance(turn_id, str):
+            return
+        key = self._key(principal, pipeline_id)
+        with self._lock:
+            self._last_turn_id[key] = turn_id
+
+    def last_turn_id(
+        self, *, principal: str | None = None, pipeline_id: str | None = None
+    ) -> str | None:
+        key = self._key(principal, pipeline_id)
+        with self._lock:
+            return self._last_turn_id.get(key)
+
+    def record_version(
+        self, ref: str, version: str | None, *, principal: str | None = None, pipeline_id: str | None = None
+    ) -> None:
+        if not ref or not version or not isinstance(version, str):
+            return
+        key = self._key(principal, pipeline_id)
+        with self._lock:
+            self._versions.setdefault(key, {})[ref] = version
+
+    def get_version(
+        self, ref: str, *, principal: str | None = None, pipeline_id: str | None = None
+    ) -> str | None:
+        key = self._key(principal, pipeline_id)
+        with self._lock:
+            return self._versions.get(key, {}).get(ref)
+
+    def clear_scope(
+        self, *, principal: str | None = None, pipeline_id: str | None = None
+    ) -> None:
+        key = self._key(principal, pipeline_id)
+        with self._lock:
+            self._context_ids.pop(key, None)
+            self._last_turn_id.pop(key, None)
+            self._versions.pop(key, None)
+
+
 class NCPTransportMixin:
     """Mixin providing NCP write_memory / fetch / log_cost transport methods.
 
@@ -51,15 +130,45 @@ class NCPTransportMixin:
         mode: str = "direct",
         endpoint: str = "http://127.0.0.1:4242/mcp",
         run_path: str | Path = ".ncp/run.py",
+        *,
+        bearer_token: str | None = None,
+        principal_name: str | None = None,
+        context_tracker: NCPContextTracker | None = None,
+        default_pipeline_id: str | None = None,
     ):
         if mode not in ("direct", "mcp"):
             raise ValueError("mode must be 'direct' or 'mcp'")
         self.mode = mode
         self.endpoint = endpoint
         self.run_path = Path(run_path)
+        self.bearer_token = bearer_token
+        self.principal_name = principal_name
+        self.context_tracker: NCPContextTracker | None = context_tracker
+        self.default_pipeline_id: str | None = default_pipeline_id
         # Optional NCPOutcomeLedger (see outcome.py), shared by the engine's
         # adapters so a task's outcome credits the chunks it read and wrote.
         self.outcome_ledger: Any = None
+
+    def _auth_headers(self, bearer_token: str | None = None) -> dict[str, str]:
+        token = bearer_token if bearer_token is not None else getattr(self, "bearer_token", None)
+        if token:
+            return {"Authorization": f"Bearer {token}"}
+        return {}
+
+    def _note_context_id(
+        self,
+        context_id: Any,
+        *,
+        principal: str | None = None,
+        pipeline_id: str | None = None,
+    ) -> None:
+        tracker = getattr(self, "context_tracker", None)
+        if tracker is not None and isinstance(context_id, str) and context_id:
+            tracker.record_context_id(
+                context_id,
+                principal=principal or getattr(self, "principal_name", None),
+                pipeline_id=pipeline_id,
+            )
 
     def _note_consumed(self, chunk_ids: list[str]) -> None:
         if self.outcome_ledger is not None and chunk_ids:
@@ -95,8 +204,11 @@ class NCPTransportMixin:
             "cost_usd": cost_usd,
             "latency_ms": latency_ms,
         }
-        if pipeline_id is not None:
-            args["pipeline_id"] = pipeline_id
+        effective_pipeline_id = (
+            pipeline_id if pipeline_id is not None else getattr(self, "default_pipeline_id", None)
+        )
+        if effective_pipeline_id is not None:
+            args["pipeline_id"] = effective_pipeline_id
 
         if self.mode == "direct":
             result = subprocess.run(
@@ -129,8 +241,16 @@ class NCPTransportMixin:
                     "ack_whisper_ids": [],
                     "retrieved_chunk_ids": [],
                 }
-                if pipeline_id is not None:
-                    post_turn_args["pipeline_id"] = pipeline_id
+                if effective_pipeline_id is not None:
+                    post_turn_args["pipeline_id"] = effective_pipeline_id
+                tracker = getattr(self, "context_tracker", None)
+                if tracker is not None:
+                    tracked_ids = tracker.get_context_ids(
+                        principal=getattr(self, "principal_name", None),
+                        pipeline_id=effective_pipeline_id,
+                    )
+                    if tracked_ids:
+                        post_turn_args["context_ids"] = tracked_ids
                 payload = {
                     "jsonrpc": "2.0",
                     "method": "tools/call",
@@ -140,7 +260,12 @@ class NCPTransportMixin:
                     },
                     "id": 1,
                 }
-                resp = httpx.post(self.endpoint, json=payload, timeout=_TRANSPORT_TIMEOUT)
+                resp = httpx.post(
+                    self.endpoint,
+                    headers=self._auth_headers(),
+                    json=payload,
+                    timeout=_TRANSPORT_TIMEOUT,
+                )
                 resp.raise_for_status()
                 result = resp.json()
                 if "error" in result:
@@ -149,7 +274,14 @@ class NCPTransportMixin:
                 raise RuntimeError(f"NCP MCP log_cost failed: {e}") from e
 
     def _call_write_memory(
-        self, content: str, layer: str, src: str, written_by: str,
+        self,
+        content: str,
+        layer: str,
+        src: str,
+        written_by: str,
+        *,
+        pipeline_id: str | None = None,
+        bearer_token: str | None = None,
     ) -> None:
         """Call NCP write_memory via direct API or MCP.
 
@@ -158,13 +290,18 @@ class NCPTransportMixin:
         creates no chunk).
         """
         chunk_id = f"sub_{uuid.uuid4().hex[:12]}"
-        args = {
+        args: dict[str, Any] = {
             "content": content,
             "layer": layer,
             "src": src,
             "written_by": written_by,
             "chunk_id": chunk_id,
         }
+        effective_pipeline_id = (
+            pipeline_id if pipeline_id is not None else getattr(self, "default_pipeline_id", None)
+        )
+        if effective_pipeline_id is not None:
+            args["pipeline_id"] = effective_pipeline_id
         if self.mode == "direct":
             result = subprocess.run(
                 [str(self.run_path), "write_memory", json.dumps(args)],
@@ -190,7 +327,12 @@ class NCPTransportMixin:
                     },
                     "id": 1,
                 }
-                resp = httpx.post(self.endpoint, json=payload, timeout=_TRANSPORT_TIMEOUT)
+                resp = httpx.post(
+                    self.endpoint,
+                    headers=self._auth_headers(bearer_token),
+                    json=payload,
+                    timeout=_TRANSPORT_TIMEOUT,
+                )
                 resp.raise_for_status()
                 result = resp.json()
                 if "error" in result:
@@ -201,9 +343,22 @@ class NCPTransportMixin:
             except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException) as e:
                 raise RuntimeError(f"NCP MCP write_memory failed: {e}") from e
 
-    def _call_fetch(self, query: str, k: int = 3) -> list[str]:
+    def _call_fetch(
+        self,
+        query: str,
+        k: int = 3,
+        *,
+        pipeline_id: str | None = None,
+        bearer_token: str | None = None,
+        principal_name: str | None = None,
+    ) -> list[str]:
         """Call NCP fetch via direct API or MCP."""
-        args = {"query": query, "k": k}
+        effective_pipeline_id = (
+            pipeline_id if pipeline_id is not None else getattr(self, "default_pipeline_id", None)
+        )
+        args: dict[str, Any] = {"query": query, "k": k}
+        if effective_pipeline_id is not None:
+            args["pipeline_id"] = effective_pipeline_id
         if self.mode == "direct":
             result = subprocess.run(
                 [str(self.run_path), "fetch", json.dumps(args)],
@@ -226,16 +381,161 @@ class NCPTransportMixin:
                     },
                     "id": 1,
                 }
-                resp = httpx.post(self.endpoint, json=payload, timeout=_TRANSPORT_TIMEOUT)
+                resp = httpx.post(
+                    self.endpoint,
+                    headers=self._auth_headers(bearer_token),
+                    json=payload,
+                    timeout=_TRANSPORT_TIMEOUT,
+                )
                 resp.raise_for_status()
                 result = resp.json()
-                # ncp_fetch returns {"result": "<pidgin chunk blocks>"}.
-                encoded = _mcp_tool_result(result).get("result", "")
+                decoded = _mcp_tool_result(result)
+                self._note_context_id(
+                    decoded.get("context_id"),
+                    principal=principal_name,
+                    pipeline_id=effective_pipeline_id,
+                )
+                # ncp_fetch returns {"result": "<pidgin chunk blocks>", "context_id": "..."}.
+                encoded = decoded.get("result", "")
                 chunks = self._parse_fetch_output(encoded if isinstance(encoded, str) else "")
                 self._note_consumed(parse_chunk_ids("\n".join(chunks)))
                 return chunks
             except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException):
                 return []
+
+    def _call_post_turn(
+        self,
+        *,
+        agent_id: str,
+        role: str,
+        task: str,
+        slot: str,
+        intent: str,
+        result_summary: str,
+        turn_id: str | None = None,
+        pipeline_id: str | None = None,
+        context_ids: list[str] | None = None,
+        ack_whisper_ids: list[str] | None = None,
+        retrieved_chunk_ids: list[str] | None = None,
+        bearer_token: str | None = None,
+        principal_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Call ``ncp_post_turn`` over MCP carrying all relevant ``context_ids``."""
+        if self.mode != "mcp":
+            raise RuntimeError("ncp_post_turn with context_ids requires MCP mode")
+        import httpx
+
+        tracker = getattr(self, "context_tracker", None)
+        effective_principal = principal_name or getattr(self, "principal_name", None)
+        effective_pipeline_id = (
+            pipeline_id if pipeline_id is not None else getattr(self, "default_pipeline_id", None)
+        )
+        merged_context_ids: list[str] = []
+        if tracker is not None:
+            merged_context_ids.extend(
+                tracker.get_context_ids(principal=effective_principal, pipeline_id=effective_pipeline_id)
+            )
+        if context_ids:
+            for cid in context_ids:
+                if cid and cid not in merged_context_ids:
+                    merged_context_ids.append(cid)
+
+        args: dict[str, Any] = {
+            "agent_id": agent_id,
+            "role": role,
+            "task": task,
+            "slot": slot,
+            "intent": intent,
+            "result_summary": result_summary,
+            "ack_whisper_ids": list(ack_whisper_ids or []),
+            "retrieved_chunk_ids": list(retrieved_chunk_ids or []),
+        }
+        if turn_id:
+            args["turn_id"] = turn_id
+        if effective_pipeline_id is not None:
+            args["pipeline_id"] = effective_pipeline_id
+        if merged_context_ids:
+            args["context_ids"] = merged_context_ids
+
+        payload = {
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": "ncp_post_turn", "arguments": args},
+            "id": 1,
+        }
+        try:
+            resp = httpx.post(
+                self.endpoint,
+                headers=self._auth_headers(bearer_token),
+                json=payload,
+                timeout=_TRANSPORT_TIMEOUT,
+            )
+            resp.raise_for_status()
+            response = resp.json()
+        except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException) as e:
+            raise RuntimeError(f"NCP MCP post_turn failed: {e}") from e
+        if "error" in response:
+            raise RuntimeError(f"NCP MCP post_turn failed: {response['error']}")
+        decoded = _mcp_tool_result(response)
+        if tracker is not None and isinstance(decoded.get("turn_id"), str):
+            tracker.record_turn_id(
+                decoded["turn_id"],
+                principal=effective_principal,
+                pipeline_id=effective_pipeline_id,
+            )
+        return decoded
+
+    def _call_lookup_memo(
+        self,
+        *,
+        signature: str,
+        pipeline_id: str | None = None,
+        bearer_token: str | None = None,
+        principal_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Call ``ncp_lookup_memo`` over MCP, recording ``context_id`` and memo ``version``."""
+        if self.mode != "mcp":
+            raise RuntimeError("ncp_lookup_memo requires MCP mode")
+        import httpx
+
+        effective_pipeline_id = (
+            pipeline_id if pipeline_id is not None else getattr(self, "default_pipeline_id", None)
+        )
+        args: dict[str, Any] = {"signature": signature}
+        if effective_pipeline_id is not None:
+            args["pipeline_id"] = effective_pipeline_id
+        resp = httpx.post(
+            self.endpoint,
+            headers=self._auth_headers(bearer_token),
+            json={
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"name": "ncp_lookup_memo", "arguments": args},
+                "id": 1,
+            },
+            timeout=_TRANSPORT_TIMEOUT,
+        )
+        resp.raise_for_status()
+        response = resp.json()
+        if "error" in response:
+            raise RuntimeError(f"NCP MCP lookup_memo failed: {response['error']}")
+        decoded = _mcp_tool_result(response)
+        effective_principal = principal_name or getattr(self, "principal_name", None)
+        self._note_context_id(
+            decoded.get("context_id"),
+            principal=effective_principal,
+            pipeline_id=effective_pipeline_id,
+        )
+        tracker = getattr(self, "context_tracker", None)
+        memo = decoded.get("memo")
+        if tracker is not None and isinstance(memo, dict) and isinstance(memo.get("version"), str):
+            tracker.record_version(
+                signature,
+                memo["version"],
+                principal=effective_principal,
+                pipeline_id=effective_pipeline_id,
+            )
+        return decoded
 
     # ------------------------------------------------------------------
     # Whispers: targeted, pipeline-scoped signals between graph nodes
@@ -266,6 +566,9 @@ class NCPTransportMixin:
         confidence: float = 0.9,
     ) -> str | None:
         """Queue a whisper for ``target`` in ``pipeline_id``; return its id."""
+        effective_pipeline_id = (
+            pipeline_id if pipeline_id is not None else getattr(self, "default_pipeline_id", None)
+        )
         if self.mode == "direct":
             result = self._run_bridge_json(
                 "emit_whisper",
@@ -275,7 +578,7 @@ class NCPTransportMixin:
                     "whisper_type": whisper_type,
                     "payload": payload,
                     "confidence": confidence,
-                    "pipeline_id": pipeline_id,
+                    "pipeline_id": effective_pipeline_id,
                 },
             )
             if result is None:
@@ -290,11 +593,12 @@ class NCPTransportMixin:
             "payload": payload,
             "confidence": confidence,
         }
-        if pipeline_id is not None:
-            arguments["pipeline_id"] = pipeline_id
+        if effective_pipeline_id is not None:
+            arguments["pipeline_id"] = effective_pipeline_id
         try:
             resp = httpx.post(
                 self.endpoint,
+                headers=self._auth_headers(),
                 json={
                     "jsonrpc": "2.0",
                     "method": "tools/call",
@@ -347,6 +651,9 @@ class NCPTransportMixin:
         ``{"recorded": False, "unsupported": <reason>}`` when the workspace's
         bridge predates ``record_outcome``.
         """
+        effective_pipeline_id = args.get("pipeline_id") or getattr(self, "default_pipeline_id", None)
+        if effective_pipeline_id is not None and "pipeline_id" not in args:
+            args = {**args, "pipeline_id": effective_pipeline_id}
         if self.mode == "direct":
             result = subprocess.run(
                 [str(self.run_path), "record_outcome", json.dumps(args)],
@@ -375,7 +682,12 @@ class NCPTransportMixin:
                 "params": {"name": "ncp_record_outcome", "arguments": args},
                 "id": 1,
             }
-            resp = httpx.post(self.endpoint, json=payload, timeout=_TRANSPORT_TIMEOUT)
+            resp = httpx.post(
+                self.endpoint,
+                headers=self._auth_headers(),
+                json=payload,
+                timeout=_TRANSPORT_TIMEOUT,
+            )
             resp.raise_for_status()
             response = resp.json()
         except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException) as e:

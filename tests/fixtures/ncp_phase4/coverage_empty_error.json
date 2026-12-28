@@ -1,0 +1,11 @@
+{
+  "http_status": 200,
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "error": {
+      "code": -32603,
+      "message": "Tool error: requirements must be a list of 1 to 100 items"
+    }
+  }
+}

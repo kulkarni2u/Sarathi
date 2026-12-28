@@ -209,7 +209,11 @@ class NCPOutcomeReporter(NCPTransportMixin):
             summary["skipped"] = "no_ncp_chunks"
             return summary
         try:
-            result = self._call_record_outcome({**derived, "chunk_ids": chunk_ids})
+            payload = {**derived, "chunk_ids": chunk_ids}
+            effective_pipeline_id = getattr(task, "pipeline_id", None) or getattr(self, "default_pipeline_id", None)
+            if effective_pipeline_id:
+                payload["pipeline_id"] = effective_pipeline_id
+            result = self._call_record_outcome(payload)
         except Exception as exc:  # best effort: never fail LEARN over feedback
             summary["error"] = str(exc)[:300]
             return summary

@@ -59,6 +59,7 @@ pauses with `stop_reason = "protected_execution_paused"` and
 | `target_precondition_missing` / `target_revision_conflict` | Target lacks CAS or revision moved before write | Refresh target state, replan, and re-approve |
 | `ambiguous_write_reconciliation_required` | Write ack lost or unrecognized outcome | Reconcile durable `pending_write_idempotency_key` against target before retrying |
 | `claim_store_unavailable` | The claims database stayed locked for its whole `lock_timeout_seconds` (default 30). The target was not called | Find what holds the lock, keep the claims file, and retry with the same `idempotency_key` |
+| `visibility_unavailable` | NCP refuses protected reads: its sidecar is missing, unbound, was restored, or is not the newest one its witness knows | Keep the sidecar, the holds and the claims file. An NCP reviewer runs `ncp knowledge witness` to see why, then `ncp knowledge reopen` with evidence. Revalidate the contract, replan, and re-approve |
 | `unsupported_tools` / `missing_principal` / `principal_unauthorized` / `access_denied` | Server missing knowledge tools or auth failed | Enable `[knowledge]` + `profile="standard"/"full"` and verify principal grants |
 | `truncated_response` / `incomplete_report` / `malformed_response` | Response incomplete or invalid | Fix report scope/limits or server issue; truncated data never passes |
 | `mcp_unavailable` / `mcp_timeout` | Transport outage after bounded retries | Restore MCP server connectivity and retry |
@@ -70,6 +71,10 @@ To suspend protected work safely while preserving holds and audit state:
 1. Keep the NCP sidecar, holds, and `.sarathi/tasks/*.json` intact.
 2. Restore strict reads on NCP if needed.
 3. Do **not** delete sidecar files or initialize an empty replacement.
+4. If a sidecar has to be restored, stop the workers first and follow NCP's
+   "Recovering a sidecar". Protected tasks pause as `visibility_unavailable`
+   until a reviewer has reopened it. An NCP version from before
+   `ncp knowledge reopen` ignores that pause: do not go back to one meanwhile.
 
 ## 6. Known limitations
 
@@ -86,6 +91,8 @@ To suspend protected work safely while preserving holds and audit state:
   The joint tests in `tests/test_protected_execution.py` run a live NCP server on
   SQLite, and on pgvector + Redis when `SARATHI_NCP_PGVECTOR_DSN` and
   `SARATHI_NCP_REDIS_URL` name disposable services (CI provides both).
+  The scenario with a restored sidecar is skipped if the installed NCP has no
+  `ncp knowledge reopen`, as is the case for the baseline named above.
 - In NCP's coverage engine, a chunk whose `source_refs` cites a subsequently
   retired chunk reports `status = "unknown"` (`missing_ancestry`). Keep
   hold-resolution evidence chunks on a distinct condition key and publish a

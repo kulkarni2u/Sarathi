@@ -9,10 +9,13 @@ and Redis if ``SARATHI_NCP_PGVECTOR_DSN`` and ``SARATHI_NCP_REDIS_URL`` are set.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
+import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -2244,6 +2247,106 @@ def test_joint_recover_with_evidence_then_race_lose_the_ack_and_restart(joint):
     assert (settled.committed, settled.reason_code) == (True, "reconciled_committed")
     assert joint.claim("idem-500") == "committed"
     assert [effect["payload"] for effect in target.effects] == [{"partition_count": 500}]
+    joint.assert_nothing_leaked()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("ncp.integration.recovery") is None,
+    reason="the installed NCP cannot reopen a restored sidecar (no ncp.integration.recovery)",
+)
+@pytest.mark.parametrize("restored", ["copied_by_hand", "with_restore"])
+def test_joint_restored_sidecar_pauses_until_a_reviewer_reopens_it(joint, restored):
+    """An older sidecar lost the holds that made 250 wrong. No worker may act on it, and no claim is lost."""
+    from ncp.consistency import Sidecar
+
+    fx, target, sidecar = joint.fx, _FakeTarget(), joint.fx.root / ".ncp" / "state.db"
+
+    def ncp(command: str, *args: str) -> tuple[int, dict[str, Any]]:
+        done = subprocess.run(
+            [sys.executable, "-m", "ncp.cli", "knowledge", command, "--cwd", str(fx.root), "--principal", "reviewer",
+             "--pipeline", fx.pipe, *args], capture_output=True, text=True, timeout=120)
+        assert done.stdout.startswith("{"), done.stderr
+        return done.returncode, json.loads(done.stdout)
+
+    if restored == "copied_by_hand":  # only the witness can notice that
+        assert ncp("witness", "--create")[0] == 0
+    policy = joint.policy()
+    assert joint.write(joint.worker(), policy, joint.approved(policy), target, "idem-250").committed is True
+    target.drop_next_ack = True
+    other = fx.register_contract("task-other", "ev_250")
+    other_policy = joint.policy(other.revision)
+    pending = joint.approved(other_policy, "task-other")
+    assert joint.write(joint.worker(), other_policy, pending, target, "idem-lost", expected=2).ambiguous is True
+
+    fx.seed_evidence("ev_note", 1, condition_key="note", marker="a note")
+    backup = fx.root / "backup.db"
+    Sidecar(sidecar).backup(backup)
+    original = fx.chunk("ev_250")
+    joint.set_partitions(500)
+    assert fx.read_guard().validate(joint.TASK).requires_revalidation is True  # records the hold
+    fx.seed_evidence("ev_note_wrong", 2, condition_key="note_review")
+    fx.quarantine("ev_note", "ev_note_wrong", "the note is wrong")
+    fx.store.write(original)  # so that only the lost hold says that 250 is wrong
+
+    fx.stop()
+    sidecar.rename(fx.root / "newest.db")
+    if restored == "copied_by_hand":
+        shutil.copy(backup, sidecar)
+    else:
+        Sidecar.restore(backup, sidecar)
+    fx._serve()
+    effects = list(target.effects)
+
+    def paused(reason: str, key: str = "idem-new") -> None:
+        out = joint.write(joint.worker(), policy, joint.approved(policy), target, key, expected=3)
+        assert (out.committed, out.reason_code) == (False, reason)
+        assert target.effects == effects
+        assert joint.claim("idem-250") == "committed" and joint.claim("idem-lost", "task-other") == "in_flight"
+        assert joint.claim("idem-new") is None
+
+    if restored == "copied_by_hand":  # taken by itself, the older copy looks right
+        looks = fx._open(fx.agent_scope).validate(joint.contract.contract_id, joint.contract.revision)
+        assert looks.valid is True
+    paused("visibility_unavailable")
+    assert ncp("witness")[0] == 1
+
+    # Looking changes nothing, and nothing is reopened without evidence.
+    status, report = ncp("reopen", "--dry-run")
+    assert (status, report["closed"]) == (1, False)
+    status, refused = ncp("reopen", "--reason", "disk failure", "--hold", fx.pipe, "ev_note")
+    assert (status, refused["error"], refused["incident"]) == (2, "evidence_rejected", report["incident"])
+    paused("visibility_unavailable")
+
+    fx.seed_evidence("ev_recovery", 1, marker="compared with the incident log", written_by="reviewer",
+                     source_refs=[report["incident"]], condition_key="recovery_note")
+    status, done = ncp("reopen", "--reason", "disk failure", "--evidence", "ev_recovery", "--hold", fx.pipe, "ev_note")
+    assert (status, done["closed"]) == (0, True), done
+    assert done["scopes"][0]["holds_placed"] == ["ev_note"]
+    fx.restart()
+
+    # Reads work again, but the task has to be validated, planned and approved anew.
+    held = fx.read_guard().validate(joint.TASK)
+    assert held.requires_revalidation is True
+    paused("contract_stale")
+    joint.set_partitions(500)
+    fx.seed_evidence("ev_reviewed", 500, marker="checked again", written_by="reviewer",
+                     source_refs=[fx.revision_token("ev_250")], condition_key="review_note")
+    policies = {}
+    for contract, task_id in ((joint.contract, joint.TASK), (other, "task-other")):
+        revision = fx.read_guard().validate(task_id).revision  # records the change to 500
+        renewed = fx._open(fx.agent_scope).revalidate(contract.contract_id, revision, ["ev_reviewed"])
+        assert renewed.valid is True
+        policies[task_id] = joint.policy(renewed.contract_revision)
+
+    # The write whose answer was lost before the restore is settled first, and is not repeated.
+    joint._approve(pending, policies["task-other"].expected_contract_revision)
+    settled = joint.write(joint.worker(), policies["task-other"], pending, target, "idem-lost", expected=2)
+    assert (settled.committed, settled.reason_code) == (True, "reconciled_committed")
+    assert target.effects == effects
+    policy = policies[joint.TASK]
+    state = joint.approved(policy)
+    assert joint.write(joint.worker(), policy, state, target, "idem-500", value=500, expected=3).committed is True
+    assert [effect["payload"]["partition_count"] for effect in target.effects] == [250, 250, 500]
     joint.assert_nothing_leaked()
 
 

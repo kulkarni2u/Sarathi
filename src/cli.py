@@ -963,10 +963,65 @@ def main() -> None:
         help="Task ID to show log for",
     )
 
-    status_parser = subparsers.add_parser("status", help="Show task status summary")
+    status_parser = subparsers.add_parser(
+        "status",
+        help="Show task status summary (use --protected for read-only protected execution inspection)",
+    )
     status_parser.add_argument(
         "task_id",
         help="Task ID to show status for",
+    )
+    status_parser.add_argument(
+        "--protected",
+        action="store_true",
+        help="Show read-only protected execution status report (exit 0 ok, 1 usage, 2 denied, 3 unavailable)",
+    )
+    status_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output versioned JSON report (requires --protected)",
+    )
+    status_parser.add_argument(
+        "--policy-pack",
+        type=str,
+        default=None,
+        help="Policy pack directory (defaults to auto-discovery; used with --protected)",
+    )
+    status_parser.add_argument(
+        "--claim-store",
+        type=str,
+        default=None,
+        help="Path to existing durable write claims SQLite DB (read-only; never created)",
+    )
+    status_parser.add_argument(
+        "--principal-env",
+        type=str,
+        default=None,
+        help="Environment variable holding bearer token for authenticated NCP checks",
+    )
+    status_parser.add_argument(
+        "--principal-name",
+        type=str,
+        default=None,
+        help="Principal name label for authenticated NCP checks",
+    )
+    status_parser.add_argument(
+        "--workspace",
+        type=str,
+        default=None,
+        help="Workspace ID for scoped task lookup",
+    )
+    status_parser.add_argument(
+        "--storage-path",
+        type=str,
+        default=None,
+        help="Local tasks directory (defaults to .sarathi/tasks; never created)",
+    )
+    status_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Bound per-request inspection latency in seconds",
     )
 
     watch_parser = subparsers.add_parser("watch", help="Watch task status live")
@@ -2937,8 +2992,181 @@ def _status_via_service(task_id: str) -> bool:
     return True
 
 
+def _load_protected_status_policy(policy_pack: str | None, task_id: str) -> Any:
+    """Compile trusted workspace policy pack read-only for protected status inspection."""
+    try:
+        from .protected_execution import ProtectedExecutionPolicy
+    except ImportError:
+        from protected_execution import ProtectedExecutionPolicy  # type: ignore[no-redef]
+
+    resolved_pack = policy_pack or discover_policy_pack()
+    if not resolved_pack:
+        return ProtectedExecutionPolicy()
+    pack_path = Path(resolved_pack)
+    if not pack_path.exists() or not pack_path.is_dir():
+        return ProtectedExecutionPolicy(
+            enabled=True,
+            mode="protected",
+            config_errors=("policy_missing_or_disabled",),
+        )
+    try:
+        compiled = compile_policy_pack(str(pack_path))
+    except Exception:
+        return ProtectedExecutionPolicy(
+            enabled=True,
+            mode="protected",
+            config_errors=("policy_parse_error",),
+        )
+    parse_errors = getattr(compiled, "parse_errors", None) or {}
+    if isinstance(parse_errors, dict) and "protected-execution.md" in parse_errors:
+        return ProtectedExecutionPolicy(
+            enabled=True,
+            mode="protected",
+            config_errors=("policy_parse_error",),
+        )
+    section = compiled.get("protected_execution") if hasattr(compiled, "get") else None
+    return ProtectedExecutionPolicy.from_section(section, task_id=task_id)
+
+
+def _fetch_protected_task_via_service(
+    task_id: str,
+    *,
+    expected_workspace_id: str | None,
+) -> tuple[dict[str, Any] | None, bool, bool]:
+    """Read a task via ServiceClient strictly read-only.
+
+    Returns ``(task_data, handled, denied)``. When the service responds with
+    401/403 (or workspace mismatch), ``denied=True`` so callers return a
+    generic denial before any remote NCP lookup or local fallback.
+    """
+    try:
+        from .service_client import ServiceClient, ServiceRequestError
+    except ImportError:
+        from service_client import ServiceClient, ServiceRequestError  # type: ignore[no-redef]
+
+    try:
+        client = ServiceClient()
+        if not client.available:
+            return None, False, False
+    except Exception:
+        return None, False, False
+
+    try:
+        task = client.get_task_strict(task_id)
+    except ServiceRequestError as exc:
+        if exc.status_code in (401, 403):
+            return None, True, True
+        return None, False, False
+    except Exception:
+        return None, False, False
+
+    if task is None:
+        return None, False, False
+
+    if expected_workspace_id and str(task.get("workspace_id") or "") != str(expected_workspace_id):
+        return None, True, True
+    return task, True, False
+
+
+def _handle_protected_status(args: argparse.Namespace) -> None:
+    """Handle `sarathi status TASK_ID --protected [--json]` strictly read-only."""
+    try:
+        from .ncp_adapter.knowledge_client import PrincipalContext
+        from .protected_status import (
+            EXIT_USAGE,
+            _denied_report,
+            _utc_now_iso,
+            format_protected_status_text,
+            inspect_protected_status,
+            read_task_payload_readonly,
+        )
+    except ImportError:
+        from ncp_adapter.knowledge_client import PrincipalContext  # type: ignore[no-redef]
+        from protected_status import (  # type: ignore[no-redef]
+            EXIT_USAGE,
+            _denied_report,
+            _utc_now_iso,
+            format_protected_status_text,
+            inspect_protected_status,
+            read_task_payload_readonly,
+        )
+
+    raw_timeout = getattr(args, "timeout", None)
+    if raw_timeout is not None and (raw_timeout <= 0):
+        print("Error: --timeout must be a positive number.", file=sys.stderr)
+        raise SystemExit(EXIT_USAGE)
+
+    storage_override = getattr(args, "storage_path", None)
+    expected_ws = getattr(args, "workspace", None)
+    as_json = bool(getattr(args, "json", False))
+
+    task_data: dict[str, Any] | None = None
+    denied = False
+    if not storage_override:
+        svc_task, svc_handled, svc_denied = _fetch_protected_task_via_service(
+            args.task_id,
+            expected_workspace_id=expected_ws,
+        )
+        if svc_denied:
+            denied = True
+        elif svc_handled:
+            task_data = svc_task
+
+    if not denied and task_data is None:
+        local_dir = Path(storage_override) if storage_override else Path(".sarathi/tasks")
+        task_data, load_err = read_task_payload_readonly(local_dir, args.task_id)
+        if load_err is not None or task_data is None:
+            denied = True
+
+    if denied or task_data is None:
+        report = _denied_report(observed_at=_utc_now_iso(), reason_code="access_denied")
+    else:
+        policy = _load_protected_status_policy(getattr(args, "policy_pack", None), args.task_id)
+        principal_env = getattr(args, "principal_env", None)
+        principal_name = getattr(args, "principal_name", None)
+        principal = None
+        if principal_env:
+            principal = PrincipalContext.from_env(
+                env_var=principal_env,
+                principal_name=principal_name or policy.principal_name,
+            )
+            if principal is None:
+                report = _denied_report(observed_at=_utc_now_iso(), reason_code="missing_principal")
+                print(report.to_json() if as_json else format_protected_status_text(report))
+                raise SystemExit(report.exit_code)
+        elif principal_name and policy.principal_token_env:
+            principal = PrincipalContext.from_env(
+                env_var=policy.principal_token_env,
+                principal_name=principal_name,
+            )
+
+        claim_store_arg = getattr(args, "claim_store", None)
+        report = inspect_protected_status(
+            task_id=args.task_id,
+            task_data=task_data,
+            policy=policy,
+            claim_store_path=claim_store_arg,
+            principal=principal,
+            expected_workspace_id=expected_ws,
+            timeout_seconds=raw_timeout,
+        )
+
+    print(report.to_json() if as_json else format_protected_status_text(report))
+    if report.exit_code != 0:
+        raise SystemExit(report.exit_code)
+
+
 def handle_status(args: argparse.Namespace) -> None:
     """Handle the status command — tries the service first, then local persistence."""
+    want_protected = bool(getattr(args, "protected", False))
+    want_json = bool(getattr(args, "json", False))
+    if want_json and not want_protected:
+        print("Error: --json is supported with --protected.", file=sys.stderr)
+        raise SystemExit(1)
+    if want_protected:
+        _handle_protected_status(args)
+        return
+
     if _status_via_service(args.task_id):
         return
 

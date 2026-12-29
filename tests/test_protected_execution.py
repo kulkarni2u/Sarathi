@@ -1,17 +1,25 @@
 """Engine, service, and Page 6 end-to-end acceptance tests for Phase 4B.
 
-The end-to-end scenario runs against a real pinned NCP Phase 3 HTTP MCP server
+The end-to-end and joint scenarios run against a real pinned NCP HTTP MCP server
 with [knowledge] enabled, authenticated principals, a fake target enforcing
 compare-and-set + durable idempotency keys, and deterministic threading.Barrier
-synchronization (no timing-dependent sleeps).
+synchronization (no timing-dependent sleeps). They use SQLite, and also pgvector
+and Redis if ``SARATHI_NCP_PGVECTOR_DSN`` and ``SARATHI_NCP_REDIS_URL`` are set.
 """
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import logging
+import os
+import shutil
 import subprocess
+import sys
 import threading
 import time
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -219,20 +227,35 @@ def test_service_dispatch_subtask_pauses_protected_task_without_dispatching(tmp_
 
 # ── Page 6 Shared End-to-End Acceptance Scenario (live pinned NCP server) ────
 
-class _LiveNCPFixture:
-    """Real ephemeral-port NCP Phase 3 HTTP MCP server with [knowledge] enabled."""
+_PGVECTOR_DSN = os.environ.get("SARATHI_NCP_PGVECTOR_DSN")
+_REDIS_URL = os.environ.get("SARATHI_NCP_REDIS_URL")
 
-    def __init__(self, root: Path, *, pipe: str = "demo-kafka") -> None:
+
+@pytest.fixture(params=[
+    "sqlite",
+    pytest.param("pgvector", marks=pytest.mark.skipif(
+        not (_PGVECTOR_DSN and _REDIS_URL),
+        reason="set SARATHI_NCP_PGVECTOR_DSN and SARATHI_NCP_REDIS_URL to disposable services",
+    )),
+])
+def ncp_backend(request) -> str:
+    return request.param
+
+
+class _LiveNCPFixture:
+    """Real ephemeral-port NCP HTTP MCP server with [knowledge] enabled."""
+
+    def __init__(self, root: Path, *, pipe: str = "demo-kafka", backend: str = "sqlite") -> None:
         import ncp.config as ncp_config
         from ncp.consistency import Consistency
         from ncp.consistency.access import Scope
         from ncp.integration.service import bind, knowledge_directory
-        from ncp.mcp.server import create_http_server
-        from ncp.principals import hash_token
         from ncp.stores.factory import create_store
 
         self.root = root
         self.pipe = pipe
+        self.backend = backend
+        self.schema = f"sarathi_{uuid.uuid4().hex[:12]}"  # its own, dropped by close()
         self.agent_token = "tok-agent-e2e-redacted"
         self.reviewer_token = "tok-reviewer-e2e-redacted"
         self.held_marker = "HELD_STALE_250_SECRET_MARKER"
@@ -246,12 +269,43 @@ class _LiveNCPFixture:
         self.directory = knowledge_directory(self.cfg)
         self.agent_scope = Scope("team", pipe, "agent")
         self.reviewer_scope = Scope("team", pipe, "reviewer")
-        self.server = create_http_server(host="127.0.0.1", port=0, cwd=root)
-        self.port = self.server.server_address[1]
+        self._Consistency = Consistency
+        self.port = 0
+        self._serve()
         self.endpoint = f"http://127.0.0.1:{self.port}/mcp"
+
+    def _serve(self) -> None:
+        from ncp.mcp.server import create_http_server
+
+        self.server = create_http_server(host="127.0.0.1", port=self.port, cwd=self.root)
+        self.port = self.server.server_address[1]
         self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self._thread.start()
-        self._Consistency = Consistency
+
+    def stop(self) -> None:
+        self.server._shutdown_event.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def restart(self) -> None:
+        """A new server object on the same files, as after a restart of its process."""
+        self.stop()
+        self._serve()
+
+    def _store_config(self) -> str:
+        if self.backend == "sqlite":
+            return '[store]\ntype = "sqlite"\npath = ".ncp/store.db"\n'
+        return f"""[store]
+type = "pgvector"
+
+[pgvector]
+dsn = "{_PGVECTOR_DSN}"
+schema = "{self.schema}"
+
+[redis]
+url = "{_REDIS_URL}"
+stream = "ncp:whispers:{self.schema}"
+"""
 
     def _write_config(self, *, agent_enabled: bool) -> None:
         from ncp.principals import hash_token
@@ -269,10 +323,7 @@ agent_id = "sarathi-agent"
 pipelines = ["unrelated-only"]
 """
         )
-        self.config_path.write_text(f"""[store]
-type = "sqlite"
-path = ".ncp/store.db"
-
+        self.config_path.write_text(f"""{self._store_config()}
 [embedding]
 enabled = false
 
@@ -294,6 +345,25 @@ pipelines = ["{self.pipe}"]
 capabilities = ["verify"]
 """)
 
+    def _open(self, scope: Any) -> Any:
+        return self._Consistency.open(
+            self.root / ".ncp" / "state.db", store=self.store, directory=self.directory, scope=scope
+        )
+
+    def chunk(self, chunk_id: str) -> Any:
+        return self.store.get_chunk_records_by_ids([chunk_id])[chunk_id]["chunk"]
+
+    def revision_token(self, chunk_id: str) -> str:
+        from ncp.consistency.sources import revision_token
+
+        return revision_token(self.chunk(chunk_id))
+
+    def read_guard(self) -> Any:
+        """The agent's own guard, as a worker that streams an answer in process gets it."""
+        from ncp.integration.service import KnowledgeService
+
+        return KnowledgeService(self.cfg, self.store).guard(self.pipe, "agent")
+
     def seed_evidence(
         self,
         chunk_id: str,
@@ -305,6 +375,7 @@ capabilities = ["verify"]
         source_refs: list[str] | None = None,
         condition_key: str = "partition_count",
         supersedes: str | None = None,
+        zone: str = "proven",
     ) -> None:
         from ncp.types import SubconsciousChunk
 
@@ -321,7 +392,7 @@ capabilities = ["verify"]
                 pipeline_id=self.pipe,
                 base_trust=0.95,
                 conditions=[f"key:{condition_key}"],
-                zone="proven",
+                zone=zone,
                 last_verified_at=now,
                 expiry=now + expiry_offset,
                 source_refs=list(source_refs or []),
@@ -329,70 +400,50 @@ capabilities = ["verify"]
             )
         )
 
-    def register_contract(self, task_id: str, source_id: str, *, expiry_offset: float = 3600.0):
+    def register_contract(
+        self, task_id: str, source_id: str, *, expiry_offset: float = 3600.0, key: str = "partition_count"
+    ):
         from ncp.consistency import Assumption
 
-        cons = self._Consistency.open(
-            self.root / ".ncp" / "state.db",
-            store=self.store,
-            directory=self.directory,
-            scope=self.agent_scope,
-        )
-        return cons.register(task_id, [Assumption("partition_count", source_id)], time.time() + expiry_offset)
+        cons = self._open(self.agent_scope)
+        return cons.register(task_id, [Assumption(key, source_id)], time.time() + expiry_offset)
 
     def quarantine(self, chunk_id: str, evidence_id: str, reason: str) -> None:
-        cons = self._Consistency.open(
-            self.root / ".ncp" / "state.db",
-            store=self.store,
-            directory=self.directory,
-            scope=self.reviewer_scope,
-        )
+        cons = self._open(self.reviewer_scope)
         st = cons.item_status(chunk_id)
         cons.transition(chunk_id, st.revision, reason, evidence_id, to="quarantined")
 
     def resolve_hold(self, chunk_id: str, evidence_id: str, reason: str) -> None:
-        cons = self._Consistency.open(
-            self.root / ".ncp" / "state.db",
-            store=self.store,
-            directory=self.directory,
-            scope=self.reviewer_scope,
-        )
+        cons = self._open(self.reviewer_scope)
         st = cons.item_status(chunk_id)
         cons.transition(chunk_id, st.revision, reason, evidence_id, to="restored")
 
     def revalidate_contract(self, contract_id: str, expected_rev: int, evidence_id: str):
-        cons = self._Consistency.open(
-            self.root / ".ncp" / "state.db",
-            store=self.store,
-            directory=self.directory,
-            scope=self.agent_scope,
-        )
+        cons = self._open(self.agent_scope)
         return cons.revalidate(contract_id, expected_rev, [evidence_id])
 
     def revoke_agent_access(self) -> None:
         self._write_config(agent_enabled=False)
-        self.server._shutdown_event.set()
-        self.server.shutdown()
-        self.server.server_close()
-        from ncp.mcp.server import create_http_server
-        self.server = create_http_server(host="127.0.0.1", port=self.port, cwd=self.root)
-        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self._thread.start()
+        self.restart()
 
     def close(self) -> None:
-        self.server._shutdown_event.set()
-        self.server.shutdown()
-        self.server.server_close()
+        self.stop()
+        if self.backend == "pgvector":
+            import psycopg
+
+            self.store.close()
+            with psycopg.connect(_PGVECTOR_DSN) as connection:
+                connection.execute(f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE')
 
 
-def test_phase4_shared_end_to_end_scenario(tmp_path, monkeypatch, caplog):
+def test_phase4_shared_end_to_end_scenario(tmp_path, monkeypatch, caplog, ncp_backend):
     from src.protected_execution import DurableWriteClaimStore
 
     caplog.set_level(logging.INFO, logger="sarathi.protected_execution")
 
     ncp_root = tmp_path / "ncp_proj"
     ncp_root.mkdir()
-    fx = _LiveNCPFixture(ncp_root)
+    fx = _LiveNCPFixture(ncp_root, backend=ncp_backend)
     try:
         task_id = "task-scale-kafka-001"
         fx.seed_evidence("ev_250", 250, marker=fx.held_marker)
@@ -1641,34 +1692,48 @@ def test_two_independent_workers_racing_same_operation_produce_one_effect_includ
     base_state.planned_contract_revision = 1
     snapshot = base_state.to_dict()
 
-    barrier = threading.Barrier(2)
-    results: list[Any] = []
-    lock = threading.Lock()
+    # Two separate races: opening a claims database that does not exist yet, then the write.
+    open_barrier = threading.Barrier(2)
+    write_barrier = threading.Barrier(2)
+    futures: dict[str, Future[Any]] = {"worker-1": Future(), "worker-2": Future()}
 
     def _worker(name: str) -> None:
-        gate = ProtectedExecutionGate(
-            client=_mock_valid_client(rev),
-            claim_store=DurableWriteClaimStore(db_path),
-        )
-        st = ProtectedTaskState.from_dict(snapshot)
-        barrier.wait(timeout=5.0)
-        out = gate.execute_protected_write(
-            policy, st, "t-race",
-            target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-race-lost-ack",
-            owner_id=name,
-            write_fn=lambda r, k: target.write(r, k, payload={"partition_count": 500}),
-            reconcile_fn=target.reconcile,
-        )
-        with lock:
-            results.append(out)
+        try:
+            open_barrier.wait(timeout=10.0)
+            gate = ProtectedExecutionGate(
+                client=_mock_valid_client(rev),
+                claim_store=DurableWriteClaimStore(db_path),
+            )
+            st = ProtectedTaskState.from_dict(snapshot)
+            write_barrier.wait(timeout=10.0)
+            out = gate.execute_protected_write(
+                policy, st, "t-race",
+                target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-race-lost-ack",
+                owner_id=name,
+                write_fn=lambda r, k: target.write(r, k, payload={"partition_count": 500}),
+                reconcile_fn=target.reconcile,
+            )
+        except BaseException as exc:
+            # Release the peer now, so that the first error is the one reported.
+            open_barrier.abort()
+            write_barrier.abort()
+            futures[name].set_exception(exc)
+        else:
+            futures[name].set_result(out)
 
-    t1 = threading.Thread(target=_worker, args=("worker-1",))
-    t2 = threading.Thread(target=_worker, args=("worker-2",))
-    t1.start()
-    t2.start()
-    t1.join(timeout=5.0)
-    t2.join(timeout=5.0)
+    threads = [threading.Thread(target=_worker, args=(name,), daemon=True) for name in futures]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30.0)
+    assert not [thread.name for thread in threads if thread.is_alive()], "worker still running after cleanup"
+    errors = [exc for future in futures.values() if (exc := future.exception(timeout=0)) is not None]
+    # A peer released by abort() reports only a broken barrier; raise the cause.
+    errors.sort(key=lambda exc: isinstance(exc, threading.BrokenBarrierError))
+    if errors:
+        raise errors[0]
 
+    results = [future.result(timeout=0) for future in futures.values()]
     assert len(results) == 2
     assert len(target.effects) == 1
 
@@ -1688,6 +1753,8 @@ def test_two_independent_workers_racing_same_operation_produce_one_effect_includ
     assert rec_out.committed is True
     assert rec_out.reconciled is True
     assert len(target.effects) == 1
+    claim = DurableWriteClaimStore(db_path).get("demo-kafka", "t-race", "idem-race-lost-ack")
+    assert claim is not None and claim["status"] == "committed"
 
 
 def test_reconcile_absent_does_not_clear_another_live_owners_claim(tmp_path):
@@ -1866,6 +1933,505 @@ def test_delayed_reconciliation_cannot_overwrite_committed_claim(tmp_path):
     assert len(target.effects) == 1
 
 
+# ── Joint recovery scenarios (live NCP server, both store backends) ──────────
+
+class _Joint:
+    """A live NCP project and what independent Sarathi workers need to work against it."""
+
+    TASK = "task-scale-kafka"
+    KEY = "partition_count"
+
+    def __init__(self, fx: _LiveNCPFixture, folder: Path, log: pytest.LogCaptureFixture) -> None:
+        self.fx = fx
+        self.claims = folder / "claims.db"
+        self.log = log
+        self.states: list[ProtectedTaskState] = []
+        self.set_partitions(250)
+        self.contract = fx.register_contract(self.TASK, "ev_250")
+
+    def set_partitions(self, count: int) -> None:
+        """What ``ev_250`` says now. Not in the ``proven`` zone, which NCP leaves out of a prepared context."""
+        self.fx.seed_evidence("ev_250", count, marker=self.fx.held_marker, zone="working")
+
+    def policy(self, revision: int | None = None, *keys: str, **settings: Any) -> ProtectedExecutionPolicy:
+        return ProtectedExecutionPolicy.from_section({
+            "enabled": True, "mode": "protected", "pipeline_id": self.fx.pipe,
+            "expected_contract_revision": revision or self.contract.revision,
+            "requirements": [{"key": key, "scope_id": self.fx.pipe} for key in keys or (self.KEY,)],
+            **settings,
+        })
+
+    def approved(self, policy: ProtectedExecutionPolicy, task_id: str | None = None) -> ProtectedTaskState:
+        state = build_initial_state(policy, task_id or self.TASK)
+        self._approve(state, policy.expected_contract_revision)
+        self.states.append(state)
+        return state
+
+    @staticmethod
+    def _approve(state: ProtectedTaskState, revision: int | None) -> None:
+        state.expected_contract_revision = state.planned_contract_revision = state.approval_revision = revision
+        state.approval_granted, state.approved_by = True, "reviewer"
+
+    def worker(self, endpoint: str | None = None) -> ProtectedExecutionGate:
+        """A gate that shares nothing with other workers except the claims file and the server."""
+        return ProtectedExecutionGate(
+            client=NCPKnowledgeClient(
+                mode="mcp", endpoint=endpoint or self.fx.endpoint, max_retries=0,
+                principal=PrincipalContext("agent", self.fx.agent_token),
+            ),
+            claim_store=self.claims,
+        )
+
+    def claim(self, key: str, task_id: str | None = None) -> str | None:
+        from src.protected_execution import DurableWriteClaimStore
+
+        row = DurableWriteClaimStore(self.claims).get(self.fx.pipe, task_id or self.TASK, key)
+        return None if row is None else str(row["status"])
+
+    def write(
+        self, gate: ProtectedExecutionGate, policy: ProtectedExecutionPolicy, state: ProtectedTaskState,
+        target: _FakeTarget, key: str, *, value: int = 250, expected: int = 1, **options: Any,
+    ) -> Any:
+        return gate.execute_protected_write(
+            policy, state, state.task_id or self.TASK, target_supports_cas=True, expected_target_revision=expected,
+            idempotency_key=key, reconcile_fn=options.pop("reconcile_fn", target.reconcile),
+            write_fn=options.pop(
+                "write_fn", lambda revision, k: target.write(revision, k, payload={"partition_count": value})),
+            **options,
+        )
+
+    def assert_nothing_leaked(self) -> None:
+        """No held text and no credential in any log, persisted state or claim."""
+        kept = self.log.text + json.dumps([state.to_dict() for state in self.states])
+        kept += "".join(p.read_bytes().decode("latin-1") for p in self.claims.parent.glob("claims.db*"))
+        for secret in (self.fx.held_marker, self.fx.agent_token, self.fx.reviewer_token):
+            assert secret not in kept
 
 
+@pytest.fixture
+def joint(tmp_path, caplog, ncp_backend):
+    caplog.set_level(logging.DEBUG)
+    root = tmp_path / "ncp_proj"
+    root.mkdir()
+    fx = _LiveNCPFixture(root, backend=ncp_backend)
+    try:
+        yield _Joint(fx, tmp_path, caplog)
+    finally:
+        fx.close()
 
+
+def test_joint_change_250_to_500_stops_the_stream_and_the_write_and_stays_held(joint):
+    """Stale text, memo and write all stop; other work goes on; changing back does not undo the hold."""
+    import ncp.api as ncp_api
+    from ncp.adapters.base import BaseAdapter
+    from ncp.integration import ReadInterrupted
+    from ncp.types import ConsciousBlock
+
+    fx = joint.fx
+    fx.seed_evidence("ev_retention", 7, condition_key="retention_days")
+    other_contract = fx.register_contract("task-retention", "ev_retention", key="retention_days")
+    fx.cfg.values["memoization"].update(enabled=True, allow_unverified=True)
+    changed, first_piece = threading.Event(), threading.Event()
+    calls: list[int] = []
+
+    class Provider(BaseAdapter):
+        ctx_window = 200_000
+
+        def __init__(self, wait: bool) -> None:
+            self.wait = wait
+
+        def call(self, ncp_context: str, user_turn: str) -> str:
+            raise NotImplementedError
+
+        def stream(self, ncp_context: str, user_turn: str):
+            calls.append(1)
+            assert fx.held_marker in ncp_context  # the answer does rest on ev_250
+            for number in range(4):
+                if self.wait and number == 1:
+                    first_piece.set()
+                    assert changed.wait(timeout=10.0)
+                yield f"piece {number} "
+
+    def answer(turn: str, *, wait: bool, received: list[str]) -> None:
+        for piece in ncp_api.stream(
+            turn=turn, adapter=Provider(wait), guard=fx.read_guard(), config=fx.cfg, task_id=joint.TASK,
+            query_text="partition_count", k=4,
+            agent=ConsciousBlock(
+                agent_id="sarathi-agent", role="engineer", owns=["ops"], must_not=["billing"], task="partition_count",
+                slot="plan", intent="scale", pipeline_id=fx.pipe),
+        ):
+            received.append(piece)
+
+    # Control: the undisturbed answer is complete, and is kept as a memo.
+    complete: list[str] = []
+    answer("Plan the change", wait=False, received=complete)
+    assert complete == ["piece 0 ", "piece 1 ", "piece 2 ", "piece 3 "]
+    memos = fx.store.memo_stats()["entry_count"]
+    assert memos == 1
+
+    policy = joint.policy()
+    target, other_target = _FakeTarget(), _FakeTarget()
+    writer, state = joint.worker(), joint.approved(policy)
+    assert writer.evaluate_before_dispatch(policy, state, joint.TASK).allowed is True
+
+    partial: list[str] = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        streaming = pool.submit(answer, "Plan the change again", wait=True, received=partial)
+        assert first_piece.wait(timeout=10.0)
+        original = fx.chunk("ev_250")
+        joint.set_partitions(500)
+        # Pause before the write. This check only reads; the running answer records the hold.
+        stopped = joint.write(writer, policy, state, target, "idem-250")
+        changed.set()
+        with pytest.raises(ReadInterrupted):
+            streaming.result(timeout=10.0)
+    assert partial == ["piece 0 "]
+    assert fx.store.memo_stats()["entry_count"] == memos
+    assert stopped.committed is False
+    assert stopped.reason_code == "contract_stale"
+    assert state.approval_granted is False
+    assert target.effects == []
+
+    # Work on another fact is not affected.
+    other_policy = joint.policy(other_contract.revision, "retention_days")
+    other_state = joint.approved(other_policy, "task-retention")
+    assert joint.write(joint.worker(), other_policy, other_state, other_target, "idem-other").committed is True
+
+    # Back to exactly what the plan was based on. The recorded hold still stops new workers.
+    before = fx.revision_token("ev_250")
+    fx.store.write(original)
+    assert fx.revision_token("ev_250") != before
+    fx.restart()
+    again = joint.approved(policy)
+    held = joint.write(joint.worker(), policy, again, target, "idem-250")
+    assert held.committed is False
+    assert held.reason_code == "contract_stale"
+    assert target.effects == []
+    assert joint.claim("idem-250") is None
+    assert len(calls) == 2
+    joint.assert_nothing_leaked()
+
+
+def _quarantined(joint: _Joint) -> ProtectedExecutionPolicy:
+    joint.fx.seed_evidence("ev_500", 500)
+    joint.fx.quarantine("ev_250", "ev_500", "partition_count changed to 500")
+    return joint.policy()
+
+
+def _expired(joint: _Joint) -> ProtectedExecutionPolicy:
+    contract = joint.fx.register_contract("task-expiring", "ev_250", expiry_offset=60.0)
+    joint.TASK = "task-expiring"
+    return joint.policy(contract.revision)
+
+
+def _access_revoked(joint: _Joint) -> ProtectedExecutionPolicy:
+    joint.fx.revoke_agent_access()
+    return joint.policy()
+
+
+def _partly_covered(joint: _Joint) -> ProtectedExecutionPolicy:
+    return joint.policy(None, joint.KEY, "replication_factor")
+
+
+def _coverage_too_long(joint: _Joint) -> ProtectedExecutionPolicy:
+    # Real NCP cuts the report at 16 KiB and says so.
+    return joint.policy(None, joint.KEY, *(f"unrelated_setting_{'x' * 80}_{n}" for n in range(90)))
+
+
+def _never_registered(joint: _Joint) -> ProtectedExecutionPolicy:
+    joint.TASK = "task-never-registered"
+    return joint.policy()
+
+
+def _server_gone(joint: _Joint) -> ProtectedExecutionPolicy:
+    joint.fx.stop()
+    return joint.policy()
+
+
+@pytest.mark.parametrize("fault, reason", [
+    (_quarantined, "contract_evidence_unavailable"),
+    (_expired, "contract_expired"),
+    (_access_revoked, "access_denied"),
+    (_partly_covered, "coverage_missing"),
+    (_coverage_too_long, "truncated_response"),
+    (_never_registered, "contract_unregistered"),
+    (_server_gone, "mcp_unavailable"),
+])
+def test_joint_each_loss_of_trust_or_service_pauses_alone(joint, monkeypatch, fault, reason):
+    """One fault at a time: the same worker that could write a moment ago pauses, with the target untouched."""
+    healthy = joint.policy()
+    gate = joint.worker()
+    assert gate.evaluate_before_dispatch(healthy, joint.approved(healthy), joint.TASK).allowed is True
+
+    policy = fault(joint)
+    if fault is _expired:
+        import ncp.consistency.clock as ncp_clock
+
+        now = ncp_clock.SystemClock.now
+        monkeypatch.setattr(ncp_clock.SystemClock, "now", lambda self: now(self) + 120.0)
+    target = _FakeTarget()
+    state = joint.approved(policy, joint.TASK)
+    out = joint.write(gate, policy, state, target, "idem-1")
+    assert (out.committed, out.ambiguous, out.reason_code) == (False, False, reason)
+    assert state.last_check_status == "PAUSED"
+    assert target.effects == [] and target.applied == {}
+    assert joint.claim("idem-1") is None
+    assert gate.evaluate_before_dispatch(policy, joint.approved(policy, joint.TASK), joint.TASK).allowed is False
+    joint.assert_nothing_leaked()
+
+
+def test_joint_recover_with_evidence_then_race_lose_the_ack_and_restart(joint):
+    """A hold is resolved by a reviewer, the plan is made again for 500, and it happens exactly once."""
+    fx = joint.fx
+    policy = joint.policy()
+    state = joint.approved(policy)
+    target = _FakeTarget()
+    joint.set_partitions(500)
+    held = fx.read_guard().validate(joint.TASK)  # records the hold, which is a new revision
+    assert held.requires_revalidation is True and held.revision == joint.contract.revision + 1
+    cons = fx._open(fx.agent_scope)
+    assert joint.write(joint.worker(), policy, state, target, "idem-250").reason_code == "contract_stale"
+
+    # Neither a missing reviewer nor evidence about something else lifts it.
+    from ncp.consistency.errors import ConsistencyError
+
+    fx.seed_evidence("ev_elsewhere", 500, written_by="reviewer", condition_key="review_note")
+    for evidence in ([], ["ev_elsewhere"]):
+        with pytest.raises(ConsistencyError):
+            cons.revalidate(joint.contract.contract_id, held.revision, evidence)
+    assert fx.read_guard().validate(joint.TASK).requires_revalidation is True
+
+    fx.seed_evidence(
+        "ev_reviewed", 500, marker="checked by a reviewer", written_by="reviewer",
+        source_refs=[fx.revision_token("ev_250")], condition_key="review_note",
+    )
+    renewed = cons.revalidate(joint.contract.contract_id, held.revision, ["ev_reviewed"])
+    assert renewed.valid is True and renewed.contract_revision > held.revision
+
+    # The old plan and its approval are for 250. They do not carry over.
+    old = joint.approved(policy)
+    assert joint.write(joint.worker(), policy, old, target, "idem-250").reason_code == "revision_mismatch"
+    policy = joint.policy(renewed.contract_revision)
+    assert joint.worker().evaluate_on_resume(policy, old, joint.TASK).reason_code == "replan_required"
+    assert old.approval_granted is False
+    assert joint.write(joint.worker(), policy, old, target, "idem-500", value=500).reason_code == "approval_required"
+    assert target.effects == []
+
+    # Two workers with the approved new plan; the target applies the write but its answer is lost.
+    snapshot = joint.approved(policy).to_dict()
+    target.drop_next_ack = True
+    start = threading.Barrier(2)
+
+    def race() -> tuple[Any, dict[str, Any]]:
+        gate, mine = joint.worker(), ProtectedTaskState.from_dict(snapshot)
+        start.wait(timeout=10.0)
+        # Without reconcile_fn: neither worker can find out what the target did.
+        out = joint.write(gate, policy, mine, target, "idem-500", value=500, reconcile_fn=None)
+        return out, mine.to_dict()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        raced = [job.result(timeout=30.0) for job in [pool.submit(race) for _ in range(2)]]
+    assert [out.committed for out, _ in raced] == [False, False]
+    assert all(out.ambiguous for out, _ in raced)
+    assert joint.claim("idem-500") == "in_flight"
+
+    # After a restart nothing new is written before the pending key is settled.
+    fx.restart()
+    gate = joint.worker()
+    resumed = ProtectedTaskState.from_dict(raced[0][1])
+    joint.states.append(resumed)
+    blocked = joint.write(gate, policy, resumed, target, "idem-next", value=500, expected=2)
+    assert (blocked.committed, blocked.idempotency_key) == (False, "idem-500")
+    assert blocked.reason_code == "ambiguous_write_reconciliation_required"
+    settled = joint.write(gate, policy, resumed, target, "idem-500", value=500)
+    assert (settled.committed, settled.reason_code) == (True, "reconciled_committed")
+    assert joint.claim("idem-500") == "committed"
+    assert [effect["payload"] for effect in target.effects] == [{"partition_count": 500}]
+    joint.assert_nothing_leaked()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("ncp.integration.recovery") is None,
+    reason="the installed NCP cannot reopen a restored sidecar (no ncp.integration.recovery)",
+)
+@pytest.mark.parametrize("restored", ["copied_by_hand", "with_restore"])
+def test_joint_restored_sidecar_pauses_until_a_reviewer_reopens_it(joint, restored):
+    """An older sidecar lost the holds that made 250 wrong. No worker may act on it, and no claim is lost."""
+    from ncp.consistency import Sidecar
+
+    fx, target, sidecar = joint.fx, _FakeTarget(), joint.fx.root / ".ncp" / "state.db"
+
+    def ncp(command: str, *args: str) -> tuple[int, dict[str, Any]]:
+        done = subprocess.run(
+            [sys.executable, "-m", "ncp.cli", "knowledge", command, "--cwd", str(fx.root), "--principal", "reviewer",
+             "--pipeline", fx.pipe, *args], capture_output=True, text=True, timeout=120)
+        assert done.stdout.startswith("{"), done.stderr
+        return done.returncode, json.loads(done.stdout)
+
+    if restored == "copied_by_hand":  # only the witness can notice that
+        assert ncp("witness", "--create")[0] == 0
+    policy = joint.policy()
+    assert joint.write(joint.worker(), policy, joint.approved(policy), target, "idem-250").committed is True
+    target.drop_next_ack = True
+    other = fx.register_contract("task-other", "ev_250")
+    other_policy = joint.policy(other.revision)
+    pending = joint.approved(other_policy, "task-other")
+    assert joint.write(joint.worker(), other_policy, pending, target, "idem-lost", expected=2).ambiguous is True
+
+    fx.seed_evidence("ev_note", 1, condition_key="note", marker="a note")
+    backup = fx.root / "backup.db"
+    Sidecar(sidecar).backup(backup)
+    original = fx.chunk("ev_250")
+    joint.set_partitions(500)
+    assert fx.read_guard().validate(joint.TASK).requires_revalidation is True  # records the hold
+    fx.seed_evidence("ev_note_wrong", 2, condition_key="note_review")
+    fx.quarantine("ev_note", "ev_note_wrong", "the note is wrong")
+    fx.store.write(original)  # so that only the lost hold says that 250 is wrong
+
+    fx.stop()
+    sidecar.rename(fx.root / "newest.db")
+    if restored == "copied_by_hand":
+        shutil.copy(backup, sidecar)
+    else:
+        Sidecar.restore(backup, sidecar)
+    fx._serve()
+    effects = list(target.effects)
+
+    def paused(reason: str, key: str = "idem-new") -> None:
+        out = joint.write(joint.worker(), policy, joint.approved(policy), target, key, expected=3)
+        assert (out.committed, out.reason_code) == (False, reason)
+        assert target.effects == effects
+        assert joint.claim("idem-250") == "committed" and joint.claim("idem-lost", "task-other") == "in_flight"
+        assert joint.claim("idem-new") is None
+
+    if restored == "copied_by_hand":  # taken by itself, the older copy looks right
+        looks = fx._open(fx.agent_scope).validate(joint.contract.contract_id, joint.contract.revision)
+        assert looks.valid is True
+    paused("visibility_unavailable")
+    assert ncp("witness")[0] == 1
+
+    # Looking changes nothing, and nothing is reopened without evidence.
+    status, report = ncp("reopen", "--dry-run")
+    assert (status, report["closed"]) == (1, False)
+    status, refused = ncp("reopen", "--reason", "disk failure", "--hold", fx.pipe, "ev_note")
+    assert (status, refused["error"], refused["incident"]) == (2, "evidence_rejected", report["incident"])
+    paused("visibility_unavailable")
+
+    fx.seed_evidence("ev_recovery", 1, marker="compared with the incident log", written_by="reviewer",
+                     source_refs=[report["incident"]], condition_key="recovery_note")
+    status, done = ncp("reopen", "--reason", "disk failure", "--evidence", "ev_recovery", "--hold", fx.pipe, "ev_note")
+    assert (status, done["closed"]) == (0, True), done
+    assert done["scopes"][0]["holds_placed"] == ["ev_note"]
+    fx.restart()
+
+    # Reads work again, but the task has to be validated, planned and approved anew.
+    held = fx.read_guard().validate(joint.TASK)
+    assert held.requires_revalidation is True
+    paused("contract_stale")
+    joint.set_partitions(500)
+    fx.seed_evidence("ev_reviewed", 500, marker="checked again", written_by="reviewer",
+                     source_refs=[fx.revision_token("ev_250")], condition_key="review_note")
+    policies = {}
+    for contract, task_id in ((joint.contract, joint.TASK), (other, "task-other")):
+        revision = fx.read_guard().validate(task_id).revision  # records the change to 500
+        renewed = fx._open(fx.agent_scope).revalidate(contract.contract_id, revision, ["ev_reviewed"])
+        assert renewed.valid is True
+        policies[task_id] = joint.policy(renewed.contract_revision)
+
+    # The write whose answer was lost before the restore is settled first, and is not repeated.
+    joint._approve(pending, policies["task-other"].expected_contract_revision)
+    settled = joint.write(joint.worker(), policies["task-other"], pending, target, "idem-lost", expected=2)
+    assert (settled.committed, settled.reason_code) == (True, "reconciled_committed")
+    assert target.effects == effects
+    policy = policies[joint.TASK]
+    state = joint.approved(policy)
+    assert joint.write(joint.worker(), policy, state, target, "idem-500", value=500, expected=3).committed is True
+    assert [effect["payload"]["partition_count"] for effect in target.effects] == [250, 250, 500]
+    joint.assert_nothing_leaked()
+
+
+def test_joint_late_negative_answer_cannot_erase_a_committed_write(joint):
+    policy, target = joint.policy(), _FakeTarget()
+    writing, asked, committed = threading.Event(), threading.Event(), threading.Event()
+
+    def slow_write(revision: int, key: str) -> dict[str, Any]:
+        writing.set()
+        assert asked.wait(timeout=10.0)
+        return target.write(revision, key, payload={"partition_count": 250})
+
+    def late_reconcile(key: str) -> dict[str, Any]:
+        answer = target.reconcile(key)  # true when asked: not applied yet
+        asked.set()
+        assert committed.wait(timeout=10.0)
+        return answer
+
+    def first() -> Any:
+        try:
+            return joint.write(joint.worker(), policy, joint.approved(policy), target, "idem-A", write_fn=slow_write)
+        finally:
+            committed.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        one = pool.submit(first)
+        assert writing.wait(timeout=10.0)
+        two = pool.submit(
+            joint.write, joint.worker(), policy, joint.approved(policy), target, "idem-A",
+            reconcile_fn=late_reconcile, allow_takeover=True)
+        assert one.result(timeout=30.0).committed is True
+        late = two.result(timeout=30.0)
+    assert (late.committed, late.reason_code) == (True, "idempotent_replay")
+    assert joint.claim("idem-A") == "committed"
+    assert len(target.effects) == 1
+
+
+def test_joint_replaying_a_finished_write_leaves_a_pending_one_pending(joint):
+    policy, target = joint.policy(), _FakeTarget()
+    state = joint.approved(policy)
+    assert joint.write(joint.worker(), policy, state, target, "idem-A").committed is True
+
+    # The target moved on since this plan was made.
+    stale = joint.write(joint.worker(), policy, joint.approved(policy), target, "idem-stale", expected=1)
+    assert (stale.committed, stale.reason_code) == (False, "target_revision_conflict")
+    assert len(target.effects) == 1
+
+    target.drop_next_ack = True
+    lost = joint.write(joint.worker(), policy, state, target, "idem-B", expected=2)
+    assert lost.ambiguous is True and joint.claim("idem-B") == "in_flight"
+    for replaying in (state, joint.approved(policy)):  # the same worker, and one that has not seen B
+        replay = joint.write(joint.worker(), policy, replaying, target, "idem-A")
+        assert (replay.committed, replay.ambiguous, replay.reason_code) == (True, True, "idempotent_replay")
+        assert replaying.pending_write_idempotency_key == "idem-B" and replaying.ambiguous_write is True
+        assert joint.claim("idem-B") == "in_flight"
+    assert joint.write(joint.worker(), policy, state, target, "idem-B", expected=2).reason_code == "reconciled_committed"
+    assert len(target.effects) == 2
+
+
+def test_joint_agent_dispatch_stays_read_only_with_writer_flags(joint, tmp_path, monkeypatch):
+    monkeypatch.setenv("NCP_TEST_AGENT_TOKEN", joint.fx.agent_token)
+    policy_dir = tmp_path / "policy-pack"
+    _write_protected_policy(policy_dir, endpoint=joint.fx.endpoint, expected_revision=joint.contract.revision)
+    dispatcher = _CountingDispatcher()
+    engine = Engine(policy_pack_path=str(policy_dir), dispatcher=dispatcher, ncp_enabled=False)
+    task = TaskContext(task_id=joint.TASK, description="Scale Kafka", complexity=Complexity.LOW)
+    policy, state = engine._resolve_protected_execution(task)
+    joint._approve(state, joint.contract.revision)
+    joint.states.append(state)
+    engine._install_protected_dispatch_guard(task, policy, state)
+    flags = {
+        "controlled_writer": True, "protected_write": True, "target_supports_cas": True,
+        "expected_target_revision": 1, "idempotency_key": "idem-agent", "approval_revision": joint.contract.revision,
+    }
+    try:
+        for mode in ("read_write", "full"):
+            refused = engine.dispatcher.dispatch(DispatchRequest(
+                mode="execute", task_id=joint.TASK, phase="Build", prompt="scale it",
+                constraints={**flags, "permission_mode": mode}))
+            assert (refused.success, refused.error) == (False, "controlled_writer_required")
+        assert dispatcher.calls == []
+        allowed = engine.dispatcher.dispatch(DispatchRequest(
+            mode="execute", task_id=joint.TASK, phase="Build", prompt="scale it", constraints=flags))
+        assert allowed.success is True
+        assert [call.constraints["permission_mode"] for call in dispatcher.calls] == ["read_only"]
+    finally:
+        engine._clear_protected_dispatch_guard()
+    joint.assert_nothing_leaked()

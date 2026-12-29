@@ -4,9 +4,9 @@ This document describes how to enable, operate, and roll back Sarathi's opt-in
 protected execution policy (`policy-pack/protected-execution.md`) against an NCP
 Phase 3+ server (`neural-context-protocol >= 1.9.7,<2.0.0`).
 
-Tested NCP baseline commit: `7a729d3737ff832d9eddeb7e04b8ca6d863f5990`
-(Python 3.11+, SQLite backend, `[knowledge]` enabled with `profile = "standard"`
-or `"full"`).
+Tested NCP baseline commit: `554fb4d1edae205bfa088e4c219893dc581978be`
+(Python 3.11+, SQLite and pgvector + Redis backends, `[knowledge]` enabled with
+`profile = "standard"` or `"full"`).
 
 ## 1. Enable NCP knowledge tools and authenticated principals
 
@@ -58,6 +58,8 @@ pauses with `stop_reason = "protected_execution_paused"` and
 | `approval_required` | Write attempted without revision-bound approval | Record human approval bound to current contract revision |
 | `target_precondition_missing` / `target_revision_conflict` | Target lacks CAS or revision moved before write | Refresh target state, replan, and re-approve |
 | `ambiguous_write_reconciliation_required` | Write ack lost or unrecognized outcome | Reconcile durable `pending_write_idempotency_key` against target before retrying |
+| `claim_store_unavailable` | The claims database stayed locked for its whole `lock_timeout_seconds` (default 30). The target was not called | Find what holds the lock, keep the claims file, and retry with the same `idempotency_key` |
+| `visibility_unavailable` | NCP refuses protected reads: its sidecar is missing, unbound, was restored, or is not the newest one its witness knows | Keep the sidecar, the holds and the claims file. An NCP reviewer runs `ncp knowledge witness` to see why, then `ncp knowledge reopen` with evidence. Revalidate the contract, replan, and re-approve |
 | `unsupported_tools` / `missing_principal` / `principal_unauthorized` / `access_denied` | Server missing knowledge tools or auth failed | Enable `[knowledge]` + `profile="standard"/"full"` and verify principal grants |
 | `truncated_response` / `incomplete_report` / `malformed_response` | Response incomplete or invalid | Fix report scope/limits or server issue; truncated data never passes |
 | `mcp_unavailable` / `mcp_timeout` | Transport outage after bounded retries | Restore MCP server connectivity and retry |
@@ -69,6 +71,10 @@ To suspend protected work safely while preserving holds and audit state:
 1. Keep the NCP sidecar, holds, and `.sarathi/tasks/*.json` intact.
 2. Restore strict reads on NCP if needed.
 3. Do **not** delete sidecar files or initialize an empty replacement.
+4. If a sidecar has to be restored, stop the workers first and follow NCP's
+   "Recovering a sidecar". Protected tasks pause as `visibility_unavailable`
+   until a reviewer has reopened it. An NCP version from before
+   `ncp knowledge reopen` ignores that pause: do not go back to one meanwhile.
 
 ## 6. Known limitations
 
@@ -81,9 +87,13 @@ To suspend protected work safely while preserving holds and audit state:
   restarts (causing NCP to record `sources_recorded=false` for unknown IDs).
 - `ncp_knowledge_status` requires `expected_contract_revision` to match an
   integer revision; floating-point or boolean revisions are rejected.
-- `tests/fixtures/ncp_phase4/` fixtures were captured against SQLite backend;
-  live pgvector + Redis joint acceptance requires Phase 4A candidate services
-  and is marked pending.
+- `tests/fixtures/ncp_phase4/` fixtures were captured against the SQLite backend.
+  The joint tests in `tests/test_protected_execution.py` run a live NCP server on
+  SQLite, and on pgvector + Redis when `SARATHI_NCP_PGVECTOR_DSN` and
+  `SARATHI_NCP_REDIS_URL` name disposable services (CI provides both).
+  The scenario with a restored sidecar is skipped if the installed NCP has no
+  `ncp knowledge reopen`. The baseline named above has it, and CI fails if one of
+  its four cases did not run.
 - In NCP's coverage engine, a chunk whose `source_refs` cites a subsequently
   retired chunk reports `status = "unknown"` (`missing_ancestry`). Keep
   hold-resolution evidence chunks on a distinct condition key and publish a
@@ -116,6 +126,14 @@ To suspend protected work safely while preserving holds and audit state:
   concurrent writes per `(pipeline_id, task_id, key)`, fails closed on
   `reconcile_fn` errors, and clears all approval fields on stale/conflict
   verdicts.
+- `DurableWriteClaimStore` may be opened by any number of threads and processes
+  at once, also when the file does not exist yet. First use retries lock
+  contention for `lock_timeout_seconds` and then raises `ClaimStoreUnavailable`;
+  every other error is raised at once. Later connections never create the file.
+  Give `ProtectedExecutionGate` or `execute_protected_write` the claims **path**
+  instead of an open store, and a store that cannot be opened pauses the task
+  (`claim_store_unavailable`) without calling the target.
+  `scripts/claim_store_cold_start.py` stresses this.
 - All MCP HTTP transport calls (`ncp_get_context`, `ncp_post_turn`,
   `ncp_write_memory`, `ncp_emit_whisper`, `ncp_record_outcome`, `ncp_fetch`)
   send bearer auth headers when configured, and cost `ncp_post_turn` calls

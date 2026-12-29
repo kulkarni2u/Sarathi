@@ -1131,7 +1131,10 @@ def _next_step_for_refusal(code: str) -> str:
     if code == "access_denied":
         return "Grant this principal access to the pipeline and retry."
     if code == "visibility_unavailable":
-        return "Restore or bind the NCP consistency sidecar before resuming protected work."
+        return (
+            "NCP cannot vouch for its consistency sidecar. Keep the sidecar, holds and claims; an NCP reviewer "
+            "binds it, or closes a recovery with `ncp knowledge reopen`, before protected work resumes."
+        )
     return "Verify NCP knowledge service availability and retry."
 
 

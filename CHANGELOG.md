@@ -42,6 +42,15 @@ All notable changes to Sarathi are documented here.
   pre-registering hypotheses and recording evidence and verdicts as an
   append-only `.sarathi/autoresearch.jsonl` log.
 
+### Fixed
+
+- Two workers opening a claims database that did not exist yet could fail with
+  "database is locked" (seen in CI on Python 3.11). SQLite refuses the switch to
+  WAL at once while a peer holds the lock, whatever the busy timeout, so first
+  use now retries for a bounded time. A store that stays locked pauses protected
+  work as `claim_store_unavailable` before the target is called; a lock after the
+  target was called leaves the write pending for reconciliation.
+
 ### Changed
 
 - An escalated phase now makes a task a failure in the outcome reported to

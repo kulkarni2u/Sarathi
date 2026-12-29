@@ -28,6 +28,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 REQUIRED_KNOWLEDGE_TOOLS: frozenset[str] = frozenset({
@@ -37,6 +38,17 @@ REQUIRED_KNOWLEDGE_TOOLS: frozenset[str] = frozenset({
 OPTIONAL_DIAGNOSTIC_TOOLS: frozenset[str] = frozenset({
     "ncp_knowledge_debt",
 })
+CHANGE_FEED_TOOL = "ncp_knowledge_changes"
+SUPPORTED_CHANGE_FEED_VERSION = 1
+DEFAULT_CHANGE_LIMIT = 50
+MAX_CHANGE_LIMIT = 100
+ALLOWED_CHANGE_KINDS: dict[str, tuple[str, str]] = {
+    "source_changed": ("recheck", "revision_changed"),
+    "hold_changed": ("recheck", "hold_changed"),
+    "contract_changed": ("recheck", "contract_changed"),
+    "expiry_risk": ("advisory", "expiry_near"),
+    "drift_risk": ("advisory", "drift_high"),
+}
 _TRANSIENT_HTTP_STATUSES: frozenset[int] = frozenset({502, 503, 504})
 _BAD_COVERAGE_STATUSES: frozenset[str] = frozenset({
     "missing",
@@ -103,6 +115,7 @@ class ToolNegotiationResult:
     supported_tools: frozenset[str]
     debt_supported: bool
     duration_ms: float
+    changes_supported: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,6 +223,65 @@ class DebtDiagnosticResult:
             "reason_code": self.reason_code,
             "duration_ms": round(self.duration_ms, 3),
             "advisory_only": True,
+        }
+
+
+@dataclass(frozen=True)
+class KnowledgeChangeEvent:
+    """One validated event from ``ncp_knowledge_changes`` (contract v1).
+
+    Event data never grants permission to read evidence or execute a write.
+    Opaque IDs (``event_id``) are never compared numerically.
+    """
+
+    event_id: str
+    task_id: str
+    kind: str
+    signal: Literal["recheck", "advisory"]
+    reason: str
+    revision: int | None
+    observed_at: str
+
+    def sanitized_summary(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "task_id": self.task_id,
+            "kind": self.kind,
+            "signal": self.signal,
+            "reason": self.reason,
+            "revision": self.revision,
+            "observed_at": self.observed_at,
+        }
+
+
+@dataclass(frozen=True)
+class KnowledgeChangesResult:
+    """Validated page from ``ncp_knowledge_changes`` (read-only, never authorizes writes)."""
+
+    ok: bool
+    reason_code: str
+    pipeline_id: str
+    version: int | None = None
+    events: tuple[KnowledgeChangeEvent, ...] = ()
+    next_cursor: str | None = None
+    has_more: bool = False
+    resync_required: bool = False
+    duration_ms: float = 0.0
+    next_step: str = ""
+    authorizes_write: Literal[False] = False
+
+    def sanitized_summary(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "reason_code": self.reason_code,
+            "pipeline_id": self.pipeline_id,
+            "version": self.version,
+            "event_count": len(self.events),
+            "next_cursor_present": self.next_cursor is not None,
+            "has_more": self.has_more,
+            "resync_required": self.resync_required,
+            "authorizes_write": False,
+            "duration_ms": round(self.duration_ms, 3),
         }
 
 
@@ -497,10 +569,19 @@ class NCPKnowledgeClient:
             self._invalidate_negotiation(effective)
             raise
 
+        changes_supported = False
+        if CHANGE_FEED_TOOL in by_name:
+            try:
+                _verify_tool_schema(by_name[CHANGE_FEED_TOOL], {"pipeline_id", "cursor", "limit"})
+                changes_supported = True
+            except KnowledgeClientError:
+                changes_supported = False
+
         negotiated = ToolNegotiationResult(
             supported_tools=frozenset(by_name.keys()),
             debt_supported="ncp_knowledge_debt" in by_name,
             duration_ms=duration_ms,
+            changes_supported=changes_supported,
         )
         with self._negotiate_lock:
             self._negotiated_by_principal[cache_key] = negotiated
@@ -694,6 +775,92 @@ class NCPKnowledgeClient:
             issue_count=_safe_int(payload.get("issue_count")),
             incomplete_coverage_count=_safe_int(payload.get("incomplete_coverage_count")),
             unknown_utility_count=_safe_int(payload.get("unknown_utility_count")),
+            duration_ms=duration_ms,
+        )
+
+    def fetch_changes(
+        self,
+        *,
+        pipeline_id: str,
+        cursor: str | None = None,
+        limit: int = DEFAULT_CHANGE_LIMIT,
+        principal: PrincipalContext | None = None,
+    ) -> KnowledgeChangesResult:
+        """Read-only pull of ``ncp_knowledge_changes`` (contract v1).
+
+        Missing feed support returns ``changes_unsupported`` without affecting
+        Phase 5 ``check_status`` / ``check_coverage`` checks. Unknown versions,
+        denied scopes, foreign cursors, or malformed pages fail closed so the
+        caller never advances its cursor.
+        """
+        start = time.monotonic()
+        if not isinstance(pipeline_id, str) or not pipeline_id.strip():
+            return KnowledgeChangesResult(
+                ok=False,
+                reason_code="invalid_task_binding",
+                pipeline_id="",
+                next_step="Configure a non-empty pipeline_id before polling changes.",
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_CHANGE_LIMIT:
+            return KnowledgeChangesResult(
+                ok=False,
+                reason_code="invalid_limit",
+                pipeline_id=pipeline_id,
+                next_step=f"Use a change feed page limit between 1 and {MAX_CHANGE_LIMIT}.",
+            )
+        if cursor is not None and (not isinstance(cursor, str) or not cursor.strip()):
+            return KnowledgeChangesResult(
+                ok=False,
+                reason_code="invalid_cursor",
+                pipeline_id=pipeline_id,
+                next_step="Use null for bootstrap or a non-empty opaque cursor string.",
+            )
+
+        try:
+            effective = self._require_supported_mode_and_principal(principal)
+            negotiated = self.negotiate_tools(principal=effective)
+            if not negotiated.changes_supported:
+                return KnowledgeChangesResult(
+                    ok=False,
+                    reason_code="changes_unsupported",
+                    pipeline_id=pipeline_id,
+                    duration_ms=(time.monotonic() - start) * 1000.0,
+                    next_step="Server does not advertise ncp_knowledge_changes; keep Phase 5 checks active.",
+                )
+            envelope, _ = self._post_jsonrpc(
+                "tools/call",
+                {
+                    "name": CHANGE_FEED_TOOL,
+                    "arguments": {
+                        "pipeline_id": pipeline_id,
+                        "cursor": cursor,
+                        "limit": limit,
+                    },
+                },
+                principal=effective,
+            )
+            payload = self._decode_tool_call_payload(envelope)
+        except KnowledgeClientError as exc:
+            if exc.reason_code in (
+                "principal_unauthorized",
+                "access_denied",
+                "unsupported_tools",
+                "mcp_unavailable",
+                "mcp_timeout",
+            ):
+                self._invalidate_negotiation(principal or self.principal)
+            return KnowledgeChangesResult(
+                ok=False,
+                reason_code=exc.reason_code,
+                pipeline_id=pipeline_id,
+                duration_ms=(time.monotonic() - start) * 1000.0,
+                next_step=exc.next_step,
+            )
+
+        duration_ms = (time.monotonic() - start) * 1000.0
+        return _evaluate_changes_payload(
+            payload,
+            pipeline_id=pipeline_id,
             duration_ms=duration_ms,
         )
 
@@ -1162,3 +1329,223 @@ def _is_retryable_transport_exception(exc: Exception, httpx_mod: Any) -> bool:
     ):
         return True
     return False
+
+
+def _is_valid_utc_timestamp(raw: Any) -> bool:
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    text = raw.strip()
+    if text.endswith("Z"):
+        iso = text[:-1] + "+00:00"
+    elif text.endswith("+00:00") or text.endswith("-00:00"):
+        iso = text
+    else:
+        return False
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() == timezone.utc.utcoffset(parsed)
+
+
+def _evaluate_changes_payload(
+    payload: Mapping[str, Any],
+    *,
+    pipeline_id: str,
+    duration_ms: float,
+) -> KnowledgeChangesResult:
+    """Strictly validate an ``ncp_knowledge_changes`` v1 response payload."""
+    if payload.get("available") is False:
+        code = _sanitize_code(payload.get("error"), "knowledge_unavailable")
+        return KnowledgeChangesResult(
+            ok=False,
+            reason_code=code,
+            pipeline_id=pipeline_id,
+            duration_ms=duration_ms,
+            next_step=_next_step_for_refusal(code),
+        )
+    if "error" in payload and payload.get("version") is None:
+        code = _sanitize_code(payload.get("error"), "changes_error")
+        return KnowledgeChangesResult(
+            ok=False,
+            reason_code=code,
+            pipeline_id=pipeline_id,
+            duration_ms=duration_ms,
+            next_step=_next_step_for_refusal(code),
+        )
+
+    version = payload.get("version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        return KnowledgeChangesResult(
+            ok=False,
+            reason_code="malformed_response",
+            pipeline_id=pipeline_id,
+            duration_ms=duration_ms,
+            next_step="Change feed response is missing an integer contract version.",
+        )
+    if version != SUPPORTED_CHANGE_FEED_VERSION:
+        return KnowledgeChangesResult(
+            ok=False,
+            reason_code="unsupported_feed_version",
+            pipeline_id=pipeline_id,
+            version=version,
+            duration_ms=duration_ms,
+            next_step=(
+                f"Expected ncp_knowledge_changes contract version {SUPPORTED_CHANGE_FEED_VERSION} "
+                f"but received {version}; do not advance cursor."
+            ),
+        )
+
+    if payload.get("pipeline_id") != pipeline_id:
+        return KnowledgeChangesResult(
+            ok=False,
+            reason_code="scope_mismatch",
+            pipeline_id=pipeline_id,
+            version=version,
+            duration_ms=duration_ms,
+            next_step="Change feed pipeline_id did not match request; do not advance cursor.",
+        )
+
+    has_more = payload.get("has_more")
+    resync_required = payload.get("resync_required")
+    if not isinstance(has_more, bool) or not isinstance(resync_required, bool):
+        return KnowledgeChangesResult(
+            ok=False,
+            reason_code="malformed_response",
+            pipeline_id=pipeline_id,
+            version=version,
+            duration_ms=duration_ms,
+            next_step="Change feed response lacked boolean has_more/resync_required flags.",
+        )
+
+    next_cursor = payload.get("next_cursor")
+    if not isinstance(next_cursor, str) or not next_cursor.strip():
+        return KnowledgeChangesResult(
+            ok=False,
+            reason_code="malformed_response",
+            pipeline_id=pipeline_id,
+            version=version,
+            duration_ms=duration_ms,
+            next_step="Change feed response lacked a non-empty opaque next_cursor string.",
+        )
+
+    raw_events = payload.get("events")
+    if not isinstance(raw_events, list):
+        return KnowledgeChangesResult(
+            ok=False,
+            reason_code="malformed_response",
+            pipeline_id=pipeline_id,
+            version=version,
+            duration_ms=duration_ms,
+            next_step="Change feed response events field must be an array.",
+        )
+
+    if resync_required and (raw_events or has_more):
+        return KnowledgeChangesResult(
+            ok=False,
+            reason_code="malformed_response",
+            pipeline_id=pipeline_id,
+            version=version,
+            duration_ms=duration_ms,
+            next_step="resync_required=true must return an empty events list with has_more=false.",
+        )
+
+    events: list[KnowledgeChangeEvent] = []
+    for entry in raw_events:
+        if not isinstance(entry, Mapping):
+            return KnowledgeChangesResult(
+                ok=False,
+                reason_code="malformed_response",
+                pipeline_id=pipeline_id,
+                version=version,
+                duration_ms=duration_ms,
+                next_step="Change feed event entry must be an object.",
+            )
+        event_id = entry.get("event_id")
+        task_id = entry.get("task_id")
+        kind = entry.get("kind")
+        signal = entry.get("signal")
+        reason = entry.get("reason")
+        revision = entry.get("revision")
+        observed_at = entry.get("observed_at")
+
+        if not isinstance(event_id, str) or not event_id.strip():
+            return KnowledgeChangesResult(
+                ok=False,
+                reason_code="malformed_response",
+                pipeline_id=pipeline_id,
+                version=version,
+                duration_ms=duration_ms,
+                next_step="Change feed event is missing an opaque non-empty event_id.",
+            )
+        if not isinstance(task_id, str) or not task_id.strip():
+            return KnowledgeChangesResult(
+                ok=False,
+                reason_code="malformed_response",
+                pipeline_id=pipeline_id,
+                version=version,
+                duration_ms=duration_ms,
+                next_step="Change feed event is missing a non-empty task_id.",
+            )
+        if not isinstance(kind, str) or kind not in ALLOWED_CHANGE_KINDS:
+            return KnowledgeChangesResult(
+                ok=False,
+                reason_code="malformed_response",
+                pipeline_id=pipeline_id,
+                version=version,
+                duration_ms=duration_ms,
+                next_step="Change feed event contained an unrecognized kind.",
+            )
+        expected_signal, expected_reason = ALLOWED_CHANGE_KINDS[kind]
+        if signal != expected_signal or reason != expected_reason:
+            return KnowledgeChangesResult(
+                ok=False,
+                reason_code="malformed_response",
+                pipeline_id=pipeline_id,
+                version=version,
+                duration_ms=duration_ms,
+                next_step="Change feed event signal/reason did not match contract v1 kind mapping.",
+            )
+        if revision is not None and (isinstance(revision, bool) or not isinstance(revision, int) or revision < 1):
+            return KnowledgeChangesResult(
+                ok=False,
+                reason_code="malformed_response",
+                pipeline_id=pipeline_id,
+                version=version,
+                duration_ms=duration_ms,
+                next_step="Change feed event revision must be a positive integer or null.",
+            )
+        if not _is_valid_utc_timestamp(observed_at):
+            return KnowledgeChangesResult(
+                ok=False,
+                reason_code="malformed_response",
+                pipeline_id=pipeline_id,
+                version=version,
+                duration_ms=duration_ms,
+                next_step="Change feed event observed_at must be a UTC ISO-8601 timestamp.",
+            )
+        events.append(
+            KnowledgeChangeEvent(
+                event_id=event_id,
+                task_id=task_id,
+                kind=kind,
+                signal=expected_signal,  # type: ignore[arg-type]
+                reason=expected_reason,
+                revision=revision,
+                observed_at=observed_at.strip(),
+            )
+        )
+
+    return KnowledgeChangesResult(
+        ok=True,
+        reason_code="resync_required" if resync_required else "ok",
+        pipeline_id=pipeline_id,
+        version=version,
+        events=tuple(events),
+        next_cursor=next_cursor,
+        has_more=has_more,
+        resync_required=resync_required,
+        duration_ms=duration_ms,
+        authorizes_write=False,
+    )
+

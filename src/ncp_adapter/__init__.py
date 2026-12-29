@@ -57,13 +57,29 @@ from .improvement import NCPImprovementTracker
 from .outcome import NCPOutcomeLedger, NCPOutcomeReporter
 from ._transport import NCPContextTracker
 from .knowledge_client import (
+    ALLOWED_CHANGE_KINDS,
+    CHANGE_FEED_TOOL,
+    SUPPORTED_CHANGE_FEED_VERSION,
     CoverageCheckResult,
     DebtDiagnosticResult,
+    KnowledgeChangeEvent,
+    KnowledgeChangesResult,
     KnowledgeClientError,
     NCPKnowledgeClient,
     PrincipalContext,
     StatusCheckResult,
     ToolNegotiationResult,
+)
+from .knowledge_subscriber import (
+    AdvisoryNotice,
+    AtomicSubscriberStore,
+    CursorScope,
+    KnowledgeChangeSubscriber,
+    PendingChangeCheck,
+    PollCycleResult,
+    RecheckOutcome,
+    SubscriberMetrics,
+    SubscriberState,
 )
 
 __all__ = [
@@ -84,4 +100,18 @@ __all__ = [
     "CoverageCheckResult",
     "DebtDiagnosticResult",
     "ToolNegotiationResult",
+    "CHANGE_FEED_TOOL",
+    "SUPPORTED_CHANGE_FEED_VERSION",
+    "ALLOWED_CHANGE_KINDS",
+    "KnowledgeChangeEvent",
+    "KnowledgeChangesResult",
+    "CursorScope",
+    "PendingChangeCheck",
+    "AdvisoryNotice",
+    "RecheckOutcome",
+    "SubscriberMetrics",
+    "SubscriberState",
+    "AtomicSubscriberStore",
+    "PollCycleResult",
+    "KnowledgeChangeSubscriber",
 ]

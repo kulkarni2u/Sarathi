@@ -1,0 +1,20 @@
+{
+  "http_status": 200,
+  "request": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "c11",
+    "limit": 50
+  },
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"version\":1,\"pipeline_id\":\"demo-kafka\",\"events\":[{\"event_id\":\"ev12\",\"task_id\":\"size\",\"kind\":\"expiry_risk\",\"signal\":\"advisory\",\"revision\":8,\"reason\":\"expiry_near\",\"observed_at\":\"2026-12-29T18:01:00Z\"},{\"event_id\":\"ev13\",\"task_id\":\"size\",\"kind\":\"drift_risk\",\"signal\":\"advisory\",\"revision\":8,\"reason\":\"drift_high\",\"observed_at\":\"2026-12-29T18:02:00Z\"}],\"next_cursor\":\"c12\",\"has_more\":false,\"resync_required\":false}"
+        }
+      ]
+    }
+  }
+}

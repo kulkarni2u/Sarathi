@@ -2435,3 +2435,475 @@ def test_joint_agent_dispatch_stays_read_only_with_writer_flags(joint, tmp_path,
     finally:
         engine._clear_protected_dispatch_guard()
     joint.assert_nothing_leaked()
+
+
+# ── Phase 5B joint status inspection scenarios (live NCP, both backends) ─────
+
+def _inspect_joint(
+    joint: _Joint,
+    policy: ProtectedExecutionPolicy,
+    state: ProtectedTaskState,
+    *,
+    task_id: str | None = None,
+    claim_store_path: Path | None = None,
+    principal: PrincipalContext | None = None,
+    endpoint: str | None = None,
+    timeout_seconds: float | None = 5.0,
+    extra_task_fields: dict[str, Any] | None = None,
+):
+    from src.protected_status import inspect_protected_status
+
+    tid = task_id or state.task_id or joint.TASK
+    task_data: dict[str, Any] = {
+        "task_id": tid,
+        "description": f"Scale Kafka {joint.fx.held_marker}",
+        "pipeline_id": joint.fx.pipe,
+        "protected_state": state.to_dict(),
+    }
+    if extra_task_fields:
+        task_data.update(extra_task_fields)
+    client = NCPKnowledgeClient(
+        mode="mcp",
+        endpoint=endpoint or joint.fx.endpoint,
+        max_retries=0,
+        timeout_seconds=timeout_seconds or 5.0,
+        principal=principal or PrincipalContext("agent", joint.fx.agent_token),
+    )
+    return inspect_protected_status(
+        task_id=tid,
+        task_data=task_data,
+        policy=policy,
+        claim_store_path=claim_store_path,
+        principal=principal or PrincipalContext("agent", joint.fx.agent_token),
+        client=client,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def test_joint_phase5b_inspection_only_has_no_side_effects(joint, tmp_path):
+    """Run text and JSON twice: zero saves, target calls, approval changes, claims, or created files."""
+    from src.protected_status import (
+        EXIT_OK,
+        EXIT_UNAVAILABLE,
+        format_protected_status_text,
+        read_task_payload_readonly,
+    )
+
+    policy = joint.policy()
+    state = joint.approved(policy)
+    state_before = json.dumps(state.to_dict(), sort_keys=True)
+    target = _FakeTarget()
+
+    # 1. Missing task dir and explicit missing claims DB stay missing; report unavailable / allow_retry=False.
+    missing_dir = tmp_path / "missing_tasks"
+    missing_claims = tmp_path / "missing_claims_dir" / "claims.db"
+    assert read_task_payload_readonly(missing_dir, joint.TASK) == (None, "missing")
+    for _ in range(2):
+        rep = _inspect_joint(joint, policy, state, claim_store_path=missing_claims)
+        text = format_protected_status_text(rep)
+        payload = rep.to_json()
+        assert rep.exit_code == EXIT_UNAVAILABLE
+        assert rep.task_state == "paused"
+        assert rep.authorizes_write is False
+        assert rep.first_action.code == "reconcile_pending_write"
+        assert rep.first_action.allow_retry is False
+        assert rep.claims is not None and rep.claims.store_status == "missing"
+        assert "status=missing" in text
+        assert json.loads(payload)["authorizes_write"] is False
+        assert json.loads(payload)["first_action"]["allow_retry"] is False
+    assert not missing_dir.exists()
+    assert not missing_claims.exists()
+    assert not missing_claims.parent.exists()
+
+    # 2. Existing task file and claim store directory remain unchanged across text + JSON runs.
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    task_file = tasks_dir / f"{joint.TASK}.json"
+    task_file.write_text(json.dumps({"task_id": joint.TASK, "pipeline_id": joint.fx.pipe, "protected_state": state.to_dict()}))
+    task_bytes_before = task_file.read_bytes()
+
+    # Create a valid claim store with one committed write.
+    assert joint.write(joint.worker(), policy, state, target, "idem-committed-ro").committed is True
+    effects_before = list(target.effects)
+    claims_bytes_before = joint.claims.read_bytes()
+    claims_dir_before = {p.name for p in joint.claims.parent.iterdir()}
+    state_after_commit = json.dumps(state.to_dict(), sort_keys=True)
+    task_file.write_text(json.dumps({"task_id": joint.TASK, "pipeline_id": joint.fx.pipe, "protected_state": state.to_dict()}))
+    task_bytes_before = task_file.read_bytes()
+
+    for _ in range(2):
+        rep = _inspect_joint(joint, policy, state, claim_store_path=joint.claims)
+        format_protected_status_text(rep)
+        rep.to_json()
+        assert rep.exit_code == EXIT_OK
+        assert rep.authorizes_write is False
+        assert rep.claims is not None and rep.claims.committed_count == 1
+        assert rep.claims.in_flight_count == 0
+    assert task_file.read_bytes() == task_bytes_before
+    assert joint.claims.read_bytes() == claims_bytes_before
+    assert {p.name for p in joint.claims.parent.iterdir()} == claims_dir_before
+    assert target.effects == effects_before
+    assert json.dumps(state.to_dict(), sort_keys=True) == state_after_commit
+    assert state_before != state_after_commit  # sanity: write happened before inspection
+    joint.assert_nothing_leaked()
+
+
+def test_joint_phase5b_status_valid_then_250_changes_to_500_before_resume(joint):
+    """Inspect while valid, change 250->500 before resume: gate pauses, unaffected task continues."""
+    from src.protected_status import EXIT_OK
+
+    fx = joint.fx
+    fx.seed_evidence("ev_retention", 7, condition_key="retention_days")
+    other_contract = fx.register_contract("task-retention", "ev_retention", key="retention_days")
+
+    policy = joint.policy()
+    state = joint.approved(policy)
+    target, other_target = _FakeTarget(), _FakeTarget()
+
+    # Valid inspection does NOT authorize future writes.
+    before = _inspect_joint(joint, policy, state)
+    assert before.exit_code == EXIT_OK
+    assert before.task_state == "checks_satisfied"
+    assert before.authorizes_write is False
+    assert before.first_action.code == "resume_task"
+
+    # Change evidence after inspection, before resume.
+    joint.set_partitions(500)
+    gate = joint.worker()
+    resume_verdict = gate.evaluate_on_resume(policy, state, joint.TASK)
+    assert resume_verdict.allowed is False
+    assert resume_verdict.reason_code == "contract_stale"
+    assert state.approval_granted is False
+
+    # Write also pauses with zero target effects.
+    write_out = joint.write(gate, policy, state, target, "idem-after-drift", value=500)
+    assert write_out.committed is False
+    assert target.effects == []
+
+    # Inspection explains the changed evidence and required renewal.
+    after = _inspect_joint(joint, policy, state)
+    assert after.exit_code == EXIT_OK
+    assert after.task_state == "paused"
+    assert after.primary_reason_code == "contract_stale"
+    assert after.approval_renewal_required is True
+    assert after.first_action.allow_retry is False
+
+    # Unaffected task continues normally.
+    other_policy = joint.policy(other_contract.revision, "retention_days")
+    other_state = joint.approved(other_policy, "task-retention")
+    other_rep = _inspect_joint(joint, other_policy, other_state, task_id="task-retention")
+    assert other_rep.task_state == "checks_satisfied"
+    assert joint.write(joint.worker(), other_policy, other_state, other_target, "idem-other").committed is True
+    joint.assert_nothing_leaked()
+
+
+def test_joint_phase5b_server_restart_flags_unverified_context(joint):
+    """After an NCP server restart, saved context IDs require refresh before resuming dependent work."""
+    policy = joint.policy()
+    state = joint.approved(policy)
+    state.ncp_context_ids = ["ctx-pre-restart-SECRET-123"]
+    joint.fx.restart()
+
+    rep = _inspect_joint(joint, policy, state)
+    assert rep.authorizes_write is False
+    assert rep.task_state == "paused"
+    assert rep.primary_reason_code == "context_unverified"
+    assert rep.first_action.code == "refresh_context"
+    assert rep.first_action.allow_retry is False
+    assert rep.context_verification is not None
+    assert rep.context_verification.status == "unverified_after_restart"
+    assert rep.context_verification.saved_context_id_count == 1
+    assert rep.context_verification.requires_fresh_context is True
+    assert "ctx-pre-restart-SECRET-123" not in rep.to_json()
+    joint.assert_nothing_leaked()
+
+
+def test_joint_phase5b_write_in_doubt_explains_reconciliation_then_recovers_once(joint):
+    """Lose ack, restart two workers: inspection advises reconcile without acting; recovery commits once."""
+    from src.protected_status import EXIT_OK, format_protected_status_text
+
+    policy = joint.policy()
+    snapshot = joint.approved(policy).to_dict()
+    target = _FakeTarget()
+    target.drop_next_ack = True
+    barrier = threading.Barrier(2)
+
+    def race() -> tuple[Any, dict[str, Any]]:
+        w, mine = joint.worker(), ProtectedTaskState.from_dict(snapshot)
+        barrier.wait(timeout=10.0)
+        out = joint.write(w, policy, mine, target, "idem-doubt-SECRET-KEY", reconcile_fn=None)
+        return out, mine.to_dict()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        raced = [f.result(timeout=30.0) for f in [pool.submit(race) for _ in range(2)]]
+    assert all(out.ambiguous for out, _ in raced)
+    assert joint.claim("idem-doubt-SECRET-KEY") == "in_flight"
+    assert len(target.effects) == 1
+
+    joint.fx.restart()
+    resumed = ProtectedTaskState.from_dict(raced[0][1])
+    joint.states.append(resumed)
+
+    # Inspecting twice never reconciles, clears claims, or repeats the write.
+    for _ in range(2):
+        rep = _inspect_joint(joint, policy, resumed, claim_store_path=joint.claims)
+        text = format_protected_status_text(rep)
+        dumped = rep.to_json()
+        assert rep.exit_code == EXIT_OK
+        assert rep.task_state == "paused"
+        assert rep.first_action.code == "reconcile_pending_write"
+        assert rep.first_action.allow_retry is False
+        assert rep.first_action.clear_claim_allowed is False
+        assert rep.claims is not None and rep.claims.in_flight_count == 1
+        assert "idem-doubt-SECRET-KEY" not in dumped
+        assert "idem-doubt-SECRET-KEY" not in text
+        assert str(joint.claims) not in dumped
+    assert joint.claim("idem-doubt-SECRET-KEY") == "in_flight"
+    assert len(target.effects) == 1
+
+    # Normal recovery records one effect and rejects a late negative response.
+    settled = joint.write(joint.worker(), policy, resumed, target, "idem-doubt-SECRET-KEY")
+    assert (settled.committed, settled.reason_code) == (True, "reconciled_committed")
+    late_neg = joint.write(
+        joint.worker(),
+        policy,
+        resumed,
+        target,
+        "idem-doubt-SECRET-KEY",
+        reconcile_fn=lambda k: {"applied": False},
+        allow_takeover=True,
+    )
+    assert (late_neg.committed, late_neg.reason_code) == (True, "idempotent_replay")
+    assert joint.claim("idem-doubt-SECRET-KEY") == "committed"
+    assert len(target.effects) == 1
+    joint.assert_nothing_leaked()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("ncp.integration.recovery") is None,
+    reason="the installed NCP cannot reopen a restored sidecar (no ncp.integration.recovery)",
+)
+@pytest.mark.parametrize("restored", ["copied_by_hand", "with_restore"])
+def test_joint_phase5b_restored_sidecar_reports_reviewer_recovery_and_revalidation(joint, restored):
+    """Manual replacement and managed restore both report reviewer recovery and require fresh approval."""
+    from ncp.consistency import Sidecar
+    from src.protected_status import EXIT_OK, EXIT_UNAVAILABLE
+
+    fx, target, sidecar = joint.fx, _FakeTarget(), joint.fx.root / ".ncp" / "state.db"
+
+    def ncp(command: str, *args: str) -> tuple[int, dict[str, Any]]:
+        done = subprocess.run(
+            [sys.executable, "-m", "ncp.cli", "knowledge", command, "--cwd", str(fx.root), "--principal", "reviewer",
+             "--pipeline", fx.pipe, *args], capture_output=True, text=True, timeout=120)
+        assert done.stdout.startswith("{"), done.stderr
+        return done.returncode, json.loads(done.stdout)
+
+    if restored == "copied_by_hand":
+        assert ncp("witness", "--create")[0] == 0
+    policy = joint.policy()
+    state = joint.approved(policy)
+    assert joint.write(joint.worker(), policy, state, target, "idem-pre-restore").committed is True
+
+    fx.seed_evidence("ev_note_5b", 1, condition_key="note_5b", marker="a note")
+    backup = fx.root / "backup_5b.db"
+    Sidecar(sidecar).backup(backup)
+    joint.set_partitions(500)
+    assert fx.read_guard().validate(joint.TASK).requires_revalidation is True
+
+    fx.stop()
+    sidecar.rename(fx.root / "newest_5b.db")
+    if restored == "copied_by_hand":
+        shutil.copy(backup, sidecar)
+    else:
+        Sidecar.restore(backup, sidecar)
+    fx._serve()
+
+    # Status reports visibility_unavailable, requires reviewer recovery, preserves claims.
+    paused_rep = _inspect_joint(joint, policy, state, claim_store_path=joint.claims)
+    assert paused_rep.exit_code == EXIT_UNAVAILABLE
+    assert paused_rep.primary_reason_code == "visibility_unavailable"
+    assert paused_rep.first_action.code == "verify_recovery_or_service"
+    assert paused_rep.first_action.actor == "reviewer"
+    assert paused_rep.approval_renewal_required is True
+    assert paused_rep.claims is not None and paused_rep.claims.committed_count == 1
+
+    # Reviewer reopens with evidence.
+    _, report = ncp("reopen", "--dry-run")
+    fx.seed_evidence("ev_rec_5b", 1, marker="incident reviewed", written_by="reviewer",
+                     source_refs=[report["incident"]], condition_key="recovery_note")
+    status, done = ncp("reopen", "--reason", "disk failure", "--evidence", "ev_rec_5b", "--hold", fx.pipe, "ev_note_5b")
+    assert (status, done["closed"]) == (0, True), done
+    fx.restart()
+
+    # Old approval cannot authorize new work after reopen.
+    after_reopen = _inspect_joint(joint, policy, state, claim_store_path=joint.claims)
+    assert after_reopen.exit_code == EXIT_OK
+    assert after_reopen.approval_renewal_required is True
+    assert after_reopen.first_action.allow_retry is False
+    write_blocked = joint.write(joint.worker(), policy, state, target, "idem-old-approval", value=500, expected=2)
+    assert write_blocked.committed is False
+    joint.assert_nothing_leaked()
+
+
+def test_joint_phase5b_isolation_and_error_cases_leak_no_markers(joint, tmp_path, monkeypatch, caplog):
+    """Test wrong principal, expired evidence, missing contract, bad payload, timeout, and locked claims."""
+    import sqlite3
+    from src.protected_status import (
+        EXIT_DENIED,
+        EXIT_OK,
+        EXIT_UNAVAILABLE,
+        format_protected_status_text,
+        inspect_protected_status,
+    )
+
+    caplog.set_level(logging.DEBUG)
+    policy = joint.policy()
+    state = joint.approved(policy)
+
+    def _assert_clean(rep: Any, *extra_secrets: str) -> None:
+        blob = format_protected_status_text(rep) + "\n" + rep.to_json() + "\n" + caplog.text
+        for secret in (joint.fx.held_marker, joint.fx.agent_token, joint.fx.reviewer_token, *extra_secrets):
+            assert secret not in blob
+
+    # 1. Another principal (revoked / invalid bearer token) -> generic denial exit 2.
+    bad_principal = PrincipalContext("other-principal", "TOK_OTHER_SECRET_MARKER")
+    r_denied = _inspect_joint(joint, policy, state, principal=bad_principal, claim_store_path=joint.claims)
+    assert r_denied.exit_code == EXIT_DENIED
+    assert r_denied.task_state == "denied"
+    assert r_denied.task_id is None
+    _assert_clean(r_denied, "TOK_OTHER_SECRET_MARKER", str(joint.claims))
+
+    # 2. Missing contract -> unknown state, exit 0.
+    missing_state = joint.approved(policy, "task-never-registered-5b")
+    r_missing = _inspect_joint(joint, policy, missing_state, task_id="task-never-registered-5b")
+    assert r_missing.exit_code == EXIT_OK
+    assert r_missing.task_state == "unknown"
+    assert r_missing.primary_reason_code == "contract_unregistered"
+    _assert_clean(r_missing)
+
+    # 3. Expired evidence (controlled clock advance).
+    exp_contract = joint.fx.register_contract("task-expiring-5b", "ev_250", expiry_offset=30.0)
+    exp_policy = joint.policy(exp_contract.revision)
+    exp_state = joint.approved(exp_policy, "task-expiring-5b")
+    import ncp.consistency.clock as ncp_clock
+
+    orig_now = ncp_clock.SystemClock.now
+    with monkeypatch.context() as mp:
+        mp.setattr(ncp_clock.SystemClock, "now", lambda self: orig_now(self) + 120.0)
+        r_exp = _inspect_joint(joint, exp_policy, exp_state, task_id="task-expiring-5b")
+    assert r_exp.exit_code == EXIT_OK
+    assert r_exp.primary_reason_code == "contract_expired"
+    assert r_exp.approval_renewal_required is True
+    _assert_clean(r_exp)
+
+    # 4. Bad payload -> malformed_response, exit 3.
+    class _BadResp:
+        status_code = 200
+
+        def json(self) -> Any:
+            return {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "NOT-JSON"}]}}
+
+    bad_client = NCPKnowledgeClient(
+        mode="mcp",
+        endpoint=joint.fx.endpoint,
+        principal=PrincipalContext("agent", joint.fx.agent_token),
+        max_retries=0,
+        http_post=lambda url, headers, json, timeout: (
+            _BadResp() if json.get("method") == "tools/call" else _tools_list_inline()
+        ),
+    )
+    r_bad = inspect_protected_status(
+        task_id=joint.TASK,
+        task_data={"task_id": joint.TASK, "pipeline_id": joint.fx.pipe, "protected_state": state.to_dict()},
+        policy=policy,
+        client=bad_client,
+    )
+    assert r_bad.exit_code == EXIT_UNAVAILABLE
+    assert r_bad.primary_reason_code == "malformed_response"
+    _assert_clean(r_bad)
+
+    # 5. Timeout -> mcp_timeout, exit 3.
+    timeout_client = NCPKnowledgeClient(
+        mode="mcp",
+        endpoint=joint.fx.endpoint,
+        principal=PrincipalContext("agent", joint.fx.agent_token),
+        max_retries=0,
+        timeout_seconds=0.1,
+        http_post=lambda url, headers, json, timeout: (_ for _ in ()).throw(TimeoutError("timed out")),
+    )
+    r_to = inspect_protected_status(
+        task_id=joint.TASK,
+        task_data={"task_id": joint.TASK, "pipeline_id": joint.fx.pipe, "protected_state": state.to_dict()},
+        policy=policy,
+        client=timeout_client,
+    )
+    assert r_to.exit_code == EXIT_UNAVAILABLE
+    assert r_to.primary_reason_code == "mcp_timeout"
+    _assert_clean(r_to)
+
+    # 6. Locked claims DB (rollback-journal mode under EXCLUSIVE lock) -> claim_store_unavailable, exit 3, never suggests retry.
+    locked_db = tmp_path / "locked_5b.db"
+    init_conn = sqlite3.connect(str(locked_db), isolation_level=None)
+    init_conn.execute("PRAGMA journal_mode=DELETE")
+    init_conn.execute(
+        """
+        CREATE TABLE protected_write_claims (
+            pipeline_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            status TEXT NOT NULL,
+            PRIMARY KEY (pipeline_id, task_id, idempotency_key)
+        )
+        """
+    )
+    init_conn.close()
+    lock_conn = sqlite3.connect(str(locked_db), isolation_level=None)
+    try:
+        lock_conn.execute("BEGIN EXCLUSIVE")
+        r_lock = _inspect_joint(joint, policy, state, claim_store_path=locked_db, timeout_seconds=0.1)
+    finally:
+        lock_conn.execute("ROLLBACK")
+        lock_conn.close()
+    assert r_lock.exit_code == EXIT_UNAVAILABLE
+    assert r_lock.first_action.code == "reconcile_pending_write"
+    assert r_lock.first_action.allow_retry is False
+    assert r_lock.first_action.clear_claim_allowed is False
+    _assert_clean(r_lock, str(locked_db))
+
+
+def _tools_list_inline() -> Any:
+    class _R:
+        status_code = 200
+
+        def json(self) -> Any:
+            return {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "ncp_knowledge_status",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "pipeline_id": {"type": "string"},
+                                    "task_id": {"type": "string"},
+                                },
+                            },
+                        },
+                        {
+                            "name": "ncp_knowledge_coverage",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "pipeline_id": {"type": "string"},
+                                    "requirements": {"type": "array"},
+                                },
+                            },
+                        },
+                    ]
+                },
+            }
+
+    return _R()
+

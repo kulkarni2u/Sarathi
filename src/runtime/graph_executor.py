@@ -26,6 +26,13 @@ try:
         lone_verified_survivor,
     )
     from src.runtime.output_index import build_artifact_index, normalize_agent_output
+    from src.runtime.resume_planner import (
+        ResumePlan,
+        apply_resume_plan as _apply_resume_plan,
+        build_node_provenance,
+        fingerprint_value,
+        plan_selective_resume,
+    )
     from src.runtime.run_cache import NodeOutputCache, RepoIndexCache
     from src.runtime.workflow_patterns import WorkflowPattern, WorkflowPatternsPolicy
     from src.task_graph import (
@@ -49,6 +56,13 @@ except ImportError:
         lone_verified_survivor,
     )
     from runtime.output_index import build_artifact_index, normalize_agent_output
+    from runtime.resume_planner import (
+        ResumePlan,
+        apply_resume_plan as _apply_resume_plan,
+        build_node_provenance,
+        fingerprint_value,
+        plan_selective_resume,
+    )
     from runtime.run_cache import NodeOutputCache, RepoIndexCache
     from runtime.workflow_patterns import WorkflowPattern, WorkflowPatternsPolicy
     from task_graph import (
@@ -538,6 +552,14 @@ class TaskGraphExecutor:
             failed = True
         else:
             updated = progress_graph(current, completed_node_id=node_id)
+            updated["graph_revision"] = int(current.get("graph_revision", 0) or 0) + 1
+            updated = self._record_node_provenance(
+                updated,
+                ready,
+                provider_result,
+                harness_config=harness_config,
+                task_id=task_id,
+            )
             ncp_err = self._ncp_post_node_complete(ready, provider_result)
             if ncp_err and isinstance(provider_result, dict):
                 provider_result.setdefault("ncp_warnings", []).append(f"write_output_failed: {ncp_err}")
@@ -575,6 +597,110 @@ class TaskGraphExecutor:
             provider_result=provider_result,
         )
         return updated, event, failed
+
+    def _record_node_provenance(
+        self,
+        graph: dict,
+        node: dict,
+        provider_result: dict | None,
+        *,
+        harness_config: Any = None,
+        task_id: str | None = None,
+    ) -> dict:
+        """Persist deterministic provenance fields on a completed graph node."""
+        node_id = node.get("id")
+        nodes_by_id = {n.get("id"): n for n in graph.get("nodes", [])}
+        upstream_fps: dict[str, str] = {}
+        for dep in node.get("depends_on", []):
+            dep_node = nodes_by_id.get(dep) or {}
+            dep_prov = dep_node.get("execution_provenance")
+            if isinstance(dep_prov, dict) and dep_prov.get("output_fingerprint"):
+                upstream_fps[str(dep)] = str(dep_prov["output_fingerprint"])
+            else:
+                dep_outputs = self._node_provider_outputs(dep_node)
+                upstream_fps[str(dep)] = fingerprint_value(dep_outputs)
+
+        pr = provider_result if isinstance(provider_result, dict) else {}
+        pr_artifacts = pr.get("artifacts") if isinstance(pr.get("artifacts"), dict) else {}
+        outputs = pr.get("outputs") if isinstance(pr.get("outputs"), dict) else {}
+        effective_harness = self._resolve_harness(harness_config)
+        node_cfg = node.get("pattern_config") if isinstance(node.get("pattern_config"), dict) else {}
+
+        policy_version = str(
+            pr_artifacts.get("policy_version")
+            or getattr(effective_harness, "policy_version", None)
+            or graph.get("policy_version")
+            or node_cfg.get("policy_version")
+            or "default"
+        )
+        scope: dict[str, str] = {}
+        raw_scope = pr_artifacts.get("scope") or graph.get("scope") or node_cfg.get("scope")
+        if isinstance(raw_scope, dict):
+            scope = {str(k): str(v) for k, v in raw_scope.items() if v is not None}
+        if task_id or self._isolation_task_id(effective_harness, graph):
+            scope.setdefault("task_id", str(task_id or self._isolation_task_id(effective_harness, graph)))
+
+        input_revisions = pr_artifacts.get("input_revisions")
+        if not isinstance(input_revisions, dict):
+            input_revisions = node_cfg.get("input_revisions")
+
+        provenance = build_node_provenance(
+            node=node,
+            outputs=outputs,
+            upstream_output_fingerprints=upstream_fps,
+            input_revisions=input_revisions if isinstance(input_revisions, dict) else None,
+            policy_version=policy_version,
+            scope=scope,
+            effect_status=pr_artifacts.get("effect_status") or node_cfg.get("effect_status"),
+            pure=pr_artifacts.get("pure") if "pure" in pr_artifacts else node_cfg.get("pure"),
+            artifact_verified=bool(pr_artifacts.get("artifact_verified", True)),
+            evidence_valid=(
+                pr_artifacts.get("evidence_valid")
+                if "evidence_valid" in pr_artifacts
+                else node_cfg.get("evidence_valid", True)
+            ),
+            approval_required=(
+                pr_artifacts.get("approval_required")
+                if "approval_required" in pr_artifacts
+                else node_cfg.get("approval_required")
+            ),
+            approval_valid=(
+                pr_artifacts.get("approval_valid")
+                if "approval_valid" in pr_artifacts
+                else node_cfg.get("approval_valid")
+            ),
+            approval_revision=(
+                pr_artifacts.get("approval_revision")
+                if "approval_revision" in pr_artifacts
+                else node_cfg.get("approval_revision")
+            ),
+            graph_revision=int(graph.get("graph_revision", 0) or 0),
+        )
+        for target in graph.get("nodes", []):
+            if target.get("id") == node_id:
+                target["execution_provenance"] = provenance
+                break
+        return graph
+
+    def plan_resume(self, graph: dict, **kwargs: Any) -> ResumePlan:
+        """Build a deterministic selective resume plan for ``graph``."""
+        return plan_selective_resume(graph, **kwargs)
+
+    def apply_resume_plan(
+        self,
+        graph: dict,
+        plan: ResumePlan,
+        *,
+        expected_graph_revision: int,
+        intervention_enabled: bool = False,
+    ) -> dict:
+        """Apply a resume plan at safe boundaries (observation-only by default)."""
+        return _apply_resume_plan(
+            graph,
+            plan,
+            expected_graph_revision=expected_graph_revision,
+            intervention_enabled=intervention_enabled,
+        )
 
     def retry_failed_node(self, graph: dict, node_id: str) -> dict:
         """Reset a failed node so it can be executed again."""

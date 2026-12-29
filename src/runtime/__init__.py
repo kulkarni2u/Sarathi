@@ -63,6 +63,17 @@ from .recovery import (
     RecoveryRunner,
     validate_recovery_classification_config,
 )
+from .resume_planner import (
+    NodeResumeDecision,
+    ResumeDecision,
+    ResumePlan,
+    StaleResumePlanError,
+    apply_resume_plan,
+    build_node_provenance,
+    compare_selective_vs_full_rerun,
+    fingerprint_value,
+    plan_selective_resume,
+)
 from .review import ReviewFinding, ReviewRunner, ReviewVerdict
 from .role_router import RoleSubrole, RoleSubrolePolicy
 from .sandbox import (
@@ -145,6 +156,15 @@ __all__ = [
     "RecoveryClassificationPolicy",
     "RecoveryRunner",
     "validate_recovery_classification_config",
+    "NodeResumeDecision",
+    "ResumeDecision",
+    "ResumePlan",
+    "StaleResumePlanError",
+    "apply_resume_plan",
+    "build_node_provenance",
+    "compare_selective_vs_full_rerun",
+    "fingerprint_value",
+    "plan_selective_resume",
     "ReviewFinding",
     "ReviewRunner",
     "ReviewVerdict",

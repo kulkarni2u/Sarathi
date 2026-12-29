@@ -2484,6 +2484,7 @@ def test_joint_phase5b_inspection_only_has_no_side_effects(joint, tmp_path):
     """Run text and JSON twice: zero saves, target calls, approval changes, claims, or created files."""
     from src.protected_status import (
         EXIT_OK,
+        EXIT_UNAVAILABLE,
         format_protected_status_text,
         read_task_payload_readonly,
     )
@@ -2493,7 +2494,7 @@ def test_joint_phase5b_inspection_only_has_no_side_effects(joint, tmp_path):
     state_before = json.dumps(state.to_dict(), sort_keys=True)
     target = _FakeTarget()
 
-    # 1. Missing task dir and missing claims DB stay missing across text + JSON runs.
+    # 1. Missing task dir and explicit missing claims DB stay missing; report unavailable / allow_retry=False.
     missing_dir = tmp_path / "missing_tasks"
     missing_claims = tmp_path / "missing_claims_dir" / "claims.db"
     assert read_task_payload_readonly(missing_dir, joint.TASK) == (None, "missing")
@@ -2501,17 +2502,20 @@ def test_joint_phase5b_inspection_only_has_no_side_effects(joint, tmp_path):
         rep = _inspect_joint(joint, policy, state, claim_store_path=missing_claims)
         text = format_protected_status_text(rep)
         payload = rep.to_json()
-        assert rep.exit_code == EXIT_OK
-        assert rep.task_state == "checks_satisfied"
+        assert rep.exit_code == EXIT_UNAVAILABLE
+        assert rep.task_state == "paused"
         assert rep.authorizes_write is False
+        assert rep.first_action.code == "reconcile_pending_write"
+        assert rep.first_action.allow_retry is False
         assert rep.claims is not None and rep.claims.store_status == "missing"
-        assert "not authorized to write" in text
+        assert "status=missing" in text
         assert json.loads(payload)["authorizes_write"] is False
+        assert json.loads(payload)["first_action"]["allow_retry"] is False
     assert not missing_dir.exists()
     assert not missing_claims.exists()
     assert not missing_claims.parent.exists()
 
-    # 2. Existing task file and claim store remain unchanged across text + JSON runs.
+    # 2. Existing task file and claim store directory remain unchanged across text + JSON runs.
     tasks_dir = tmp_path / "tasks"
     tasks_dir.mkdir()
     task_file = tasks_dir / f"{joint.TASK}.json"
@@ -2522,6 +2526,7 @@ def test_joint_phase5b_inspection_only_has_no_side_effects(joint, tmp_path):
     assert joint.write(joint.worker(), policy, state, target, "idem-committed-ro").committed is True
     effects_before = list(target.effects)
     claims_bytes_before = joint.claims.read_bytes()
+    claims_dir_before = {p.name for p in joint.claims.parent.iterdir()}
     state_after_commit = json.dumps(state.to_dict(), sort_keys=True)
     task_file.write_text(json.dumps({"task_id": joint.TASK, "pipeline_id": joint.fx.pipe, "protected_state": state.to_dict()}))
     task_bytes_before = task_file.read_bytes()
@@ -2536,6 +2541,7 @@ def test_joint_phase5b_inspection_only_has_no_side_effects(joint, tmp_path):
         assert rep.claims.in_flight_count == 0
     assert task_file.read_bytes() == task_bytes_before
     assert joint.claims.read_bytes() == claims_bytes_before
+    assert {p.name for p in joint.claims.parent.iterdir()} == claims_dir_before
     assert target.effects == effects_before
     assert json.dumps(state.to_dict(), sort_keys=True) == state_after_commit
     assert state_before != state_after_commit  # sanity: write happened before inspection
@@ -2592,7 +2598,7 @@ def test_joint_phase5b_status_valid_then_250_changes_to_500_before_resume(joint)
 
 
 def test_joint_phase5b_server_restart_flags_unverified_context(joint):
-    """After an NCP server restart, saved context IDs are explicitly reported unverified."""
+    """After an NCP server restart, saved context IDs require refresh before resuming dependent work."""
     policy = joint.policy()
     state = joint.approved(policy)
     state.ncp_context_ids = ["ctx-pre-restart-SECRET-123"]
@@ -2600,11 +2606,14 @@ def test_joint_phase5b_server_restart_flags_unverified_context(joint):
 
     rep = _inspect_joint(joint, policy, state)
     assert rep.authorizes_write is False
+    assert rep.task_state == "paused"
+    assert rep.primary_reason_code == "context_unverified"
+    assert rep.first_action.code == "refresh_context"
+    assert rep.first_action.allow_retry is False
     assert rep.context_verification is not None
     assert rep.context_verification.status == "unverified_after_restart"
     assert rep.context_verification.saved_context_id_count == 1
     assert rep.context_verification.requires_fresh_context is True
-    assert any(b.reason_code == "context_unverified" for b in rep.remaining_blockers)
     assert "ctx-pre-restart-SECRET-123" not in rep.to_json()
     joint.assert_nothing_leaked()
 
@@ -2765,7 +2774,8 @@ def test_joint_phase5b_isolation_and_error_cases_leak_no_markers(joint, tmp_path
     _assert_clean(r_denied, "TOK_OTHER_SECRET_MARKER", str(joint.claims))
 
     # 2. Missing contract -> unknown state, exit 0.
-    r_missing = _inspect_joint(joint, policy, state, task_id="task-never-registered-5b")
+    missing_state = joint.approved(policy, "task-never-registered-5b")
+    r_missing = _inspect_joint(joint, policy, missing_state, task_id="task-never-registered-5b")
     assert r_missing.exit_code == EXIT_OK
     assert r_missing.task_state == "unknown"
     assert r_missing.primary_reason_code == "contract_unregistered"

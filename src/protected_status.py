@@ -405,6 +405,31 @@ def read_task_payload_readonly(
     return raw, None
 
 
+def _sqlite_journal_is_wal(path: Path) -> bool | None:
+    """Read SQLite header bytes directly (no lock, no file creation) to detect WAL mode."""
+    try:
+        with open(path, "rb") as fh:
+            header = fh.read(100)
+    except OSError:
+        return None
+    if len(header) < 100 or header[:16] != b"SQLite format 3\x00":
+        return None
+    write_ver, read_ver = header[18], header[19]
+    if write_ver == 2 and read_ver == 2:
+        return True
+    if write_ver == 1 and read_ver == 1:
+        return False
+    return None
+
+
+def _file_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def inspect_claim_store_readonly(
     db_path: str | Path | None,
     *,
@@ -414,9 +439,10 @@ def inspect_claim_store_readonly(
 ) -> ClaimStoreSummary:
     """Summarize claims for ``(pipeline_id, task_id)`` strictly read-only.
 
-    Never creates the DB file or its parent directory, never enables WAL, never
-    changes schema, never acquires a write lock, and never returns raw
-    idempotency keys, owner IDs, or filesystem paths.
+    Never creates the DB file, its parent directory, or ``-wal``/``-shm``
+    sidecar files; never enables WAL, changes schema, acquires a write lock,
+    ignores uncheckpointed writes, or returns raw idempotency keys, owner IDs,
+    or filesystem paths.
     """
     if db_path is None:
         return ClaimStoreSummary(store_status="not_configured")
@@ -425,6 +451,7 @@ def inspect_claim_store_readonly(
     if not path.exists():
         return ClaimStoreSummary(
             store_status="missing",
+            has_pending_write=True,
             reason_code="claim_store_missing",
         )
     if not path.is_file():
@@ -434,11 +461,59 @@ def inspect_claim_store_readonly(
             reason_code="claim_store_unavailable",
         )
 
+    before_sig = _file_sig(path)
+    if before_sig is None:
+        return ClaimStoreSummary(
+            store_status="inaccessible",
+            has_pending_write=True,
+            reason_code="claim_store_inaccessible",
+        )
+
+    is_wal = _sqlite_journal_is_wal(path)
+    if is_wal is None:
+        return ClaimStoreSummary(
+            store_status="inaccessible",
+            has_pending_write=True,
+            reason_code="claim_store_inaccessible",
+        )
+
+    wal_path = Path(f"{path}-wal")
+    shm_path = Path(f"{path}-shm")
+    wal_exists = wal_path.exists()
+    shm_exists = shm_path.exists()
+
+    use_immutable_closed_wal = False
+    if is_wal:
+        if wal_exists and not shm_exists:
+            # Uncheckpointed writes may exist in -wal, and opening mode=ro would
+            # create -shm. Never ignore -wal via immutable=1 and never create files.
+            return ClaimStoreSummary(
+                store_status="inaccessible",
+                has_pending_write=True,
+                reason_code="claim_store_wal_readonly_unavailable",
+            )
+        if not wal_exists and shm_exists:
+            # Opening mode=ro with -shm but no -wal can recreate -wal on disk.
+            return ClaimStoreSummary(
+                store_status="inaccessible",
+                has_pending_write=True,
+                reason_code="claim_store_wal_readonly_unavailable",
+            )
+        if not wal_exists and not shm_exists:
+            # Closed WAL database with no sidecars: read with immutable=1 so SQLite
+            # creates no -wal/-shm files, then re-stat after close to detect any
+            # concurrent writer that appeared during the read.
+            use_immutable_closed_wal = True
+
+    uri = f"{path.absolute().as_uri()}?mode=ro"
+    if use_immutable_closed_wal:
+        uri = f"{uri}&immutable=1"
+
     read_timeout = max(0.05, min(float(timeout_seconds), _MAX_CLAIM_READ_TIMEOUT_SECONDS))
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(
-            f"{path.absolute().as_uri()}?mode=ro",
+            uri,
             uri=True,
             timeout=read_timeout,
             isolation_level=None,
@@ -511,6 +586,15 @@ def inspect_claim_store_readonly(
             except Exception:
                 pass
 
+    if use_immutable_closed_wal:
+        # Discard snapshot if a concurrent writer created sidecars or changed the DB mid-read.
+        if wal_path.exists() or shm_path.exists() or _file_sig(path) != before_sig:
+            return ClaimStoreSummary(
+                store_status="inaccessible",
+                has_pending_write=True,
+                reason_code="claim_store_concurrent_write",
+            )
+
     counts: dict[str, int] = {"in_flight": 0, "committed": 0, "conflict": 0, "absent": 0}
     other_count = 0
     for raw_status, raw_count in rows:
@@ -550,21 +634,84 @@ def inspect_claim_store_readonly(
 
 # ── Helpers for saved state & live payload summarization ─────────────────────
 
+def _extract_protected_state_mapping(
+    task_data: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], bool, str | None]:
+    """Return ``(protected_state_map, had_mapping, conflict_reason)``.
+
+    Inspects both top-level ``protected_state`` and nested
+    ``metadata.protected_state``. If both are present and disagree on ``mode``,
+    ``pipeline_id``, or ``task_id``, returns a conflict reason so callers deny
+    before reading claims or calling NCP.
+    """
+    top_pe = task_data.get("protected_state")
+    meta = task_data.get("metadata")
+    nested_pe = meta.get("protected_state") if isinstance(meta, Mapping) else None
+
+    has_top = isinstance(top_pe, Mapping)
+    has_nested = isinstance(nested_pe, Mapping)
+    if has_top and has_nested:
+        for field_name in ("task_id", "pipeline_id", "mode"):
+            tv = top_pe.get(field_name)
+            nv = nested_pe.get(field_name)
+            if tv is not None and nv is not None and str(tv).strip() != str(nv).strip():
+                reason = "task_id_mismatch" if field_name == "task_id" else "scope_mismatch"
+                return top_pe, True, reason
+        return top_pe, True, None
+    if has_top:
+        return top_pe, True, None
+    if has_nested:
+        return nested_pe, True, None
+    return {}, False, None
+
+
+def _check_task_identity(
+    requested_task_id: str,
+    task_data: Mapping[str, Any],
+    raw_pe: Mapping[str, Any],
+    had_pe_mapping: bool,
+) -> tuple[str | None, tuple[str, ...]]:
+    """Verify requested task ID matches every present task/service/protected-state ID.
+
+    Returns ``(denial_reason_code, legacy_identity_missing)``.
+    Any present identity field that is non-string, blank, or differs from
+    ``requested_task_id`` triggers a generic ``task_id_mismatch`` denial.
+    Missing legacy identity fields are returned separately so callers handle
+    them conservatively instead of silently assuming verified identity.
+    """
+    top_ids_present = False
+    for key in ("task_id", "id"):
+        if key in task_data and task_data.get(key) is not None:
+            top_ids_present = True
+            val = task_data.get(key)
+            if not isinstance(val, str) or not val.strip() or val.strip() != requested_task_id:
+                return "task_id_mismatch", ()
+
+    pe_id_present = False
+    if had_pe_mapping and "task_id" in raw_pe and raw_pe.get("task_id") is not None:
+        pe_id_present = True
+        val = raw_pe.get("task_id")
+        if not isinstance(val, str) or not val.strip() or val.strip() != requested_task_id:
+            return "task_id_mismatch", ()
+
+    missing: list[str] = []
+    if not top_ids_present:
+        missing.append("task_id")
+    if had_pe_mapping and not pe_id_present:
+        missing.append("protected_state.task_id")
+    return None, tuple(missing)
+
+
 def _build_saved_observation(
     task_data: Mapping[str, Any],
     *,
     is_protected: bool,
+    extra_legacy_missing: tuple[str, ...] = (),
 ) -> tuple[SavedObservation, tuple[str, ...]]:
-    raw_pe = task_data.get("protected_state")
-    if not isinstance(raw_pe, Mapping):
-        metadata = task_data.get("metadata")
-        if isinstance(metadata, Mapping) and isinstance(metadata.get("protected_state"), Mapping):
-            raw_pe = metadata.get("protected_state")
-        else:
-            raw_pe = {}
+    raw_pe, had_pe, _conflict = _extract_protected_state_mapping(task_data)
 
-    legacy_missing: list[str] = []
-    if not raw_pe and is_protected:
+    legacy_missing: list[str] = list(extra_legacy_missing)
+    if not had_pe and is_protected:
         legacy_missing.append("protected_state")
 
     raw_last = raw_pe.get("last_check_status")
@@ -618,6 +765,7 @@ def _build_saved_observation(
     ctx_raw = raw_pe.get("ncp_context_ids")
     context_count = len([c for c in ctx_raw if isinstance(c, str) and c]) if isinstance(ctx_raw, list) else 0
 
+    deduped_missing = tuple(dict.fromkeys(legacy_missing))
     obs = SavedObservation(
         last_check_status=last_check_status,
         pause_reason=pause_reason,
@@ -633,9 +781,9 @@ def _build_saved_observation(
         ambiguous_write=ambiguous,
         completed_write_count=completed_count,
         context_id_count=context_count,
-        legacy_fields_missing=tuple(legacy_missing),
+        legacy_fields_missing=deduped_missing,
     )
-    return obs, tuple(legacy_missing)
+    return obs, deduped_missing
 
 
 def _summarize_status_result(res: StatusCheckResult) -> dict[str, Any]:
@@ -685,14 +833,18 @@ def _reconcile_claim_consistency(
 ) -> ClaimStoreSummary:
     """Detect mismatches between saved task state and the durable claim store."""
     if claims.store_status != "ok":
-        # Missing claim store when saved state claims prior completed or pending writes is inconsistent.
-        if claims.store_status == "missing" and (
-            saved.has_pending_write or saved.ambiguous_write or saved.completed_write_count > 0
-        ):
+        # An explicitly configured missing store can never be treated as empty:
+        # it could be the only record of an in-flight write.
+        if claims.store_status == "missing":
+            inconsistent = (
+                saved.has_pending_write
+                or saved.ambiguous_write
+                or saved.completed_write_count > 0
+            )
             return ClaimStoreSummary(
-                store_status="inconsistent",
+                store_status="missing",
                 has_pending_write=True,
-                inconsistent=True,
+                inconsistent=inconsistent,
                 reason_code="claim_store_missing",
             )
         return claims
@@ -790,6 +942,13 @@ def _advisory_report(
         allow_retry=True,
         clear_claim_allowed=False,
     )
+    notices = [
+        "Advisory mode does not imply live NCP protection or authorize protected writes.",
+    ]
+    if saved.legacy_fields_missing:
+        notices.append(
+            f"Legacy task payload missing field(s) ({', '.join(saved.legacy_fields_missing)}); identity was not verified."
+        )
     return ProtectedStatusReport(
         observed_at=observed_at,
         exit_code=EXIT_OK,
@@ -812,9 +971,7 @@ def _advisory_report(
             requires_fresh_context=False,
             note="Advisory mode does not enforce live protected context checks.",
         ),
-        notices=(
-            "Advisory mode does not imply live NCP protection or authorize protected writes.",
-        ),
+        notices=tuple(notices),
     )
 
 
@@ -850,20 +1007,29 @@ def inspect_protected_status(
         if str(task_ws or "") != str(expected_workspace_id):
             return _denied_report(observed_at=observed_at, reason_code="scope_mismatch")
 
-    raw_pe = task_data.get("protected_state")
-    if not isinstance(raw_pe, Mapping):
-        meta = task_data.get("metadata")
-        raw_pe = meta.get("protected_state") if isinstance(meta, Mapping) and isinstance(meta.get("protected_state"), Mapping) else {}
+    raw_pe, had_pe, pe_conflict = _extract_protected_state_mapping(task_data)
+    if pe_conflict is not None:
+        return _denied_report(observed_at=observed_at, reason_code=pe_conflict)
 
-    saved_mode = str(raw_pe.get("mode") or "").strip().lower() if isinstance(raw_pe, Mapping) else ""
+    identity_err, legacy_identity_missing = _check_task_identity(
+        task_id, task_data, raw_pe, had_pe
+    )
+    if identity_err is not None:
+        return _denied_report(observed_at=observed_at, reason_code=identity_err)
+
+    saved_mode = str(raw_pe.get("mode") or "").strip().lower() if had_pe else ""
     effective_policy = policy or ProtectedExecutionPolicy()
     is_protected = bool(effective_policy.is_protected or saved_mode == "protected")
 
-    saved_obs, legacy_missing = _build_saved_observation(task_data, is_protected=is_protected)
+    saved_obs, legacy_missing = _build_saved_observation(
+        task_data,
+        is_protected=is_protected,
+        extra_legacy_missing=legacy_identity_missing,
+    )
 
     pe_pipeline = (
         str(raw_pe.get("pipeline_id") or "").strip()
-        if isinstance(raw_pe, Mapping) and raw_pe.get("pipeline_id")
+        if had_pe and raw_pe.get("pipeline_id")
         else None
     )
     top_pipeline = str(task_data.get("pipeline_id") or "").strip() or None
@@ -1080,22 +1246,40 @@ def inspect_protected_status(
         if safe_code not in reason_codes:
             reason_codes.append(safe_code)
 
-    # Priority 2: Unknown write outcome (pending key, inconsistent claim, inaccessible claim store).
+    # Priority 2: Unknown write outcome (pending key, missing/inconsistent/inaccessible claim store).
+    claim_store_unavailable = claims.store_status in ("missing", "inaccessible")
     has_unknown_write = (
         saved_obs.has_pending_write
         or saved_obs.ambiguous_write
         or claims.has_pending_write
         or claims.inconsistent
-        or claims.store_status == "inaccessible"
+        or claim_store_unavailable
         or saved_obs.pause_reason in ("ambiguous_write_reconciliation_required", "claim_store_unavailable")
     )
     if has_unknown_write:
-        if claims.store_status == "inaccessible":
+        if claims.store_status == "missing":
+            _add_blocker(
+                "write_outcome",
+                claims.reason_code or "claim_store_missing",
+                "Configured claim store is missing; a write in flight may only be recorded there.",
+                "Preserve the configured claim store path without creating an empty replacement. Locate or restore the claims database and reconcile before retrying. Never clear the claim from this screen.",
+                "claim_store",
+            )
+        elif claims.store_status == "inaccessible":
+            if claims.reason_code == "claim_store_wal_readonly_unavailable":
+                summary = "Claim store has uncheckpointed WAL state that cannot be read safely without creating sidecar files."
+                next_step = "Keep the claims database and sidecar files intact. Do not ignore uncheckpointed writes or clear the claim from this screen; inspect via a reader that already has WAL shared memory or after normal checkpointing."
+            elif claims.reason_code == "claim_store_concurrent_write":
+                summary = "Claim store changed during read-only inspection; current write outcome cannot be verified."
+                next_step = "Retry read-only inspection once the concurrent write settles. Never clear the claim from this screen."
+            else:
+                summary = "Claim store is inaccessible or locked; pending write outcome cannot be ruled out."
+                next_step = "Find what holds the claim store lock, keep the claims file intact, and reconcile before retrying. Never clear the claim from this screen."
             _add_blocker(
                 "write_outcome",
                 claims.reason_code or "claim_store_unavailable",
-                "Claim store is inaccessible or locked; pending write outcome cannot be ruled out.",
-                "Find what holds the claim store lock, keep the claims file intact, and reconcile before retrying. Never clear the claim from this screen.",
+                summary,
+                next_step,
                 "claim_store",
             )
         elif claims.inconsistent:
@@ -1308,6 +1492,16 @@ def inspect_protected_status(
             "context",
         )
 
+    if legacy_identity_missing:
+        _add_blocker(
+            "policy",
+            "legacy_identity_missing",
+            f"Saved task payload is missing identity field(s) ({', '.join(legacy_identity_missing)}); task identity could not be verified.",
+            "Verify the task record matches the requested task ID and persist complete identity fields before resuming.",
+            "saved_state",
+        )
+        approval_renewal_required = True if approval_renewal_required is not None else None
+
     if legacy_missing:
         notices.append(
             f"Legacy task state missing field(s) ({', '.join(legacy_missing)}); treated conservatively."
@@ -1322,12 +1516,7 @@ def inspect_protected_status(
         notices.append("Old approvals cannot authorize new work after a sidecar restore or recovery.")
 
     # Select single priority-ordered first action; keep every other blocker visible.
-    if not blockers or (
-        len(blockers) == 1 and blockers[0].category == "context"
-        and live_obs.freshness == "live"
-        and status_res is not None and status_res.ok
-        and coverage_res is not None and coverage_res.ok
-    ):
+    if not blockers:
         task_state = "checks_satisfied"
         first_action = ActionRecommendation(
             code="resume_task",
@@ -1340,7 +1529,7 @@ def inspect_protected_status(
         )
         primary_reason = "checks_satisfied"
         all_reasons = tuple(["checks_satisfied", *reason_codes])
-        remaining = tuple(blockers)
+        remaining = ()
         approval_renewal_required = False
         exit_code = EXIT_OK
         notices.append("Live checks can become stale immediately after inspection.")
@@ -1361,7 +1550,7 @@ def inspect_protected_status(
                 clear_claim_allowed=False,
             )
             task_state = "paused"
-            exit_code = EXIT_UNAVAILABLE if claims.store_status == "inaccessible" else EXIT_OK
+            exit_code = EXIT_UNAVAILABLE if claim_store_unavailable else EXIT_OK
         elif primary_blocker.category in ("recovery", "service"):
             actor = "reviewer" if primary_blocker.reason_code == "visibility_unavailable" else "operator"
             first_action = ActionRecommendation(
@@ -1375,6 +1564,18 @@ def inspect_protected_status(
             )
             task_state = "paused"
             exit_code = EXIT_UNAVAILABLE
+        elif primary_blocker.category == "context":
+            first_action = ActionRecommendation(
+                code="refresh_context",
+                priority=4,
+                actor="developer",
+                summary=primary_blocker.summary,
+                next_step=primary_blocker.next_step,
+                allow_retry=False,
+                clear_claim_allowed=False,
+            )
+            task_state = "paused"
+            exit_code = EXIT_UNAVAILABLE if (recovery_or_unavail or claim_store_unavailable) else EXIT_OK
         else:
             if primary_blocker.reason_code in _UNKNOWN_REPORT_CODES:
                 task_state = "unknown"
@@ -1391,7 +1592,7 @@ def inspect_protected_status(
                 allow_retry=False,
                 clear_claim_allowed=False,
             )
-            exit_code = EXIT_UNAVAILABLE if (recovery_or_unavail or claims.store_status == "inaccessible") else EXIT_OK
+            exit_code = EXIT_UNAVAILABLE if (recovery_or_unavail or claim_store_unavailable) else EXIT_OK
 
     # Ensure check_freshness never labels cached/saved data as live.
     if live_obs.freshness == "live":
@@ -1495,7 +1696,11 @@ def format_protected_status_text(report: ProtectedStatusReport) -> str:
             claim_parts.append("inconsistent=true")
         lines.append("Claims: " + ", ".join(claim_parts))
 
-    lines.append(f"First action ({report.first_action.actor}): {report.first_action.summary}")
+    allow_retry_str = "true" if report.first_action.allow_retry else "false"
+    lines.append(
+        f"First action ({report.first_action.actor}) "
+        f"[{report.first_action.code}, allow_retry={allow_retry_str}]: {report.first_action.summary}"
+    )
     lines.append(f"Next action: {report.first_action.next_step}")
 
     if report.remaining_blockers:

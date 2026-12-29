@@ -588,21 +588,306 @@ def test_context_ids_flagged_unverified_after_restart():
     state.approval_granted = True
     state.approval_revision = 7
     state.ncp_context_ids = ["ctx-old-1", "ctx-old-2"]
+    client = _make_client(
+        status_resp=_tool_result(_valid_status_payload(revision=7)),
+        coverage_resp=_tool_result(_valid_coverage_payload()),
+    )
+
+    # 1. Stale/unverified context with no higher blocker -> refresh_context is first action (not resume_task).
     report = inspect_protected_status(
         task_id="task-1",
         task_data=_task_data(state=state),
         policy=policy,
-        client=_make_client(
-            status_resp=_tool_result(_valid_status_payload(revision=7)),
-            coverage_resp=_tool_result(_valid_coverage_payload()),
-        ),
+        client=client,
     )
+    assert report.exit_code == EXIT_OK
+    assert report.task_state == "paused"
+    assert report.primary_reason_code == "context_unverified"
+    assert report.first_action.code == "refresh_context"
+    assert report.first_action.allow_retry is False
     assert report.context_verification is not None
     assert report.context_verification.status == "unverified_after_restart"
     assert report.context_verification.saved_context_id_count == 2
     assert report.context_verification.requires_fresh_context is True
     assert "ctx-old-1" not in report.to_json()
-    assert any(b.reason_code == "context_unverified" for b in report.remaining_blockers)
+    text = format_protected_status_text(report)
+    assert "[refresh_context, allow_retry=false]" in text
+    assert "sarathi resume" not in text
+
+    # 2. Higher-priority blocker (pending write) stays first, context_unverified stays in remaining_blockers.
+    state_pending = ProtectedTaskState.from_dict(state.to_dict())
+    state_pending.pending_write_idempotency_key = "idem-pending-ctx"
+    state_pending.ambiguous_write = True
+    pending_rep = inspect_protected_status(
+        task_id="task-1",
+        task_data=_task_data(state=state_pending),
+        policy=policy,
+        client=client,
+    )
+    assert pending_rep.first_action.code == "reconcile_pending_write"
+    assert pending_rep.first_action.allow_retry is False
+    assert any(b.reason_code == "context_unverified" for b in pending_rep.remaining_blockers)
+
+    # 3. Stale-to-fresh transition: once unverified saved context IDs are replaced/cleared, resume_task is suggested.
+    state_fresh = ProtectedTaskState.from_dict(state.to_dict())
+    state_fresh.ncp_context_ids = []
+    fresh_rep = inspect_protected_status(
+        task_id="task-1",
+        task_data=_task_data(state=state_fresh),
+        policy=policy,
+        client=client,
+    )
+    assert fresh_rep.exit_code == EXIT_OK
+    assert fresh_rep.task_state == "checks_satisfied"
+    assert fresh_rep.first_action.code == "resume_task"
+    assert fresh_rep.first_action.allow_retry is True
+    assert fresh_rep.authorizes_write is False
+    fresh_text = format_protected_status_text(fresh_rep)
+    assert "[resume_task, allow_retry=true]" in fresh_text
+
+
+def test_mismatched_task_identities_deny_before_advisory_claims_or_ncp(tmp_path, monkeypatch):
+    import src.protected_status as ps
+
+    calls: list[dict[str, Any]] = []
+    client = _make_client(calls=calls)
+    claim_reads: list[Any] = []
+    orig_inspect_claims = ps.inspect_claim_store_readonly
+
+    def _spy_claims(*args: Any, **kwargs: Any) -> Any:
+        claim_reads.append((args, kwargs))
+        return orig_inspect_claims(*args, **kwargs)
+
+    monkeypatch.setattr(ps, "inspect_claim_store_readonly", _spy_claims)
+
+    policy = _policy(expected_revision=7)
+    state_b = build_initial_state(policy, "task-B")
+    state_b.planned_contract_revision = 7
+    state_b.approval_granted = True
+    state_b.approval_revision = 7
+    state_a = build_initial_state(policy, "task-A")
+    state_a.planned_contract_revision = 7
+    state_a.approval_granted = True
+    state_a.approval_revision = 7
+
+    bad_payloads = [
+        # Top-level task_id mismatch
+        {"task_id": "task-B", "pipeline_id": "demo-kafka", "protected_state": state_a.to_dict()},
+        # Service response id mismatch
+        {"id": "task-B", "pipeline_id": "demo-kafka", "protected_state": state_a.to_dict()},
+        # protected_state.task_id mismatch
+        {"task_id": "task-A", "pipeline_id": "demo-kafka", "protected_state": state_b.to_dict()},
+        # Nested metadata.protected_state.task_id mismatch
+        {"id": "task-A", "pipeline_id": "demo-kafka", "metadata": {"protected_state": state_b.to_dict()}},
+        # Conflicting top-level protected_state vs nested metadata.protected_state
+        {
+            "task_id": "task-A",
+            "pipeline_id": "demo-kafka",
+            "protected_state": state_a.to_dict(),
+            "metadata": {"protected_state": state_b.to_dict()},
+        },
+        # Advisory task with mismatched task_id
+        {"task_id": "task-B", "description": "Other advisory task"},
+    ]
+
+    for payload in bad_payloads:
+        use_policy = ProtectedExecutionPolicy() if "description" in payload else policy
+        rep = inspect_protected_status(
+            task_id="task-A",
+            task_data=payload,
+            policy=use_policy,
+            claim_store_path=tmp_path / "claims.db",
+            client=client,
+        )
+        assert rep.exit_code == EXIT_DENIED
+        assert rep.task_state == "denied"
+        assert rep.task_id is None
+        assert rep.pipeline_id is None
+        assert rep.primary_reason_code == "task_id_mismatch"
+        assert rep.saved is None
+        assert rep.live is not None and rep.live.attempted is False
+        assert "task-B" not in rep.to_json()
+        assert "task-B" not in format_protected_status_text(rep)
+
+    assert claim_reads == []
+    assert calls == []
+
+
+def test_missing_legacy_identity_handled_conservatively():
+    policy = _policy(expected_revision=7)
+    client = _make_client(
+        status_resp=_tool_result(_valid_status_payload(task_id="task-legacy", revision=7)),
+        coverage_resp=_tool_result(_valid_coverage_payload()),
+    )
+
+    # Protected task missing top-level task_id and protected_state.task_id -> never checks_satisfied.
+    pe_no_tid = build_initial_state(policy, "task-legacy").to_dict()
+    pe_no_tid.pop("task_id", None)
+    pe_no_tid.update(planned_contract_revision=7, approval_granted=True, approval_revision=7)
+    rep = inspect_protected_status(
+        task_id="task-legacy",
+        task_data={"pipeline_id": "demo-kafka", "protected_state": pe_no_tid},
+        policy=policy,
+        client=client,
+    )
+    assert rep.exit_code == EXIT_OK
+    assert rep.task_state == "paused"
+    assert rep.primary_reason_code == "legacy_identity_missing"
+    assert rep.first_action.allow_retry is False
+    assert rep.saved is not None
+    assert "task_id" in rep.saved.legacy_fields_missing
+    assert "protected_state.task_id" in rep.saved.legacy_fields_missing
+
+    # Advisory task missing top-level task_id -> stays advisory, surfaces missing legacy identity notice.
+    adv = inspect_protected_status(
+        task_id="adv-legacy",
+        task_data={"description": "Legacy advisory task"},
+        policy=ProtectedExecutionPolicy(),
+    )
+    assert adv.exit_code == EXIT_OK
+    assert adv.task_state == "advisory"
+    assert adv.saved is not None and "task_id" in adv.saved.legacy_fields_missing
+    assert any("identity was not verified" in n for n in adv.notices)
+
+
+def test_claim_store_omitted_missing_inaccessible_and_healthy_empty(tmp_path):
+    policy = _policy(expected_revision=7)
+    state = build_initial_state(policy, "task-1")
+    state.planned_contract_revision = 7
+    state.approval_granted = True
+    state.approval_revision = 7
+    client = _make_client(
+        status_resp=_tool_result(_valid_status_payload(revision=7)),
+        coverage_resp=_tool_result(_valid_coverage_payload()),
+    )
+
+    # 1. Omitted (None) -> not_configured, does not block checks_satisfied.
+    r_omitted = inspect_protected_status(
+        task_id="task-1", task_data=_task_data(state=state), policy=policy, claim_store_path=None, client=client
+    )
+    assert (r_omitted.exit_code, r_omitted.task_state, r_omitted.first_action.code, r_omitted.first_action.allow_retry) == (
+        EXIT_OK, "checks_satisfied", "resume_task", True
+    )
+    assert r_omitted.claims is not None and r_omitted.claims.store_status == "not_configured"
+    assert "[resume_task, allow_retry=true]" in format_protected_status_text(r_omitted)
+
+    # 2. Explicit path to missing DB (even with NO pending key in saved state) -> exit 3, allow_retry=False, path stays missing.
+    missing_db = tmp_path / "never_created" / "claims.db"
+    r_missing = inspect_protected_status(
+        task_id="task-1", task_data=_task_data(state=state), policy=policy, claim_store_path=missing_db, client=client
+    )
+    assert (r_missing.exit_code, r_missing.task_state, r_missing.first_action.code, r_missing.first_action.allow_retry) == (
+        EXIT_UNAVAILABLE, "paused", "reconcile_pending_write", False
+    )
+    assert r_missing.claims is not None and r_missing.claims.store_status == "missing"
+    assert r_missing.claims.has_pending_write is True
+    assert not missing_db.exists()
+    assert not missing_db.parent.exists()
+    t_missing = format_protected_status_text(r_missing)
+    j_missing = json.loads(r_missing.to_json())
+    assert "status=missing" in t_missing
+    assert "[reconcile_pending_write, allow_retry=false]" in t_missing
+    assert f"Exit code: {EXIT_UNAVAILABLE}" in t_missing
+    assert j_missing["exit_code"] == EXIT_UNAVAILABLE
+    assert j_missing["first_action"]["allow_retry"] is False
+    assert j_missing["claims"]["store_status"] == "missing"
+
+    # 3. Inaccessible DB -> exit 3, allow_retry=False.
+    corrupt_db = tmp_path / "corrupt_claims.db"
+    corrupt_db.write_bytes(b"BAD_BYTES")
+    r_inacc = inspect_protected_status(
+        task_id="task-1", task_data=_task_data(state=state), policy=policy, claim_store_path=corrupt_db, client=client
+    )
+    assert (r_inacc.exit_code, r_inacc.task_state, r_inacc.first_action.code, r_inacc.first_action.allow_retry) == (
+        EXIT_UNAVAILABLE, "paused", "reconcile_pending_write", False
+    )
+    assert r_inacc.claims is not None and r_inacc.claims.store_status == "inaccessible"
+    assert "[reconcile_pending_write, allow_retry=false]" in format_protected_status_text(r_inacc)
+
+    # 4. Healthy empty store (valid schema, 0 rows) -> exit 0, checks_satisfied, resume_task.
+    empty_healthy_db = tmp_path / "healthy_empty.db"
+    DurableWriteClaimStore(empty_healthy_db)
+    r_empty = inspect_protected_status(
+        task_id="task-1", task_data=_task_data(state=state), policy=policy, claim_store_path=empty_healthy_db, client=client
+    )
+    assert (r_empty.exit_code, r_empty.task_state, r_empty.first_action.code, r_empty.first_action.allow_retry) == (
+        EXIT_OK, "checks_satisfied", "resume_task", True
+    )
+    assert r_empty.claims is not None and r_empty.claims.store_status == "ok"
+    assert r_empty.claims.in_flight_count == 0
+    assert "[resume_task, allow_retry=true]" in format_protected_status_text(r_empty)
+
+
+def test_readonly_closed_wal_db_creates_no_sidecar_files_and_handles_orphan_wal(tmp_path):
+    # 1. Closed WAL DB (checkpointed, no -wal/-shm): creates zero new files and reads exact state.
+    closed_dir = tmp_path / "closed_wal"
+    closed_db = closed_dir / "claims.db"
+    store = DurableWriteClaimStore(closed_db)
+    store.acquire("demo-kafka", "task-1", "KEY_CLOSED_WAL", owner_id="w1", expected_target_revision=1)
+    store.mark_committed("demo-kafka", "task-1", "KEY_CLOSED_WAL", new_target_revision=2)
+    ck = sqlite3.connect(str(closed_db), isolation_level=None)
+    ck.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    ck.close()
+    assert not Path(f"{closed_db}-wal").exists()
+    assert not Path(f"{closed_db}-shm").exists()
+
+    before_closed = {p.name for p in closed_dir.iterdir()}
+    s_closed = inspect_claim_store_readonly(closed_db, pipeline_id="demo-kafka", task_id="task-1")
+    after_closed = {p.name for p in closed_dir.iterdir()}
+    assert after_closed == before_closed
+    assert s_closed.store_status == "ok"
+    assert s_closed.committed_count == 1
+    assert s_closed.in_flight_count == 0
+
+    # 2. Active WAL DB with uncheckpointed write (-wal and -shm present): reads uncheckpointed row, creates zero new files.
+    live_dir = tmp_path / "live_wal"
+    live_db = live_dir / "claims.db"
+    live_store = DurableWriteClaimStore(live_db)
+    live_store.acquire("demo-kafka", "task-1", "KEY_UNCHECKPOINTED", owner_id="w1", expected_target_revision=1)
+    holder = sqlite3.connect(str(live_db), isolation_level=None)
+    try:
+        holder.execute("BEGIN")
+        holder.execute(
+            "INSERT INTO protected_write_claims VALUES ('demo-kafka', 'task-1', 'KEY_UNCHECKPOINTED_2', 'w2', 'in_flight', '2', NULL, '2026-12-29T00:00:00+00:00')"
+        )
+        holder.execute("COMMIT")
+        assert Path(f"{live_db}-wal").exists() and Path(f"{live_db}-shm").exists()
+        before_live = {p.name for p in live_dir.iterdir()}
+        s_live = inspect_claim_store_readonly(live_db, pipeline_id="demo-kafka", task_id="task-1")
+        after_live = {p.name for p in live_dir.iterdir()}
+        assert after_live == before_live
+        assert s_live.store_status == "ok"
+        assert s_live.in_flight_count == 2
+    finally:
+        holder.close()
+
+    # 3. Orphaned -wal without -shm: never creates -shm and never ignores uncheckpointed writes.
+    orphan_dir = tmp_path / "orphan_wal"
+    orphan_db = orphan_dir / "claims.db"
+    orphan_store = DurableWriteClaimStore(orphan_db)
+    orphan_store.acquire("demo-kafka", "task-1", "KEY_ORPHAN", owner_id="w1", expected_target_revision=1)
+    # Keep -wal via a copy while removing -shm (simulates crash/copy with uncheckpointed WAL).
+    wal_backup = Path(f"{orphan_db}-wal")
+    shm_path = Path(f"{orphan_db}-shm")
+    if not wal_backup.exists():
+        holder2 = sqlite3.connect(str(orphan_db), isolation_level=None)
+        holder2.execute(
+            "INSERT INTO protected_write_claims VALUES ('demo-kafka', 'task-1', 'KEY_ORPHAN_2', 'w2', 'in_flight', '2', NULL, '2026-12-29T00:00:00+00:00')"
+        )
+        saved_wal = wal_backup.read_bytes()
+        holder2.close()
+        wal_backup.write_bytes(saved_wal)
+    if shm_path.exists():
+        shm_path.unlink()
+    assert wal_backup.exists() and not shm_path.exists()
+
+    before_orphan = {p.name for p in orphan_dir.iterdir()}
+    s_orphan = inspect_claim_store_readonly(orphan_db, pipeline_id="demo-kafka", task_id="task-1")
+    after_orphan = {p.name for p in orphan_dir.iterdir()}
+    assert after_orphan == before_orphan
+    assert s_orphan.store_status == "inaccessible"
+    assert s_orphan.has_pending_write is True
+    assert s_orphan.reason_code == "claim_store_wal_readonly_unavailable"
 
 
 def test_incomplete_and_unregistered_reports_marked_unknown():

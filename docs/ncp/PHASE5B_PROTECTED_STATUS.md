@@ -12,7 +12,7 @@ sarathi status TASK_ID --protected --json
 Optional flags:
 
 - `--policy-pack PATH` — explicit policy pack directory (defaults to auto-discovery).
-- `--claim-store PATH` — path to existing durable write claims SQLite DB (opened read-only with `?mode=ro` and `PRAGMA query_only=ON`; never created).
+- `--claim-store PATH` — path to existing durable write claims SQLite DB (read-only; never creates the DB, its parent directory, or `-wal`/`-shm` sidecars; if an explicit path is missing or has uncheckpointed WAL state without `-shm`, reports exit `3` with `allow_retry=false` rather than ignoring writes or recommending resume).
 - `--principal-env VAR` — environment variable containing the caller's bearer token.
 - `--principal-name NAME` — caller principal label.
 - `--workspace ID` — workspace ID for scoped service/local task verification.
@@ -25,20 +25,20 @@ Ordinary `sarathi status TASK_ID` and `sarathi resume TASK_ID` semantics remain 
 
 | Exit code | Constant | Meaning |
 | --- | --- | --- |
-| `0` | `EXIT_OK` | Inspection completed (includes paused, advisory, changed evidence/plan, unregistered/incomplete reports, and unknown write outcomes when storage was readable). |
+| `0` | `EXIT_OK` | Inspection completed (includes paused, advisory, changed evidence/plan, unverified context requiring refresh, unregistered/incomplete reports, and unknown write outcomes when storage was readable). |
 | `1` | `EXIT_USAGE` | Invalid CLI invocation (for example, `--json` without `--protected`, or non-positive `--timeout`). |
-| `2` | `EXIT_DENIED` | Unauthorized, wrong scope, missing principal, or inaccessible task. Returned as a generic denial before any claim read or remote NCP lookup when detectable locally. |
-| `3` | `EXIT_UNAVAILABLE` | Required live NCP check or claim store could not be read. A partial redacted report is still emitted with explicit `unavailable` / `stale_cached` / `unknown` markers. |
+| `2` | `EXIT_DENIED` | Unauthorized, wrong scope, mismatched task identity (including top-level `task_id`, service `id`, `protected_state.task_id`, and nested `metadata.protected_state.task_id`), missing principal, or inaccessible task. Returned as a generic denial before advisory return, claim reads, or remote NCP lookup. |
+| `3` | `EXIT_UNAVAILABLE` | Required live NCP check or explicitly configured claim store could not be read (including missing, locked, corrupt, or uncheckpointed WAL without `-shm`). A partial redacted report is still emitted with explicit `unavailable` / `stale_cached` / `unknown` markers and `allow_retry=false`. |
 
 ## Priority order for `first_action`
 
 Every concurrent blocker stays visible in `remaining_blockers`.
 
-1. **Unauthorized or wrong scope** (`access_denied`, `missing_principal`, `principal_unauthorized`, `scope_mismatch`, `task_id_mismatch`) — Generic denial before any remote lookup; reveals no task existence, claim details, or another principal's evidence.
-2. **Unknown write outcome** (`ambiguous_write_reconciliation_required`, `claim_store_unavailable`, `claim_store_inconsistent`, `claim_store_schema_invalid`, `claim_store_missing` with prior writes) — Reconcile first. `allow_retry` and `clear_claim_allowed` are always `false`.
+1. **Unauthorized, wrong scope, or mismatched task identity** (`access_denied`, `missing_principal`, `principal_unauthorized`, `scope_mismatch`, `task_id_mismatch`) — Generic denial before advisory return, claim reads, or any remote lookup; reveals no task existence, claim details, or another principal's evidence.
+2. **Unknown write outcome or unavailable claim store** (`ambiguous_write_reconciliation_required`, `claim_store_missing` when explicitly configured, `claim_store_unavailable`, `claim_store_wal_readonly_unavailable`, `claim_store_concurrent_write`, `claim_store_inconsistent`, `claim_store_schema_invalid`) — Reconcile/restore first. `allow_retry` and `clear_claim_allowed` are always `false`.
 3. **Recovery or unavailable NCP** (`visibility_unavailable`, `mcp_unavailable`, `mcp_timeout`, `malformed_response`, `unsupported_tools`, `direct_mode_unsupported`, `tool_error`) — Preserve claims and holds. Report the sanitized server reason code. Generic outages never infer a sidecar restore.
-4. **Changed evidence or plan** (`contract_unregistered`, `missing_task_status`, `contract_stale`, `contract_expired`, `contract_evidence_unavailable`, `revalidation_required`, `revision_mismatch`, `replan_required`, `approval_required`, `approval_revision_stale`, `coverage_*`, `truncated_response`, `incomplete_report`) — Identify the changed revision or coverage category and mark unregistered or incomplete reports unknown.
-5. **Checks currently satisfied** (`checks_satisfied`) — Suggest the normal `sarathi resume TASK_ID` flow. `authorizes_write` is always `false`; target revision, permissions, and evidence are rechecked on resume and before any write.
+4. **Changed evidence, plan, legacy identity, or unverified context** (`contract_unregistered`, `missing_task_status`, `contract_stale`, `contract_expired`, `contract_evidence_unavailable`, `revalidation_required`, `revision_mismatch`, `replan_required`, `approval_required`, `approval_revision_stale`, `coverage_*`, `truncated_response`, `incomplete_report`, `legacy_identity_missing`, `context_unverified`) — Identify the changed revision, coverage category, or unverified context and require refresh (`refresh_context` / `refresh_evidence_and_replan` / `renew_approval`) with `allow_retry=false` before dependent work resumes.
+5. **Checks currently satisfied** (`checks_satisfied`) — Suggest the normal `sarathi resume TASK_ID` flow only when no higher-priority blocker or unverified context remains. `authorizes_write` is always `false`; target revision, permissions, and evidence are rechecked on resume and before any write.
 
 ## Versioned JSON schema (`sarathi.protected_status.v1`)
 

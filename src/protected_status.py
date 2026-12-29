@@ -177,6 +177,7 @@ class SavedObservation:
     completed_write_count: int = 0
     context_id_count: int = 0
     legacy_fields_missing: tuple[str, ...] = ()
+    state_conflicts: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -196,6 +197,7 @@ class SavedObservation:
             "completed_write_count": self.completed_write_count,
             "context_id_count": self.context_id_count,
             "legacy_fields_missing": list(self.legacy_fields_missing),
+            "state_conflicts": list(self.state_conflicts),
         }
 
 
@@ -634,50 +636,97 @@ def inspect_claim_store_readonly(
 
 # ── Helpers for saved state & live payload summarization ─────────────────────
 
-def _extract_protected_state_mapping(
+_PAUSE_PRIORITY_CODES: tuple[str, ...] = (
+    "ambiguous_write_reconciliation_required",
+    "claim_store_unavailable",
+    "target_revision_conflict",
+    "controlled_writer_required",
+)
+_WRITE_CONFLICT_CODES: frozenset[str] = frozenset({
+    "protected_state_write_conflict",
+    "protected_state_pending_key_conflict",
+    "invalid_protected_state",
+})
+_APPROVAL_OR_REVISION_CONFLICT_CODES: frozenset[str] = frozenset({
+    "approval_revision_conflict",
+    "approval_state_conflict",
+    "planned_contract_revision_conflict",
+    "expected_contract_revision_conflict",
+    "observed_contract_revision_conflict",
+    "target_revision_conflict",
+})
+
+
+def _extract_protected_state_mappings(
     task_data: Mapping[str, Any],
-) -> tuple[Mapping[str, Any], bool, str | None]:
-    """Return ``(protected_state_map, had_mapping, conflict_reason)``.
+) -> tuple[tuple[tuple[str, Mapping[str, Any]], ...], tuple[str, ...], str | None]:
+    """Validate and collect both top-level and nested ``protected_state`` mappings.
 
-    Inspects both top-level ``protected_state`` and nested
-    ``metadata.protected_state``. If both are present and disagree on ``mode``,
-    ``pipeline_id``, or ``task_id``, returns a conflict reason so callers deny
-    before reading claims or calling NCP.
+    Returns ``(entries, malformed_labels, denial_reason)``.
+    Every present mapping is validated independently for ``task_id``,
+    ``pipeline_id``, and ``mode`` before any selection or merge. Any conflict
+    or invalid identity/scope/mode produces a generic denial reason so callers
+    stop before claim reads or remote NCP calls.
     """
-    top_pe = task_data.get("protected_state")
-    meta = task_data.get("metadata")
-    nested_pe = meta.get("protected_state") if isinstance(meta, Mapping) else None
+    entries: list[tuple[str, Mapping[str, Any]]] = []
+    malformed: list[str] = []
 
-    has_top = isinstance(top_pe, Mapping)
-    has_nested = isinstance(nested_pe, Mapping)
-    if has_top and has_nested:
-        for field_name in ("task_id", "pipeline_id", "mode"):
-            tv = top_pe.get(field_name)
-            nv = nested_pe.get(field_name)
-            if tv is not None and nv is not None and str(tv).strip() != str(nv).strip():
-                reason = "task_id_mismatch" if field_name == "task_id" else "scope_mismatch"
-                return top_pe, True, reason
-        return top_pe, True, None
-    if has_top:
-        return top_pe, True, None
-    if has_nested:
-        return nested_pe, True, None
-    return {}, False, None
+    if "protected_state" in task_data and task_data.get("protected_state") is not None:
+        top_pe = task_data.get("protected_state")
+        if isinstance(top_pe, Mapping):
+            entries.append(("protected_state", top_pe))
+        else:
+            malformed.append("protected_state")
+
+    meta = task_data.get("metadata")
+    if isinstance(meta, Mapping) and "protected_state" in meta and meta.get("protected_state") is not None:
+        nested_pe = meta.get("protected_state")
+        if isinstance(nested_pe, Mapping):
+            entries.append(("metadata.protected_state", nested_pe))
+        else:
+            malformed.append("metadata.protected_state")
+
+    # Validate task_id, pipeline_id, and mode across EVERY present mapping independently.
+    seen_task_ids: set[str] = set()
+    seen_pipeline_ids: set[str] = set()
+    seen_modes: set[str] = set()
+    for _label, pe in entries:
+        if "task_id" in pe and pe.get("task_id") is not None:
+            raw_tid = pe.get("task_id")
+            if not isinstance(raw_tid, str) or not raw_tid.strip():
+                return tuple(entries), tuple(malformed), "task_id_mismatch"
+            seen_task_ids.add(raw_tid.strip())
+        if "pipeline_id" in pe and pe.get("pipeline_id") is not None:
+            raw_pid = pe.get("pipeline_id")
+            if not isinstance(raw_pid, str) or not raw_pid.strip():
+                return tuple(entries), tuple(malformed), "scope_mismatch"
+            seen_pipeline_ids.add(raw_pid.strip())
+        if "mode" in pe and pe.get("mode") is not None:
+            raw_mode = pe.get("mode")
+            if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in ("advisory", "protected"):
+                return tuple(entries), tuple(malformed), "scope_mismatch"
+            seen_modes.add(raw_mode.strip().lower())
+
+    if len(seen_task_ids) > 1:
+        return tuple(entries), tuple(malformed), "task_id_mismatch"
+    if len(seen_pipeline_ids) > 1:
+        return tuple(entries), tuple(malformed), "scope_mismatch"
+    if len(seen_modes) > 1:
+        return tuple(entries), tuple(malformed), "scope_mismatch"
+
+    return tuple(entries), tuple(malformed), None
 
 
 def _check_task_identity(
     requested_task_id: str,
     task_data: Mapping[str, Any],
-    raw_pe: Mapping[str, Any],
-    had_pe_mapping: bool,
+    pe_entries: Sequence[tuple[str, Mapping[str, Any]]],
 ) -> tuple[str | None, tuple[str, ...]]:
     """Verify requested task ID matches every present task/service/protected-state ID.
 
-    Returns ``(denial_reason_code, legacy_identity_missing)``.
-    Any present identity field that is non-string, blank, or differs from
-    ``requested_task_id`` triggers a generic ``task_id_mismatch`` denial.
-    Missing legacy identity fields are returned separately so callers handle
-    them conservatively instead of silently assuming verified identity.
+    Checks top-level ``task_id``, service ``id``, AND every present
+    ``protected_state`` mapping (including nested ``metadata.protected_state``
+    even when the top-level mapping omits ``task_id``).
     """
     top_ids_present = False
     for key in ("task_id", "id"):
@@ -687,85 +736,209 @@ def _check_task_identity(
             if not isinstance(val, str) or not val.strip() or val.strip() != requested_task_id:
                 return "task_id_mismatch", ()
 
-    pe_id_present = False
-    if had_pe_mapping and "task_id" in raw_pe and raw_pe.get("task_id") is not None:
-        pe_id_present = True
-        val = raw_pe.get("task_id")
-        if not isinstance(val, str) or not val.strip() or val.strip() != requested_task_id:
-            return "task_id_mismatch", ()
-
     missing: list[str] = []
     if not top_ids_present:
         missing.append("task_id")
-    if had_pe_mapping and not pe_id_present:
-        missing.append("protected_state.task_id")
-    return None, tuple(missing)
+
+    for label, pe in pe_entries:
+        if "task_id" in pe and pe.get("task_id") is not None:
+            val = pe.get("task_id")
+            if not isinstance(val, str) or not val.strip() or val.strip() != requested_task_id:
+                return "task_id_mismatch", ()
+        else:
+            missing.append(f"{label}.task_id")
+
+    return None, tuple(dict.fromkeys(missing))
 
 
 def _build_saved_observation(
     task_data: Mapping[str, Any],
     *,
     is_protected: bool,
+    pe_entries: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
+    malformed_labels: Sequence[str] = (),
     extra_legacy_missing: tuple[str, ...] = (),
 ) -> tuple[SavedObservation, tuple[str, ...]]:
-    raw_pe, had_pe, _conflict = _extract_protected_state_mapping(task_data)
+    if pe_entries is None:
+        resolved_entries, resolved_malformed, _conflict = _extract_protected_state_mappings(task_data)
+        pe_entries = resolved_entries
+        malformed_labels = resolved_malformed
 
     legacy_missing: list[str] = list(extra_legacy_missing)
-    if not had_pe and is_protected:
+    state_conflicts: list[str] = []
+
+    if malformed_labels:
+        state_conflicts.append("invalid_protected_state")
+
+    if not pe_entries and is_protected:
         legacy_missing.append("protected_state")
 
-    raw_last = raw_pe.get("last_check_status")
-    if isinstance(raw_last, str) and raw_last.upper() in ("ADVISORY", "READY", "PAUSED"):
-        last_check_status = raw_last.upper()
+    # last_check_status: PAUSED > UNKNOWN > READY/ADVISORY
+    statuses: list[str] = []
+    for label, pe in pe_entries:
+        raw_last = pe.get("last_check_status")
+        if isinstance(raw_last, str) and raw_last.upper() in ("ADVISORY", "READY", "PAUSED"):
+            statuses.append(raw_last.upper())
+        elif is_protected:
+            legacy_missing.append("last_check_status" if label == "protected_state" else f"{label}.last_check_status")
+            statuses.append("UNKNOWN")
+    if len(set(statuses)) > 1:
+        state_conflicts.append("protected_state_status_conflict")
+    if "PAUSED" in statuses:
+        last_check_status = "PAUSED"
+    elif "UNKNOWN" in statuses:
+        last_check_status = "UNKNOWN"
+    elif statuses:
+        last_check_status = statuses[0]
     else:
-        if is_protected:
-            legacy_missing.append("last_check_status")
-            last_check_status = "UNKNOWN"
-        else:
-            last_check_status = "ADVISORY"
+        last_check_status = "UNKNOWN" if is_protected else "ADVISORY"
 
-    raw_pause = raw_pe.get("pause_reason")
-    pause_reason = _sanitize_code(raw_pause, "paused_unknown") if raw_pause else None
+    # pause_reason: retain highest-severity pause reason across mappings.
+    pause_reasons: list[str] = []
+    for _label, pe in pe_entries:
+        raw_pause = pe.get("pause_reason")
+        if raw_pause:
+            pause_reasons.append(_sanitize_code(raw_pause, "paused_unknown"))
+    distinct_pauses = list(dict.fromkeys(pause_reasons))
+    if len(distinct_pauses) > 1:
+        state_conflicts.append("protected_state_conflict")
+    pause_reason: str | None = None
+    if distinct_pauses:
+        pause_reason = next(
+            (p for p in _PAUSE_PRIORITY_CODES if p in distinct_pauses),
+            distinct_pauses[0],
+        )
 
     raw_stop = task_data.get("stop_reason")
     stop_reason = _sanitize_code(raw_stop, "stopped") if raw_stop else None
 
-    expected_rev = _safe_pos_int(raw_pe.get("expected_contract_revision"))
-    observed_rev = _safe_pos_int(raw_pe.get("observed_contract_revision"))
-    planned_rev = _safe_pos_int(raw_pe.get("planned_contract_revision"))
-    planned_target_rev = _safe_target_rev(raw_pe.get("planned_target_revision"))
+    # Revisions: never silently pick one mapping when both disagree.
+    def _merge_pos_rev(field_name: str, conflict_code: str) -> int | None:
+        vals: list[int] = []
+        for _label, pe in pe_entries:
+            if field_name in pe and pe.get(field_name) is not None:
+                parsed = _safe_pos_int(pe.get(field_name))
+                if parsed is None:
+                    state_conflicts.append(conflict_code)
+                else:
+                    vals.append(parsed)
+        distinct = list(dict.fromkeys(vals))
+        if len(distinct) > 1:
+            state_conflicts.append(conflict_code)
+            return None
+        return distinct[0] if distinct else None
 
-    raw_approval_granted = raw_pe.get("approval_granted")
-    if isinstance(raw_approval_granted, bool):
-        approval_granted: bool | None = raw_approval_granted
+    expected_rev = _merge_pos_rev("expected_contract_revision", "expected_contract_revision_conflict")
+    observed_rev = _merge_pos_rev("observed_contract_revision", "observed_contract_revision_conflict")
+    planned_rev = _merge_pos_rev("planned_contract_revision", "planned_contract_revision_conflict")
+    approval_rev = _merge_pos_rev("approval_revision", "approval_revision_conflict")
+
+    target_vals: list[str | int] = []
+    for _label, pe in pe_entries:
+        if "planned_target_revision" in pe and pe.get("planned_target_revision") is not None:
+            parsed_t = _safe_target_rev(pe.get("planned_target_revision"))
+            if parsed_t is None:
+                state_conflicts.append("target_revision_conflict")
+            else:
+                target_vals.append(parsed_t)
+    distinct_targets = list(dict.fromkeys(target_vals))
+    if len(distinct_targets) > 1:
+        state_conflicts.append("target_revision_conflict")
+        planned_target_rev: str | int | None = None
     else:
-        if is_protected and raw_pe:
-            legacy_missing.append("approval_granted")
-        approval_granted = None
+        planned_target_rev = distinct_targets[0] if distinct_targets else None
 
-    approval_rev = _safe_pos_int(raw_pe.get("approval_revision"))
-    if approval_granted is True and approval_rev is not None:
-        approval_state = "granted"
-    elif approval_granted is False:
+    # Approval flags: any False wins; True vs False is an explicit conflict.
+    approval_flags: list[bool] = []
+    for label, pe in pe_entries:
+        if "approval_granted" in pe and pe.get("approval_granted") is not None:
+            raw_ag = pe.get("approval_granted")
+            if isinstance(raw_ag, bool):
+                approval_flags.append(raw_ag)
+            else:
+                state_conflicts.append("approval_state_conflict")
+        elif is_protected and pe:
+            legacy_missing.append("approval_granted" if label == "protected_state" else f"{label}.approval_granted")
+    if True in approval_flags and False in approval_flags:
+        approval_granted: bool | None = False
+        approval_state = "unknown"
+        state_conflicts.append("approval_state_conflict")
+    elif False in approval_flags:
+        approval_granted = False
         approval_state = "missing"
+    elif True in approval_flags and approval_rev is not None and "approval_revision_conflict" not in state_conflicts:
+        approval_granted = True
+        approval_state = "granted"
+    elif True in approval_flags:
+        approval_granted = True
+        approval_state = "unknown"
     else:
+        approval_granted = None
         approval_state = "unknown"
 
-    pending_key = raw_pe.get("pending_write_idempotency_key")
-    has_pending = isinstance(pending_key, str) and bool(pending_key.strip())
-    if is_protected and raw_pe and "ambiguous_write" not in raw_pe:
-        legacy_missing.append("ambiguous_write")
-    ambiguous = bool(raw_pe.get("ambiguous_write", False))
-    if ambiguous:
-        has_pending = True
+    # Unresolved write state: conservative OR across ALL mappings; detect differing pending keys without exposing them.
+    pending_keys: set[str] = set()
+    ambig_flags: list[bool] = []
+    per_mapping_pending: list[bool] = []
+    for label, pe in pe_entries:
+        raw_pk = pe.get("pending_write_idempotency_key")
+        entry_has_pending = False
+        if raw_pk is not None:
+            if not isinstance(raw_pk, str):
+                state_conflicts.append("protected_state_write_conflict")
+                entry_has_pending = True
+            elif raw_pk.strip():
+                pending_keys.add(raw_pk.strip())
+                entry_has_pending = True
+        if is_protected and pe and "ambiguous_write" not in pe:
+            legacy_missing.append("ambiguous_write" if label == "protected_state" else f"{label}.ambiguous_write")
+        raw_ambig = pe.get("ambiguous_write")
+        if raw_ambig is None:
+            entry_ambig = False
+        elif isinstance(raw_ambig, bool):
+            entry_ambig = raw_ambig
+        else:
+            entry_ambig = True
+            state_conflicts.append("protected_state_write_conflict")
+        ambig_flags.append(entry_ambig)
+        per_mapping_pending.append(entry_has_pending or entry_ambig)
 
-    completed_raw = raw_pe.get("completed_write_keys")
-    completed_count = len(completed_raw) if isinstance(completed_raw, list) else 0
+    if len(pending_keys) > 1:
+        state_conflicts.append("protected_state_pending_key_conflict")
+    if len(set(per_mapping_pending)) > 1:
+        state_conflicts.append("protected_state_write_conflict")
 
-    ctx_raw = raw_pe.get("ncp_context_ids")
-    context_count = len([c for c in ctx_raw if isinstance(c, str) and c]) if isinstance(ctx_raw, list) else 0
+    ambiguous = any(ambig_flags) or "invalid_protected_state" in state_conflicts
+    has_pending = bool(pending_keys) or any(per_mapping_pending) or ambiguous
+
+    # Completed write keys: union count only (never expose raw keys).
+    completed_keys: set[str] = set()
+    for _label, pe in pe_entries:
+        raw_completed = pe.get("completed_write_keys")
+        if raw_completed is None:
+            continue
+        if isinstance(raw_completed, list):
+            for item in raw_completed:
+                if isinstance(item, str) and item.strip():
+                    completed_keys.add(item.strip())
+        else:
+            state_conflicts.append("protected_state_write_conflict")
+    completed_count = len(completed_keys)
+
+    # Context IDs: union count across ALL mappings (never expose raw IDs).
+    context_ids: set[str] = set()
+    for _label, pe in pe_entries:
+        raw_ctx = pe.get("ncp_context_ids")
+        if raw_ctx is None:
+            continue
+        if isinstance(raw_ctx, list):
+            for cid in raw_ctx:
+                if isinstance(cid, str) and cid.strip():
+                    context_ids.add(cid.strip())
+    context_count = len(context_ids)
 
     deduped_missing = tuple(dict.fromkeys(legacy_missing))
+    deduped_conflicts = tuple(dict.fromkeys(state_conflicts))
     obs = SavedObservation(
         last_check_status=last_check_status,
         pause_reason=pause_reason,
@@ -782,6 +955,7 @@ def _build_saved_observation(
         completed_write_count=completed_count,
         context_id_count=context_count,
         legacy_fields_missing=deduped_missing,
+        state_conflicts=deduped_conflicts,
     )
     return obs, deduped_missing
 
@@ -1007,33 +1181,40 @@ def inspect_protected_status(
         if str(task_ws or "") != str(expected_workspace_id):
             return _denied_report(observed_at=observed_at, reason_code="scope_mismatch")
 
-    raw_pe, had_pe, pe_conflict = _extract_protected_state_mapping(task_data)
+    pe_entries, malformed_pe, pe_conflict = _extract_protected_state_mappings(task_data)
     if pe_conflict is not None:
         return _denied_report(observed_at=observed_at, reason_code=pe_conflict)
 
     identity_err, legacy_identity_missing = _check_task_identity(
-        task_id, task_data, raw_pe, had_pe
+        task_id, task_data, pe_entries
     )
     if identity_err is not None:
         return _denied_report(observed_at=observed_at, reason_code=identity_err)
 
-    saved_mode = str(raw_pe.get("mode") or "").strip().lower() if had_pe else ""
+    pe_modes = {
+        str(pe.get("mode")).strip().lower()
+        for _label, pe in pe_entries
+        if pe.get("mode") is not None
+    }
+    saved_mode = next(iter(pe_modes)) if pe_modes else ""
     effective_policy = policy or ProtectedExecutionPolicy()
-    is_protected = bool(effective_policy.is_protected or saved_mode == "protected")
+    is_protected = bool(effective_policy.is_protected or saved_mode == "protected" or malformed_pe)
+
+    pe_pipelines = {
+        str(pe.get("pipeline_id")).strip()
+        for _label, pe in pe_entries
+        if pe.get("pipeline_id") is not None
+    }
+    top_pipeline = str(task_data.get("pipeline_id") or "").strip() or None
+    task_pipeline = next(iter(pe_pipelines)) if pe_pipelines else top_pipeline
 
     saved_obs, legacy_missing = _build_saved_observation(
         task_data,
         is_protected=is_protected,
+        pe_entries=pe_entries,
+        malformed_labels=malformed_pe,
         extra_legacy_missing=legacy_identity_missing,
     )
-
-    pe_pipeline = (
-        str(raw_pe.get("pipeline_id") or "").strip()
-        if had_pe and raw_pe.get("pipeline_id")
-        else None
-    )
-    top_pipeline = str(task_data.get("pipeline_id") or "").strip() or None
-    task_pipeline = pe_pipeline or top_pipeline
 
     if not is_protected:
         return _advisory_report(
@@ -1043,8 +1224,8 @@ def inspect_protected_status(
             saved=saved_obs,
         )
 
-    # Reject scope mismatch across task metadata, saved state, and policy BEFORE any claim read or remote lookup.
-    if pe_pipeline and top_pipeline and pe_pipeline != top_pipeline:
+    # Reject scope mismatch across task metadata, ALL saved protected_state mappings, and policy BEFORE any claim read or remote lookup.
+    if pe_pipelines and top_pipeline and (len(pe_pipelines) > 1 or top_pipeline not in pe_pipelines):
         return _denied_report(observed_at=observed_at, reason_code="scope_mismatch")
     if effective_policy.pipeline_id and task_pipeline and effective_policy.pipeline_id != task_pipeline:
         return _denied_report(observed_at=observed_at, reason_code="scope_mismatch")
@@ -1246,11 +1427,13 @@ def inspect_protected_status(
         if safe_code not in reason_codes:
             reason_codes.append(safe_code)
 
-    # Priority 2: Unknown write outcome (pending key, missing/inconsistent/inaccessible claim store).
+    # Priority 2: Unknown write outcome (pending key, conflicting mappings, missing/inconsistent/inaccessible claim store).
+    write_conflicts = [c for c in saved_obs.state_conflicts if c in _WRITE_CONFLICT_CODES]
     claim_store_unavailable = claims.store_status in ("missing", "inaccessible")
     has_unknown_write = (
         saved_obs.has_pending_write
         or saved_obs.ambiguous_write
+        or bool(write_conflicts)
         or claims.has_pending_write
         or claims.inconsistent
         or claim_store_unavailable
@@ -1281,6 +1464,30 @@ def inspect_protected_status(
                 summary,
                 next_step,
                 "claim_store",
+            )
+        elif "protected_state_pending_key_conflict" in write_conflicts:
+            _add_blocker(
+                "write_outcome",
+                "protected_state_pending_key_conflict",
+                "Saved protected state mappings disagree on the pending write operation.",
+                "Reconcile all pending operations with the target and inspect the claim store before retrying. Never clear the claim from this screen.",
+                "saved_state",
+            )
+        elif "invalid_protected_state" in write_conflicts:
+            _add_blocker(
+                "write_outcome",
+                "invalid_protected_state",
+                "Saved protected state contains a malformed entry; write outcome cannot be ruled out.",
+                "Verify the persisted task state and reconcile any pending operation with the target before retrying. Never clear the claim from this screen.",
+                "saved_state",
+            )
+        elif "protected_state_write_conflict" in write_conflicts:
+            _add_blocker(
+                "write_outcome",
+                "protected_state_write_conflict",
+                "Saved protected state mappings disagree on whether a write is unresolved.",
+                "Reconcile the pending operation with the target and inspect the claim store before retrying. Never clear the claim from this screen.",
+                "saved_state",
             )
         elif claims.inconsistent:
             _add_blocker(
@@ -1491,6 +1698,28 @@ def inspect_protected_status(
             "Request fresh context before dependent work; do not silently reuse unknown context IDs or manufacture provenance.",
             "context",
         )
+
+    for conflict_code in saved_obs.state_conflicts:
+        if conflict_code in _WRITE_CONFLICT_CODES:
+            continue
+        if conflict_code in _APPROVAL_OR_REVISION_CONFLICT_CODES:
+            category = "approval" if conflict_code.startswith("approval_") else "plan"
+            _add_blocker(
+                category,
+                conflict_code,
+                f"Saved protected state mappings disagree ({conflict_code}); fresh plan and approval are required.",
+                "Verify persisted task state, refresh the plan against the current revision, and obtain fresh approval before any new write.",
+                "saved_state",
+            )
+            approval_renewal_required = True
+        else:
+            _add_blocker(
+                "policy",
+                conflict_code,
+                f"Saved protected state mappings disagree ({conflict_code}).",
+                "Verify the persisted task state so top-level and nested protected_state agree before resuming.",
+                "saved_state",
+            )
 
     if legacy_identity_missing:
         _add_blocker(

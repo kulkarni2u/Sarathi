@@ -1033,3 +1033,341 @@ def test_ordinary_status_cli_parser_accepts_protected_and_json_flags():
     assert args.task_id == "t-1"
     assert args.protected is True
     assert args.json is True
+
+
+# ── Conflicting top-level vs nested metadata.protected_state regressions ─────
+
+def _healthy_pe(policy: ProtectedExecutionPolicy, task_id: str = "task-1", *, rev: int = 7) -> dict[str, Any]:
+    state = build_initial_state(policy, task_id)
+    state.planned_contract_revision = rev
+    state.observed_contract_revision = rev
+    state.approval_granted = True
+    state.approval_revision = rev
+    state.approved_by = "reviewer"
+    state.last_check_status = "READY"
+    return state.to_dict()
+
+
+def _assert_text_json_parity(report: Any) -> dict[str, Any]:
+    parsed = json.loads(report.to_json())
+    text = format_protected_status_text(report)
+    assert parsed["authorizes_write"] is False
+    assert parsed["first_action"]["clear_claim_allowed"] is False
+    assert f"Exit code: {parsed['exit_code']}" in text
+    if parsed["task_state"] == "denied":
+        assert "Task state: Denied." in text
+        assert f"Reason: {parsed['primary_reason_code']}" in text
+    else:
+        allow_str = "true" if parsed["first_action"]["allow_retry"] else "false"
+        assert f"[{parsed['first_action']['code']}, allow_retry={allow_str}]" in text
+        assert f"Primary reason: {parsed['primary_reason_code']}" in text
+    return parsed
+
+
+def test_conflicting_protected_state_top_healthy_nested_ambiguous(caplog):
+    caplog.set_level(logging.DEBUG)
+    policy = _policy(expected_revision=7)
+    top_pe = _healthy_pe(policy, "task-1", rev=7)
+    nested_pe = _healthy_pe(policy, "task-1", rev=7)
+    nested_pe["ambiguous_write"] = True
+    nested_pe["pending_write_idempotency_key"] = "SECRET_NESTED_PENDING_KEY_111"
+    nested_pe["last_check_status"] = "PAUSED"
+    nested_pe["pause_reason"] = "ambiguous_write_reconciliation_required"
+
+    rep = inspect_protected_status(
+        task_id="task-1",
+        task_data={
+            "task_id": "task-1",
+            "pipeline_id": "demo-kafka",
+            "protected_state": top_pe,
+            "metadata": {"protected_state": nested_pe},
+        },
+        policy=policy,
+        client=_make_client(
+            status_resp=_tool_result(_valid_status_payload(revision=7)),
+            coverage_resp=_tool_result(_valid_coverage_payload()),
+        ),
+    )
+    assert rep.task_state == "paused"
+    assert rep.first_action.code == "reconcile_pending_write"
+    assert rep.first_action.allow_retry is False
+    assert rep.first_action.clear_claim_allowed is False
+    assert rep.authorizes_write is False
+    assert rep.saved is not None and rep.saved.ambiguous_write is True
+    assert rep.saved.has_pending_write is True
+    parsed = _assert_text_json_parity(rep)
+    blob = format_protected_status_text(rep) + "\n" + json.dumps(parsed) + "\n" + caplog.text
+    assert "SECRET_NESTED_PENDING_KEY_111" not in blob
+
+
+def test_conflicting_protected_state_top_ambiguous_nested_healthy(caplog):
+    caplog.set_level(logging.DEBUG)
+    policy = _policy(expected_revision=7)
+    top_pe = _healthy_pe(policy, "task-1", rev=7)
+    top_pe["ambiguous_write"] = True
+    top_pe["pending_write_idempotency_key"] = "SECRET_TOP_PENDING_KEY_222"
+    top_pe["last_check_status"] = "PAUSED"
+    top_pe["pause_reason"] = "ambiguous_write_reconciliation_required"
+    nested_pe = _healthy_pe(policy, "task-1", rev=7)
+
+    rep = inspect_protected_status(
+        task_id="task-1",
+        task_data={
+            "task_id": "task-1",
+            "pipeline_id": "demo-kafka",
+            "protected_state": top_pe,
+            "metadata": {"protected_state": nested_pe},
+        },
+        policy=policy,
+        client=_make_client(
+            status_resp=_tool_result(_valid_status_payload(revision=7)),
+            coverage_resp=_tool_result(_valid_coverage_payload()),
+        ),
+    )
+    assert rep.task_state == "paused"
+    assert rep.first_action.code == "reconcile_pending_write"
+    assert rep.first_action.allow_retry is False
+    assert rep.first_action.clear_claim_allowed is False
+    assert rep.saved is not None and rep.saved.ambiguous_write is True
+    assert rep.saved.has_pending_write is True
+    parsed = _assert_text_json_parity(rep)
+    blob = format_protected_status_text(rep) + "\n" + json.dumps(parsed) + "\n" + caplog.text
+    assert "SECRET_TOP_PENDING_KEY_222" not in blob
+
+
+def test_conflicting_protected_state_different_pending_keys_redacted(caplog):
+    caplog.set_level(logging.DEBUG)
+    policy = _policy(expected_revision=7)
+    top_pe = _healthy_pe(policy, "task-1", rev=7)
+    top_pe["ambiguous_write"] = True
+    top_pe["pending_write_idempotency_key"] = "IDEM_KEY_ALPHA_SECRET"
+    nested_pe = _healthy_pe(policy, "task-1", rev=7)
+    nested_pe["ambiguous_write"] = True
+    nested_pe["pending_write_idempotency_key"] = "IDEM_KEY_BETA_SECRET"
+
+    rep = inspect_protected_status(
+        task_id="task-1",
+        task_data={
+            "task_id": "task-1",
+            "pipeline_id": "demo-kafka",
+            "protected_state": top_pe,
+            "metadata": {"protected_state": nested_pe},
+        },
+        policy=policy,
+        client=_make_client(
+            status_resp=_tool_result(_valid_status_payload(revision=7)),
+            coverage_resp=_tool_result(_valid_coverage_payload()),
+        ),
+    )
+    assert rep.task_state == "paused"
+    assert rep.first_action.code == "reconcile_pending_write"
+    assert rep.first_action.allow_retry is False
+    assert rep.first_action.clear_claim_allowed is False
+    assert rep.primary_reason_code == "protected_state_pending_key_conflict"
+    parsed = _assert_text_json_parity(rep)
+    blob = format_protected_status_text(rep) + "\n" + json.dumps(parsed) + "\n" + caplog.text
+    assert "IDEM_KEY_ALPHA_SECRET" not in blob
+    assert "IDEM_KEY_BETA_SECRET" not in blob
+
+
+def test_conflicting_protected_state_identity_pipeline_mode_denies_without_io(tmp_path, monkeypatch):
+    import src.protected_status as ps
+
+    calls: list[dict[str, Any]] = []
+    client = _make_client(calls=calls)
+    claim_reads: list[Any] = []
+    orig_claims = ps.inspect_claim_store_readonly
+
+    def _spy(*args: Any, **kwargs: Any) -> Any:
+        claim_reads.append((args, kwargs))
+        return orig_claims(*args, **kwargs)
+
+    monkeypatch.setattr(ps, "inspect_claim_store_readonly", _spy)
+    policy = _policy(pipeline_id="demo-kafka", expected_revision=7)
+
+    # 1. Missing top-level protected_state.task_id with incorrect nested task_id.
+    top_no_tid = _healthy_pe(policy, "task-1", rev=7)
+    top_no_tid.pop("task_id", None)
+    nested_bad_tid = _healthy_pe(policy, "task-OTHER", rev=7)
+
+    # 2. Conflicting pipeline_ids (both present and differing).
+    top_pipe_a = _healthy_pe(policy, "task-1", rev=7)
+    nested_pipe_b = _healthy_pe(_policy(pipeline_id="other-pipe", expected_revision=7), "task-1", rev=7)
+
+    # 3. Missing top-level pipeline_id with conflicting nested pipeline_id.
+    top_no_pipe = _healthy_pe(policy, "task-1", rev=7)
+    top_no_pipe.pop("pipeline_id", None)
+
+    # 4. Conflicting protection modes (protected vs advisory).
+    top_prot = _healthy_pe(policy, "task-1", rev=7)
+    nested_adv = _healthy_pe(policy, "task-1", rev=7)
+    nested_adv["mode"] = "advisory"
+
+    # 5. Top-level advisory vs nested protected.
+    top_adv = _healthy_pe(policy, "task-1", rev=7)
+    top_adv["mode"] = "advisory"
+    nested_prot = _healthy_pe(policy, "task-1", rev=7)
+
+    # 6. Invalid mode value on nested mapping.
+    nested_bad_mode = _healthy_pe(policy, "task-1", rev=7)
+    nested_bad_mode["mode"] = "bogus_mode"
+
+    cases = [
+        ({"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": top_no_tid, "metadata": {"protected_state": nested_bad_tid}}, "task_id_mismatch", policy),
+        ({"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": top_pipe_a, "metadata": {"protected_state": nested_pipe_b}}, "scope_mismatch", policy),
+        ({"task_id": "task-1", "protected_state": top_no_pipe, "metadata": {"protected_state": nested_pipe_b}}, "scope_mismatch", policy),
+        ({"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": top_prot, "metadata": {"protected_state": nested_adv}}, "scope_mismatch", policy),
+        ({"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": top_adv, "metadata": {"protected_state": nested_prot}}, "scope_mismatch", ProtectedExecutionPolicy()),
+        ({"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": top_prot, "metadata": {"protected_state": nested_bad_mode}}, "scope_mismatch", policy),
+    ]
+
+    for payload, expected_reason, use_policy in cases:
+        rep = inspect_protected_status(
+            task_id="task-1",
+            task_data=payload,
+            policy=use_policy,
+            claim_store_path=tmp_path / "claims.db",
+            client=client,
+        )
+        assert rep.exit_code == EXIT_DENIED
+        assert rep.task_state == "denied"
+        assert rep.primary_reason_code == expected_reason
+        assert rep.first_action.allow_retry is False
+        assert rep.live is not None and rep.live.attempted is False
+        parsed = _assert_text_json_parity(rep)
+        assert "task-OTHER" not in json.dumps(parsed)
+        assert "other-pipe" not in json.dumps(parsed)
+
+    assert claim_reads == []
+    assert calls == []
+
+
+def test_conflicting_protected_state_revisions_approval_and_context_union():
+    policy = _policy(expected_revision=7)
+    client = _make_client(
+        status_resp=_tool_result(_valid_status_payload(revision=7)),
+        coverage_resp=_tool_result(_valid_coverage_payload()),
+    )
+
+    # Conflicting approval_revision (7 vs 6) -> never checks_satisfied, renewal required.
+    top_app = _healthy_pe(policy, "task-1", rev=7)
+    nested_app = _healthy_pe(policy, "task-1", rev=7)
+    nested_app["approval_revision"] = 6
+    r_app = inspect_protected_status(
+        task_id="task-1",
+        task_data={"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": top_app, "metadata": {"protected_state": nested_app}},
+        policy=policy,
+        client=client,
+    )
+    assert r_app.task_state == "paused"
+    assert r_app.first_action.allow_retry is False
+    assert r_app.approval_renewal_required is True
+    assert "approval_revision_conflict" in r_app.reason_codes
+    _assert_text_json_parity(r_app)
+
+    # Conflicting planned_contract_revision (7 vs 8) -> never checks_satisfied, renewal required.
+    top_plan = _healthy_pe(policy, "task-1", rev=7)
+    nested_plan = _healthy_pe(policy, "task-1", rev=7)
+    nested_plan["planned_contract_revision"] = 8
+    r_plan = inspect_protected_status(
+        task_id="task-1",
+        task_data={"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": top_plan, "metadata": {"protected_state": nested_plan}},
+        policy=policy,
+        client=client,
+    )
+    assert r_plan.task_state == "paused"
+    assert r_plan.first_action.allow_retry is False
+    assert r_plan.approval_renewal_required is True
+    assert "planned_contract_revision_conflict" in r_plan.reason_codes
+    _assert_text_json_parity(r_plan)
+
+    # Conflicting approval_granted (True vs False) -> never checks_satisfied, renewal required.
+    top_ag = _healthy_pe(policy, "task-1", rev=7)
+    nested_ag = _healthy_pe(policy, "task-1", rev=7)
+    nested_ag["approval_granted"] = False
+    r_ag = inspect_protected_status(
+        task_id="task-1",
+        task_data={"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": top_ag, "metadata": {"protected_state": nested_ag}},
+        policy=policy,
+        client=client,
+    )
+    assert r_ag.task_state == "paused"
+    assert r_ag.first_action.allow_retry is False
+    assert r_ag.approval_renewal_required is True
+    assert "approval_state_conflict" in r_ag.reason_codes
+    _assert_text_json_parity(r_ag)
+
+    # Context IDs present only in nested mapping -> union preserved, refresh_context required.
+    top_ctx = _healthy_pe(policy, "task-1", rev=7)
+    nested_ctx = _healthy_pe(policy, "task-1", rev=7)
+    nested_ctx["ncp_context_ids"] = ["CTX_NESTED_SECRET_999"]
+    r_ctx = inspect_protected_status(
+        task_id="task-1",
+        task_data={"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": top_ctx, "metadata": {"protected_state": nested_ctx}},
+        policy=policy,
+        client=client,
+    )
+    assert r_ctx.task_state == "paused"
+    assert r_ctx.first_action.code == "refresh_context"
+    assert r_ctx.first_action.allow_retry is False
+    assert r_ctx.context_verification is not None and r_ctx.context_verification.saved_context_id_count == 1
+    assert "CTX_NESTED_SECRET_999" not in r_ctx.to_json()
+    _assert_text_json_parity(r_ctx)
+
+
+def test_identical_valid_mappings_and_single_legacy_states():
+    policy = _policy(expected_revision=7)
+    client = _make_client(
+        status_resp=_tool_result(_valid_status_payload(revision=7)),
+        coverage_resp=_tool_result(_valid_coverage_payload()),
+    )
+    pe = _healthy_pe(policy, "task-1", rev=7)
+
+    # Identical valid mappings -> checks_satisfied, resume_task, allow_retry=True.
+    r_same = inspect_protected_status(
+        task_id="task-1",
+        task_data={"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": dict(pe), "metadata": {"protected_state": dict(pe)}},
+        policy=policy,
+        client=client,
+    )
+    assert r_same.exit_code == EXIT_OK
+    assert r_same.task_state == "checks_satisfied"
+    assert r_same.first_action.code == "resume_task"
+    assert r_same.first_action.allow_retry is True
+    assert r_same.authorizes_write is False
+    _assert_text_json_parity(r_same)
+
+    # Top-level only legacy state -> checks_satisfied.
+    r_top = inspect_protected_status(
+        task_id="task-1",
+        task_data={"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": dict(pe)},
+        policy=policy,
+        client=client,
+    )
+    assert r_top.exit_code == EXIT_OK
+    assert r_top.task_state == "checks_satisfied"
+    assert r_top.first_action.code == "resume_task"
+    _assert_text_json_parity(r_top)
+
+    # Nested-only legacy state -> checks_satisfied.
+    r_nested = inspect_protected_status(
+        task_id="task-1",
+        task_data={"id": "task-1", "pipeline_id": "demo-kafka", "metadata": {"protected_state": dict(pe)}},
+        policy=policy,
+        client=client,
+    )
+    assert r_nested.exit_code == EXIT_OK
+    assert r_nested.task_state == "checks_satisfied"
+    assert r_nested.first_action.code == "resume_task"
+    _assert_text_json_parity(r_nested)
+
+    # Malformed non-mapping protected_state -> paused, never checks_satisfied.
+    r_bad = inspect_protected_status(
+        task_id="task-1",
+        task_data={"task_id": "task-1", "pipeline_id": "demo-kafka", "protected_state": "not-a-dict", "metadata": {"protected_state": dict(pe)}},
+        policy=policy,
+        client=client,
+    )
+    assert r_bad.task_state == "paused"
+    assert r_bad.first_action.allow_retry is False
+    _assert_text_json_parity(r_bad)

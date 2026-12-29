@@ -88,7 +88,8 @@ def build_node_provenance(
     graph_revision: int = 0,
 ) -> dict[str, Any]:
     """Build the provenance snapshot stored on a completed graph node."""
-    node_meta = node.get("pattern_config") if isinstance(node.get("pattern_config"), Mapping) else {}
+    raw_meta = node.get("pattern_config")
+    node_meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
     resolved_pure = bool(pure if pure is not None else node_meta.get("pure", True))
     resolved_effect = effect_status or str(
         node_meta.get("effect_status") or ("pure" if resolved_pure else "none")
@@ -321,7 +322,8 @@ def plan_selective_resume(
         status = str(node.get("status", "pending")).strip().lower()
         prov = node.get("execution_provenance")
         prov_map = prov if isinstance(prov, Mapping) else None
-        node_cfg = node.get("pattern_config") if isinstance(node.get("pattern_config"), Mapping) else {}
+        raw_node_cfg = node.get("pattern_config")
+        node_cfg: Mapping[str, Any] = raw_node_cfg if isinstance(raw_node_cfg, Mapping) else {}
 
         effect_status = str(
             (prov_map.get("effect_status") if prov_map is not None else None)
@@ -479,7 +481,8 @@ def plan_selective_resume(
                 continue
 
         # 6. Scope mismatch requires review.
-        saved_scope = prov_map.get("scope") if isinstance(prov_map.get("scope"), Mapping) else {}
+        raw_scope = prov_map.get("scope")
+        saved_scope: Mapping[str, Any] = raw_scope if isinstance(raw_scope, Mapping) else {}
         if _scope_differs(saved_scope, live_scope):
             _record(
                 "REVIEW",
@@ -493,10 +496,9 @@ def plan_selective_resume(
         saved_policy = str(prov_map.get("policy_version") or "")
         policy_changed = live_policy_version is not None and saved_policy != str(live_policy_version)
 
-        saved_upstream_fps = (
-            prov_map.get("upstream_output_fingerprints")
-            if isinstance(prov_map.get("upstream_output_fingerprints"), Mapping)
-            else {}
+        raw_upstream_fps = prov_map.get("upstream_output_fingerprints")
+        saved_upstream_fps: Mapping[str, Any] = (
+            raw_upstream_fps if isinstance(raw_upstream_fps, Mapping) else {}
         )
         upstream_fp_changed: list[str] = []
         for dep in deps:

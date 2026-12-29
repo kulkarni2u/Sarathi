@@ -27,6 +27,7 @@ import type {
   ProposalDecisionData,
   ProposalDetailData,
   ProposalsData,
+  ProtectedStatusReportData,
   ProvidersData,
   RepositoryActionResult,
   ScheduleResult,
@@ -383,6 +384,21 @@ export const api = {
       method: "POST",
       signal,
     });
+  },
+
+  /**
+   * GET /tasks/{id}/protected-status — read-only Phase 5B/6B redacted report.
+   * Never authorizes writes or mutates task state.
+   */
+  getTaskProtectedStatus(
+    taskId: string,
+    workspaceId?: string,
+    signal?: AbortSignal,
+  ): Promise<ProtectedStatusReportData> {
+    return request<ProtectedStatusReportData>(
+      `/tasks/${encodeURIComponent(taskId)}/protected-status`,
+      { query: { workspace_id: workspaceId }, signal },
+    );
   },
 
   /**

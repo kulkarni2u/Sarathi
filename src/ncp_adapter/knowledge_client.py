@@ -1532,7 +1532,7 @@ def _evaluate_changes_payload(
                 signal=expected_signal,  # type: ignore[arg-type]
                 reason=expected_reason,
                 revision=revision,
-                observed_at=observed_at.strip(),
+                observed_at=str(observed_at).strip(),
             )
         )
 

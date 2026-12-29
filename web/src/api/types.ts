@@ -448,3 +448,82 @@ export interface ProjectsData {
 export interface CreateProjectData {
   project: Project;
 }
+
+export type SelectiveResumeDecision = "REUSE" | "RERUN" | "REVIEW" | "RECONCILE";
+
+export interface ResumeNodeDecision extends AnyRecord {
+  node_id: string;
+  title?: string;
+  decision: SelectiveResumeDecision;
+  reason_code: string;
+  explanation?: string;
+  recheck_required?: boolean;
+  approval_required?: boolean;
+}
+
+export interface SelectiveResumeSummary extends AnyRecord {
+  graph_revision?: number;
+  incomplete_graph?: boolean;
+  requires_pause?: boolean;
+  authorizes_write?: false;
+  counts?: Partial<Record<SelectiveResumeDecision, number>>;
+  reuse_nodes?: string[];
+  rerun_nodes?: string[];
+  review_nodes?: string[];
+  reconcile_nodes?: string[];
+  decisions?: ResumeNodeDecision[];
+}
+
+export interface ProtectedStatusReportData extends AnyRecord {
+  schema_version: string;
+  observed_at: string;
+  exit_code: number;
+  task_id: string | null;
+  mode: string | null;
+  task_state: string;
+  authorizes_write: false;
+  pipeline_id: string | null;
+  check_freshness: string;
+  primary_reason_code: string;
+  reason_codes: string[];
+  approval_renewal_required: boolean | null;
+  first_action: {
+    code: string;
+    priority: number;
+    actor: string;
+    summary: string;
+    next_step: string;
+    allow_retry: boolean;
+    clear_claim_allowed: false;
+  };
+  remaining_blockers: Array<{
+    category: string;
+    reason_code: string;
+    summary: string;
+    next_step: string;
+    source: string;
+  }>;
+  claims?: {
+    store_status: string;
+    has_pending_write: boolean;
+    in_flight_count: number | null;
+    committed_count: number | null;
+    conflict_count: number | null;
+    inconsistent: boolean;
+    reason_code: string | null;
+  } | null;
+  proactive_coverage?: string;
+  selective_resume?: SelectiveResumeSummary;
+  feature_flags?: Record<string, boolean>;
+  advisory_notices?: Array<{
+    event_id?: string;
+    task_id?: string;
+    kind: string;
+    reason: string;
+    observed_at?: string;
+    advisory_only: true;
+    forces_pause: false;
+  }>;
+  notices: string[];
+}
+

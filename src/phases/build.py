@@ -82,10 +82,13 @@ class BuildHandler:
         ncp_whisper_router=None,
         ncp_persistence_adapter=None,
         slack_runner=None,
+        live_inputs_fn=None,
     ):
         self.policy_pack = policy_pack
         self.dispatcher = dispatcher
         self.slack_runner = slack_runner
+        # Reads a protected task's current input revisions from their source: ``fn(task) -> {key: revision}``.
+        self.live_inputs_fn = live_inputs_fn
         patterns_policy = WorkflowPatternsPolicy.from_policy_section(
             getattr(policy_pack, "workflow_patterns", {}) or {}
         )
@@ -195,6 +198,7 @@ class BuildHandler:
                 self.policy_pack,
                 task,
                 slack_runner=self.slack_runner,
+                live_inputs_fn=(lambda: self.live_inputs_fn(task)) if self.live_inputs_fn is not None else None,
             )
         graph_execution = (
             self.graph_executor.execute_some(

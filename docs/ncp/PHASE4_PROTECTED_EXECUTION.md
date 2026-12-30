@@ -8,6 +8,9 @@ Tested NCP baseline commit: `554fb4d1edae205bfa088e4c219893dc581978be`
 (Python 3.11+, SQLite and pgvector + Redis backends, `[knowledge]` enabled with
 `profile = "standard"` or `"full"`).
 
+Protected **writes and resumes** need an NCP server that reports `contract_set_id`
+(NCP pull request #95). An older one still serves read-only dispatches, see §5.
+
 ## 1. Enable NCP knowledge tools and authenticated principals
 
 Configure `<repo>/.ncp/config.toml` with:
@@ -54,8 +57,10 @@ pauses with `stop_reason = "protected_execution_paused"` and
 | `contract_unregistered` | No active contract for `(principal, pipeline_id, task_id)` | Register contract via trusted host |
 | `contract_evidence_unavailable` / `contract_stale` / `contract_expired` | Dependency changed, quarantined, or expired | Resolve hold with evidence, revalidate contract, replan, and re-approve |
 | `coverage_missing` / `coverage_stale` / `coverage_contested` / `coverage_unverified` / `coverage_unknown` | Required evidence failed coverage check | Provide fresh verified evidence matching exact `(scope_id, key)` |
-| `revision_mismatch` / `replan_required` / `approval_revision_stale` | Contract revision moved since plan/approval | Replan against new revision and call `record_protected_approval(..., contract_revision=<new>)` |
-| `approval_required` | Write attempted without revision-bound approval | Record human approval bound to current contract revision |
+| `revision_mismatch` / `replan_required` / `approval_revision_stale` / `approval_identity_stale` | The task's contracts were changed or replaced since the plan or its approval, also if the revision number is the same | Replan against current evidence and approve as in "Approve a plan" below |
+| `contract_identity_missing` | The plan or approval was saved without a `contract_set_id`, by an older Sarathi | The same. Do not add an identity to the old approval |
+| `contract_identity_unavailable` | The NCP server does not report `contract_set_id`. The approval is kept, but cannot be verified | Upgrade NCP |
+| `approval_required` | Write attempted without an approval | Record human approval bound to the current contracts |
 | `target_precondition_missing` / `target_revision_conflict` | Target lacks CAS or revision moved before write | Refresh target state, replan, and re-approve |
 | `ambiguous_write_reconciliation_required` | Write ack lost or unrecognized outcome | Reconcile durable `pending_write_idempotency_key` against target before retrying |
 | `claim_store_unavailable` | The claims database stayed locked for its whole `lock_timeout_seconds` (default 30). The target was not called | Find what holds the lock, keep the claims file, and retry with the same `idempotency_key` |
@@ -65,7 +70,39 @@ pauses with `stop_reason = "protected_execution_paused"` and
 | `mcp_unavailable` / `mcp_timeout` | Transport outage after bounded retries | Restore MCP server connectivity and retry |
 | `direct_mode_unsupported` | Protected task configured for `ncp_mode: direct` | Switch task policy to `ncp_mode: mcp` |
 
-## 5. Rollback
+### Approve a plan
+
+NCP's `revision` counts the changes of one contract, and a contract that replaces
+another starts at 1 again. So a plan and its approval are bound to
+`contract_set_id`, NCP's opaque name for all active contracts of the task and
+their revisions. It is compared before a dispatch, on resume and in the last check
+before a write. Any difference clears the approval.
+
+1. `sarathi status TASK_ID --protected` prints `Current contract_set_id`.
+2. Review the plan against the evidence that is current now.
+3. Approve with what you reviewed: `Engine.record_protected_approval(task,
+   approved_by=..., contract_revision=..., contract_set_id=...)`, or
+   `POST /tasks/{id}/approve` with both in `metadata`.
+
+Approving without an identity raises (HTTP 409). Sarathi never fills it in,
+because what is valid at that moment may not be what the approver has seen.
+`require_approval_for_replan: false` opts out of all of this, as before.
+
+## 5. Upgrade and rollback
+
+**Upgrade** NCP first, then Sarathi. Nothing is migrated: `protected_state` gets
+three optional fields, `observed_`, `planned_` and `approval_contract_set_id`.
+
+| | |
+| --- | --- |
+| Task saved by an older Sarathi | Pauses once as `contract_identity_missing`, also if nothing changed, and needs a new approval. Pending writes, claims and idempotency keys stay as they are |
+| Older NCP server | Read-only dispatches go on. Resume and writes of an approved plan pause as `contract_identity_unavailable` |
+| Older Sarathi with a newer NCP | Works as before, and is open to an approval that outlives its contract |
+
+**Roll back** Sarathi before NCP, and stop protected workers first. The older
+version ignores the three fields and drops them when it saves the task, so
+those tasks need a new approval after the next upgrade. It checks revision
+numbers only: do not let it resume a task whose contract may have been replaced.
 
 To suspend protected work safely while preserving holds and audit state:
 1. Keep the NCP sidecar, holds, and `.sarathi/tasks/*.json` intact.
@@ -78,6 +115,11 @@ To suspend protected work safely while preserving holds and audit state:
 
 ## 6. Known limitations
 
+- An approval is the reviewer's word that the plan was made again. Sarathi binds
+  it to the current contracts, but does not run PLAN again by itself.
+- `contract_set_id` is a reading, not a lock. A contract that is replaced between
+  the last check and the target's answer is only caught by the target's
+  compare-and-set.
 - NCP `authorizes_write` is always `False`; Sarathi enforces its own
   permissions, revision-bound approvals, and target CAS preconditions.
 - Direct mode (`.ncp/run.py`) does not expose protected knowledge checks and is
@@ -115,8 +157,8 @@ To suspend protected work safely while preserving holds and audit state:
 - `full_engine._apply_approval_in_child` routes `protected_execution_paused`
   (or `mode == "protected"` with `last_check_status == "PAUSED"`) approvals
   through `Engine.record_protected_approval(...)`, requiring a positive integer
-  `contract_revision` matching `expected_contract_revision` and refusing to
-  approve while `ambiguous_write` is `True`.
+  `contract_revision` matching `expected_contract_revision` and a
+  `contract_set_id`, and refusing to approve while `ambiguous_write` is `True`.
 - `providers._dispatch_subtask` compiles and validates `protected-execution.md`
   before any NCP fetch, skips unauthenticated direct-mode NCP fetches for
   protected subtasks, reloads persisted `protected_state` on retry/resume, and

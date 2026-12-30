@@ -44,6 +44,26 @@ All notable changes to Sarathi are documented here.
 
 ### Fixed
 
+- An approval could outlive the NCP contract it was given for. A contract that
+  replaces another starts at revision 1 again, and Sarathi compared revision
+  numbers, so an old approval passed resume and the write check. Plans and
+  approvals are now bound to NCP's `contract_set_id`. **Upgrade NCP first**
+  (pull request #95): resumes and writes of an approved plan pause as
+  `contract_identity_unavailable` without it. Protected tasks that were approved
+  before this release pause once (`contract_identity_missing`) and need a new
+  approval. See `docs/ncp/PHASE4_PROTECTED_EXECUTION.md` §5.
+- `Engine.record_protected_approval` needs a `contract_set_id` to approve.
+- `POST /tasks/{id}/approve` dropped `contract_revision`, so a task that
+  protected execution had paused could not be approved over HTTP. It now passes
+  `contract_revision` and `contract_set_id` on.
+- Selective resume took input revisions that were saved with a task for current
+  ones and reused steps made with old inputs. They now count as history; current
+  ones come from the new `Engine(live_inputs_fn=...)`, right before each step.
+  Without a reader, or if it fails, such steps wait for review.
+- A process that stopped between saving the change-feed cursor and applying the
+  resume plan never looked at that change again. Restored steps are now checked
+  once per process.
+
 - Two workers opening a claims database that did not exist yet could fail with
   "database is locked" (seen in CI on Python 3.11). SQLite refuses the switch to
   WAL at once while a peer holds the lock, whatever the busy timeout, so first

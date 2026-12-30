@@ -42,6 +42,7 @@ try:
         PrincipalContext,
         StatusCheckResult,
         _sanitize_code,
+        normalize_contract_set_id,
     )
     from .protected_execution import ProtectedExecutionPolicy
 except ImportError:
@@ -51,6 +52,7 @@ except ImportError:
         PrincipalContext,
         StatusCheckResult,
         _sanitize_code,
+        normalize_contract_set_id,
     )
     from protected_execution import ProtectedExecutionPolicy  # type: ignore[no-redef]
 
@@ -178,6 +180,10 @@ class SavedObservation:
     context_id_count: int = 0
     legacy_fields_missing: tuple[str, ...] = ()
     state_conflicts: tuple[str, ...] = ()
+    # Opaque NCP identities of the contract sets; a revision number alone does not identify one.
+    observed_contract_set_id: str | None = None
+    planned_contract_set_id: str | None = None
+    approval_contract_set_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -198,6 +204,9 @@ class SavedObservation:
             "context_id_count": self.context_id_count,
             "legacy_fields_missing": list(self.legacy_fields_missing),
             "state_conflicts": list(self.state_conflicts),
+            "observed_contract_set_id": self.observed_contract_set_id,
+            "planned_contract_set_id": self.planned_contract_set_id,
+            "approval_contract_set_id": self.approval_contract_set_id,
         }
 
 
@@ -242,12 +251,15 @@ class LiveCheckObservation:
     latency_ms: float | None = None
     status_check: dict[str, Any] | None = None
     coverage_check: dict[str, Any] | None = None
+    # What an approver passes on as ``contract_set_id``; None unless the contracts are valid now.
+    contract_set_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "attempted": self.attempted,
             "freshness": self.freshness,
             "contract_revision": self.contract_revision,
+            "contract_set_id": self.contract_set_id,
             "contract_status": self.contract_status,
             "requires_revalidation": self.requires_revalidation,
             "server_reason_code": self.server_reason_code,
@@ -667,6 +679,9 @@ _APPROVAL_OR_REVISION_CONFLICT_CODES: frozenset[str] = frozenset({
     "planned_contract_revision_conflict",
     "expected_contract_revision_conflict",
     "observed_contract_revision_conflict",
+    "approval_contract_set_id_conflict",
+    "planned_contract_set_id_conflict",
+    "observed_contract_set_id_conflict",
     "target_revision_conflict",
 })
 
@@ -847,6 +862,18 @@ def _build_saved_observation(
     planned_rev = _merge_pos_rev("planned_contract_revision", "planned_contract_revision_conflict")
     approval_rev = _merge_pos_rev("approval_revision", "approval_revision_conflict")
 
+    # Identities: the same rule. A malformed one is as good as missing.
+    def _merge_identity(field_name: str) -> str | None:
+        distinct = {normalize_contract_set_id(pe.get(field_name)) for _label, pe in pe_entries if pe.get(field_name)}
+        if len(distinct) > 1:
+            state_conflicts.append(f"{field_name}_conflict")
+            return None
+        return distinct.pop() if distinct else None
+
+    observed_identity = _merge_identity("observed_contract_set_id")
+    planned_identity = _merge_identity("planned_contract_set_id")
+    approval_identity = _merge_identity("approval_contract_set_id")
+
     target_vals: list[str | int] = []
     for _label, pe in pe_entries:
         if "planned_target_revision" in pe and pe.get("planned_target_revision") is not None:
@@ -963,6 +990,9 @@ def _build_saved_observation(
         planned_target_revision=planned_target_rev,
         approval_granted=approval_granted,
         approval_revision=approval_rev,
+        observed_contract_set_id=observed_identity,
+        planned_contract_set_id=planned_identity,
+        approval_contract_set_id=approval_identity,
         approval_state=approval_state,
         has_pending_write=has_pending,
         ambiguous_write=ambiguous,
@@ -981,6 +1011,7 @@ def _summarize_status_result(res: StatusCheckResult) -> dict[str, Any]:
         "registered": res.registered,
         "status": res.status,
         "revision": res.revision,
+        "contract_set_id": res.contract_set_id,
         "requires_revalidation": res.requires_revalidation,
         "complete": res.complete,
         "truncated": res.truncated,
@@ -1376,6 +1407,7 @@ def inspect_protected_status(
                 attempted=True,
                 freshness=freshness,
                 contract_revision=status_res.revision if status_res.complete and not status_res.truncated else None,
+                contract_set_id=status_res.contract_set_id,
                 contract_status=status_res.status if status_res.complete and not status_res.truncated else None,
                 requires_revalidation=(
                     status_res.requires_revalidation
@@ -1635,7 +1667,9 @@ def inspect_protected_status(
             approval_renewal_required = True
 
     # Compare saved plan & approval revisions against live revision (only when live revision is known).
+    live_id = live_obs.contract_set_id
     if live_rev is not None:
+        plan_saved = saved_obs.planned_contract_revision is not None or saved_obs.planned_contract_set_id is not None
         if saved_obs.planned_contract_revision is not None and saved_obs.planned_contract_revision != live_rev:
             plan_changed = True
             _add_blocker(
@@ -1658,12 +1692,59 @@ def inspect_protected_status(
                 )
             approval_renewal_required = True
 
+        if status_res is not None and status_res.ok and not plan_changed and (
+            plan_saved or saved_obs.approval_granted is True
+        ):
+            # Equal numbers do not mean equal contracts: a replacement starts at revision 1 again.
+            if live_id is None:
+                _add_blocker(
+                    "plan",
+                    "contract_identity_unavailable",
+                    "The NCP server does not report contract_set_id; the saved plan and approval cannot be verified.",
+                    "Upgrade NCP. Do not approve or resume by revision number alone.",
+                    "live_status",
+                )
+                if approval_renewal_required is False:
+                    approval_renewal_required = None
+            elif plan_saved and saved_obs.planned_contract_set_id is None:
+                _add_blocker(
+                    "plan",
+                    "contract_identity_missing",
+                    "The saved plan does not say which contract set it was made for.",
+                    "Create a fresh plan from current evidence and obtain approval for the current contract_set_id.",
+                    "saved_state",
+                )
+                approval_renewal_required = True
+            elif plan_saved and saved_obs.planned_contract_set_id != live_id:
+                plan_changed = True
+                _add_blocker(
+                    "plan",
+                    "replan_required",
+                    f"The task contracts were replaced or changed since the plan (revision {live_rev} may be equal). "
+                    "Fresh approval required for any new write.",
+                    "Create a fresh plan from current evidence and obtain approval for the current contract_set_id.",
+                    "saved_state",
+                )
+                approval_renewal_required = True
+
         if saved_obs.approval_granted is True and saved_obs.approval_revision != live_rev:
             _add_blocker(
                 "approval",
                 "approval_revision_stale",
                 f"Approval revision {saved_obs.approval_revision} does not match current revision {live_rev}.",
                 "Obtain fresh human approval bound to the current contract revision before any new write.",
+                "saved_state",
+            )
+            approval_renewal_required = True
+        elif saved_obs.approval_granted is True and live_id is not None and saved_obs.approval_contract_set_id != live_id:
+            missing = saved_obs.approval_contract_set_id is None
+            _add_blocker(
+                "approval",
+                "contract_identity_missing" if missing else "approval_identity_stale",
+                "The saved approval does not say which contract set it was given for."
+                if missing
+                else "The approval was given for another contract set, also if the revision is equal.",
+                "Obtain fresh human approval bound to the current contract_set_id before any new write.",
                 "saved_state",
             )
             approval_renewal_required = True
@@ -1917,6 +1998,8 @@ def format_protected_status_text(report: ProtectedStatusReport) -> str:
     if report.live is not None:
         if report.live.freshness == "live" and report.live.contract_revision is not None:
             evidence_parts.append(f"Current revision {report.live.contract_revision}")
+            if report.live.contract_set_id is not None:
+                evidence_parts.append(f"Current contract_set_id {report.live.contract_set_id}")
         elif report.live.freshness in ("unavailable", "partial"):
             code = report.live.server_reason_code or "unavailable"
             evidence_parts.append(f"Live check {report.live.freshness} ({code})")

@@ -51,6 +51,41 @@ Cursors are opaque strings bound to `(workspace_id, project_id, principal_name, 
 | `REVIEW` | Missing provenance, changed plan, expired/stale approval, scope mismatch, unavailable evidence, or incomplete graph. Pause for evidence, fresh plan, or human approval. |
 | `RECONCILE` | Unresolved write takes precedence. Inspect the target with the original key before any retry. Never replay a committed effect as a pure step. |
 
+### Current inputs
+
+Input revisions that were saved with a task (`live_input_revisions`,
+`input_revisions`, node provenance) say what was true then. They tell which inputs
+a step needs, never what they are now. Current values come only from a reader that
+the host passes in:
+
+```python
+Engine(policy_pack_path="policy-pack", live_inputs_fn=lambda task: {"partition_count": 500})
+```
+
+It has to read the source as a principal that may, and raise or return `None` if it
+cannot. It is called at a boundary that plans, and again right before each step that
+needs inputs or builds on a step that did.
+
+| Read now | Result |
+| --- | --- |
+| Same as the step used | `REUSE` |
+| Another value | `RERUN` of the step and what depends on it |
+| Not read: no reader, an error, a missing key, or NCP refused the caller | `REVIEW` (`input_revisions_unavailable`), nothing runs |
+| Changed after an earlier step used it | The next step pauses (`upstream_input_revision_changed`), and the next run reruns the earlier one |
+
+**The CLI and the service have no reader**, as Sarathi does not know the source of
+your inputs. With `SARATHI_PHASE6_INTERVENTION` on, restored steps with recorded
+inputs therefore wait for review there. Steps without recorded inputs are not affected.
+
+Each process also plans once for a graph with completed steps, without waiting for a
+change event: a process that stopped after it saved the feed cursor and before it
+applied the plan would otherwise never look at that change again. It alerts only about
+decisions that the last saved report did not have.
+
+A step approval (`protected_state.node_approvals`) needs the `contract_set_id` it was
+given for, next to `valid` and `revision`:
+`{"D": {"valid": true, "revision": 1, "contract_set_id": "cset_…"}}`.
+
 ## Operational metrics
 
 - Subscriber (`AtomicSubscriberStore` state): `events_received`, `events_deduplicated`, `rechecks_scheduled`, `rechecks_completed`, `rechecks_confirmed_stale`, `advisories_received`, `resyncs_performed`, `errors`, `latency_sample_count`, `p50_event_to_decision_ms`, `p95_event_to_decision_ms`.

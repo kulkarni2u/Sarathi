@@ -685,9 +685,15 @@ class TaskGraphExecutor:
         if task_id or self._isolation_task_id(effective_harness, graph):
             scope.setdefault("task_id", str(task_id or self._isolation_task_id(effective_harness, graph)))
 
+        verified = pr.get("verified_input_revisions")  # set by _dispatch_node, never by a provider
         input_revisions = pr_artifacts.get("input_revisions")
         if not isinstance(input_revisions, dict):
             input_revisions = node_cfg.get("input_revisions")
+            if verified:
+                input_revisions = {**(input_revisions if isinstance(input_revisions, dict) else {}), **verified}
+        elif verified:
+            # What the step says it used wins; what was verified before the dispatch fills in the rest.
+            input_revisions = {**verified, **input_revisions}
 
         provenance = build_node_provenance(
             node=node,
@@ -719,6 +725,8 @@ class TaskGraphExecutor:
                 if "approval_revision" in pr_artifacts
                 else node_cfg.get("approval_revision")
             ),
+            # From the plan only: a step must not name the contracts that its own approval is for.
+            approval_contract_set_id=(node_cfg or {}).get("approval_contract_set_id"),
             graph_revision=int(graph.get("graph_revision", 0) or 0),
         )
         for target in graph.get("nodes", []):
@@ -1294,7 +1302,25 @@ class TaskGraphExecutor:
                         "reason_code": reason_code,
                     },
                 }
+            verified = runtime.verified_inputs_for(str(node.get("id") or ""))
+            if verified:
+                # The step works from what was read just now, not from what was saved with the plan, and
+                # its provenance says so.
+                raw_cfg = node.get("pattern_config")
+                cfg: dict[str, Any] = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+                saved = cfg.get("input_revisions")
+                cfg["input_revisions"] = {**(saved if isinstance(saved, dict) else {}), **verified}
+                result = self._dispatch_checked_node(
+                    {**node, "pattern_config": cfg}, graph=graph, harness_config=harness_config
+                )
+                return {**result, "verified_input_revisions": verified}
 
+        return self._dispatch_checked_node(node, graph=graph, harness_config=harness_config)
+
+    def _dispatch_checked_node(
+        self, node: dict, *, graph: dict | None = None, harness_config: Any = None
+    ) -> dict:
+        """Compile the context of one node and dispatch it. Call through :meth:`_dispatch_node`."""
         workspace_dir = node.get("_sarathi_workspace_dir")
         node_for_context = dict(node)
         node_for_context.pop("_sarathi_workspace_dir", None)

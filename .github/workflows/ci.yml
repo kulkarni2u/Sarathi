@@ -44,7 +44,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: kulkarni2u/neural-context-protocol
-          ref: 1bd19070900f16f0415320a44b5ed4cef0850f73
+          # Head of NCP PR #95. Move both pins to its merge commit once that is merged.
+          ref: 3c186a796b52ca1e8eacdddf5c9f152e2f0db1d4
           path: .ncp-fixtures
           sparse-checkout: |
             tests/fixtures/knowledge_changes_v1
@@ -58,7 +59,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@1bd19070900f16f0415320a44b5ed4cef0850f73"
+          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@3c186a796b52ca1e8eacdddf5c9f152e2f0db1d4"
           python -m pip install -e ".[tui]"
           python -c "import ncp.consistency, ncp.integration.service"
           python -m pip install pytest
@@ -80,6 +81,22 @@ jobs:
           test = "test_joint_restored_sidecar_pauses_until_a_reviewer_reopens_it"
           wanted = {f"{test}[{store}-{how}]" for store in ("sqlite", "pgvector")
                     for how in ("copied_by_hand", "with_restore")}
+          passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
+                    if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}
+          for name in sorted(wanted):
+              print("passed " if name in passed else "MISSING", name)
+          sys.exit(bool(wanted - passed))
+          EOF
+
+      - name: Require the replaced-contract cases to have run on both stores
+        run: |
+          python - <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          tests = ("test_approval_expires_when_a_new_contract_reuses_the_same_revision",
+                   "test_replaced_contract_needs_a_new_approval_which_then_happens_exactly_once")
+          wanted = {f"{test}[{store}]" for test in tests for store in ("sqlite", "pgvector")}
           passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
                     if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}
           for name in sorted(wanted):

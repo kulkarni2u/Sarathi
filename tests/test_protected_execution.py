@@ -43,6 +43,11 @@ from src.storage import Storage, connect, run_migrations
 
 # ── Fake CAS + idempotent target ─────────────────────────────────────────────
 
+def _identity(revision: Any) -> str:
+    """The opaque ``contract_set_id`` that the fake NCP servers here give for a contract revision."""
+    return f"cset_fake-{revision}"
+
+
 class _FakeTarget:
     """Fake target supporting compare-and-set and durable idempotency keys."""
 
@@ -408,6 +413,10 @@ capabilities = ["verify"]
         cons = self._open(self.agent_scope)
         return cons.register(task_id, [Assumption(key, source_id)], time.time() + expiry_offset)
 
+    def contract_set_id(self, task_id: str) -> str | None:
+        """What the agent's status report says the task's contracts are. Changes nothing."""
+        return self.read_guard().validate(task_id, record=False).contract_set_id
+
     def quarantine(self, chunk_id: str, evidence_id: str, reason: str) -> None:
         cons = self._open(self.reviewer_scope)
         st = cons.item_status(chunk_id)
@@ -448,6 +457,7 @@ def test_phase4_shared_end_to_end_scenario(tmp_path, monkeypatch, caplog, ncp_ba
         task_id = "task-scale-kafka-001"
         fx.seed_evidence("ev_250", 250, marker=fx.held_marker)
         contract_v1 = fx.register_contract(task_id, "ev_250")
+        identity_v1 = fx.contract_set_id(task_id)
 
         policy_dir = tmp_path / "policy-pack"
         _write_protected_policy(policy_dir, endpoint=fx.endpoint, expected_revision=contract_v1.revision)
@@ -464,7 +474,9 @@ def test_phase4_shared_end_to_end_scenario(tmp_path, monkeypatch, caplog, ncp_ba
         state.approval_granted = True
         state.approved_by = "reviewer"
         state.approval_revision = contract_v1.revision
+        state.approval_contract_set_id = identity_v1
         state.planned_contract_revision = contract_v1.revision
+        state.planned_contract_set_id = identity_v1
         w1 = gate.execute_protected_write(
             policy, state, task_id,
             target_supports_cas=target.supports_cas,
@@ -487,7 +499,9 @@ def test_phase4_shared_end_to_end_scenario(tmp_path, monkeypatch, caplog, ncp_ba
         state2.approval_granted = True
         state2.approved_by = "reviewer"
         state2.approval_revision = contract_v1.revision
+        state2.approval_contract_set_id = identity_v1
         state2.planned_contract_revision = contract_v1.revision
+        state2.planned_contract_set_id = identity_v1
 
         def _worker():
             # Piece 1 succeeded before change
@@ -619,6 +633,7 @@ def test_phase4_shared_end_to_end_scenario(tmp_path, monkeypatch, caplog, ncp_ba
         cons_rev.transition("ev_500", st_500.revision, "Superseded by reviewer verification", "ev_500_resolved", to="retired")
         fx.seed_evidence("ev_500_fresh", 500, marker="fresh-500-plan", written_by="metrics-collector-v2")
         contract_v2 = fx.register_contract(task_v2, "ev_500_fresh")
+        identity_v2 = fx.contract_set_id(task_v2)
         _write_protected_policy(policy_dir, endpoint=fx.endpoint, expected_revision=contract_v2.revision)
         policy_v2 = ProtectedExecutionPolicy.from_section(compile_policy_pack(str(policy_dir)).get("protected_execution"))
 
@@ -626,9 +641,11 @@ def test_phase4_shared_end_to_end_scenario(tmp_path, monkeypatch, caplog, ncp_ba
         state2.task_id = task_v2
         state2.expected_contract_revision = contract_v2.revision
         state2.planned_contract_revision = contract_v2.revision
+        state2.planned_contract_set_id = identity_v2
         state2.approval_granted = True
         state2.approved_by = "reviewer"
         state2.approval_revision = contract_v2.revision
+        state2.approval_contract_set_id = identity_v2
         shared_idem_key = "idem-plan-500"
         state2.pending_write_idempotency_key = shared_idem_key
 
@@ -778,7 +795,7 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
     valid_status = {
         "available": True, "pipeline_id": "demo-kafka", "complete": True, "truncated": False,
         "requires_revalidation": False,
-        "task": {"task_id": "t1", "status": "VALID", "registered": True, "revision": 2, "requires_revalidation": False},
+        "task": {"task_id": "t1", "status": "VALID", "registered": True, "revision": 2, "contract_set_id": _identity(2), "requires_revalidation": False},
     }
     valid_cov = {
         "available": True, "pipeline_id": "demo-kafka", "complete": True, "truncated": False, "assessed": True,
@@ -818,7 +835,9 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
     state.approval_granted = True
     state.approved_by = "rev"
     state.approval_revision = 2
+    state.approval_contract_set_id = _identity(2)
     state.planned_contract_revision = 2
+    state.planned_contract_set_id = _identity(2)
 
     def _persist(s: ProtectedTaskState) -> None:
         events.append(("persist", s.pending_write_idempotency_key, s.ambiguous_write))
@@ -841,7 +860,9 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
     s_mm.approval_granted = True
     s_mm.approved_by = "rev"
     s_mm.approval_revision = 1
+    s_mm.approval_contract_set_id = _identity(1)
     s_mm.planned_contract_revision = 2
+    s_mm.planned_contract_set_id = _identity(2)
     v_mm = gate.evaluate_before_write(
         policy, s_mm, "t1",
         target_supports_cas=True, planned_target_revision=1, idempotency_key="idem-mm",
@@ -855,7 +876,9 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
     s_rp.approval_granted = True
     s_rp.approved_by = "rev"
     s_rp.approval_revision = 2
+    s_rp.approval_contract_set_id = _identity(2)
     s_rp.planned_contract_revision = 1
+    s_rp.planned_contract_set_id = _identity(1)
     v_rp = gate.evaluate_before_write(
         policy, s_rp, "t1",
         target_supports_cas=True, planned_target_revision=1, idempotency_key="idem-rp",
@@ -868,7 +891,9 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
     s_st.approval_granted = True
     s_st.approved_by = "rev"
     s_st.approval_revision = 1
+    s_st.approval_contract_set_id = _identity(1)
     s_st.planned_contract_revision = 2
+    s_st.planned_contract_set_id = _identity(2)
     v_st = gate.evaluate_before_write(
         policy, s_st, "t1",
         target_supports_cas=True, planned_target_revision=1, idempotency_key="idem-st",
@@ -884,7 +909,9 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
     s_rec.approval_granted = True
     s_rec.approved_by = "rev"
     s_rec.approval_revision = 2
+    s_rec.approval_contract_set_id = _identity(2)
     s_rec.planned_contract_revision = 2
+    s_rec.planned_contract_set_id = _identity(2)
     s_rec.pending_write_idempotency_key = "idem-rec"
     s_rec.ambiguous_write = True
     out_exc = gate.execute_protected_write(
@@ -903,7 +930,9 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
     s_cf.approval_granted = True
     s_cf.approved_by = "rev"
     s_cf.approval_revision = 2
+    s_cf.approval_contract_set_id = _identity(2)
     s_cf.planned_contract_revision = 2
+    s_cf.planned_contract_set_id = _identity(2)
     out_cf = gate.execute_protected_write(
         policy, s_cf, "t1",
         target_supports_cas=True, expected_target_revision=1, idempotency_key="idem-cf",
@@ -923,7 +952,9 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
     s_ap.approval_granted = True
     s_ap.approved_by = "rev"
     s_ap.approval_revision = 2
+    s_ap.approval_contract_set_id = _identity(2)
     s_ap.planned_contract_revision = 2
+    s_ap.planned_contract_set_id = _identity(2)
     s_ap.pending_write_idempotency_key = "idem-ap"
     s_ap.ambiguous_write = True
     out_ap = gate.execute_protected_write(
@@ -943,7 +974,9 @@ def test_gate_write_persists_before_write_checks_revisions_and_clears_approval()
     s_inc.approval_granted = True
     s_inc.approved_by = "rev"
     s_inc.approval_revision = 2
+    s_inc.approval_contract_set_id = _identity(2)
     s_inc.planned_contract_revision = 2
+    s_inc.planned_contract_set_id = _identity(2)
     s_inc.pending_write_idempotency_key = "idem-inc"
     s_inc.ambiguous_write = True
     out_inc = gate.execute_protected_write(
@@ -1001,7 +1034,17 @@ def test_engine_record_protected_approval_refuses_ambiguous_and_wrong_revision(t
     with pytest.raises(ValueError, match="does not match"):
         engine.record_protected_approval(task, approved_by="reviewer", contract_revision=2, approve=True)
 
-    ok = engine.record_protected_approval(task, approved_by="reviewer", contract_revision=3, approve=True)
+    # A number does not say which contract was reviewed, and text is not an identity.
+    for unusable in (None, "", "not an identity", 3, "cset_" + "x" * 300):
+        with pytest.raises(ValueError, match="contract_set_id is required"):
+            engine.record_protected_approval(
+                task, approved_by="reviewer", contract_revision=3, contract_set_id=unusable, approve=True)
+        assert not task.protected_state.get("approval_granted")
+
+    ok = engine.record_protected_approval(
+        task, approved_by="reviewer", contract_revision=3, contract_set_id=_identity(3), approve=True)
+    assert ok.protected_state["approval_contract_set_id"] == _identity(3)
+    assert ok.protected_state["planned_contract_set_id"] == _identity(3)
     assert ok.protected_state["approval_granted"] is True
     assert ok.protected_state["approval_revision"] == 3
 
@@ -1197,7 +1240,7 @@ def test_full_engine_apply_approval_routes_protected_pause(tmp_path, monkeypatch
         # Valid contract_revision approves and requeues
         updated = _apply_approval_in_child(
             storage, reserved,
-            {"approved": True, "approved_by": "rev", "contract_revision": 2},
+            {"approved": True, "approved_by": "rev", "contract_revision": 2, "contract_set_id": _identity(2)},
             reservation=res_tok,
         )
         assert updated["status"] == "queued"
@@ -1221,7 +1264,9 @@ def test_engine_persistence_restart_roundtrip_with_lost_ack_reconciliation(tmp_p
     s1.approval_granted = True
     s1.approved_by = "reviewer"
     s1.approval_revision = 1
+    s1.approval_contract_set_id = _identity(1)
     s1.planned_contract_revision = 1
+    s1.planned_contract_set_id = _identity(1)
     target = _FakeTarget(initial_revision=1)
     target.drop_next_ack = True
 
@@ -1237,7 +1282,7 @@ def test_engine_persistence_restart_roundtrip_with_lost_ack_reconciliation(tmp_p
             })()
         payload = (
             {"available": True, "pipeline_id": "demo-kafka", "complete": True, "truncated": False, "requires_revalidation": False,
-             "task": {"task_id": "restart-1", "status": "VALID", "registered": True, "revision": 1, "requires_revalidation": False}}
+             "task": {"task_id": "restart-1", "status": "VALID", "registered": True, "revision": 1, "contract_set_id": _identity(1), "requires_revalidation": False}}
             if json["params"]["name"] == "ncp_knowledge_status"
             else {"available": True, "pipeline_id": "demo-kafka", "complete": True, "truncated": False, "assessed": True,
                   "counts": {"verified": 1, "contested": 0, "stale": 0, "unverified": 0, "missing": 0, "unknown": 0},
@@ -1405,7 +1450,7 @@ def _mock_valid_client(revision: dict[str, int]) -> NCPKnowledgeClient:
             {
                 "available": True, "pipeline_id": "demo-kafka", "complete": True, "truncated": False,
                 "requires_revalidation": False,
-                "task": {"task_id": task_id, "status": "VALID", "registered": True, "revision": rev, "requires_revalidation": False},
+                "task": {"task_id": task_id, "status": "VALID", "registered": True, "revision": rev, "contract_set_id": _identity(rev), "requires_revalidation": False},
             }
             if name == "ncp_knowledge_status"
             else {
@@ -1515,7 +1560,9 @@ def test_revision_change_after_dispatch_prevents_write(tmp_path):
     state.approval_granted = True
     state.approved_by = "reviewer"
     state.approval_revision = 1
+    state.approval_contract_set_id = _identity(1)
     state.planned_contract_revision = 1
+    state.planned_contract_set_id = _identity(1)
 
     # Dispatch check passes at revision 1
     assert gate.evaluate_before_dispatch(policy, state, "t-rev-move").allowed is True
@@ -1544,7 +1591,9 @@ def test_execute_protected_write_requires_persistence():
     state.approval_granted = True
     state.approved_by = "rev"
     state.approval_revision = 1
+    state.approval_contract_set_id = _identity(1)
     state.planned_contract_revision = 1
+    state.planned_contract_set_id = _identity(1)
     target = _FakeTarget(initial_revision=1)
     out = gate.execute_protected_write(
         policy, state, "t-nopersist",
@@ -1572,7 +1621,9 @@ def test_crash_exit_during_write_B_reconciles_before_retry_with_no_second_write(
     state1.approval_granted = True
     state1.approved_by = "rev"
     state1.approval_revision = 1
+    state1.approval_contract_set_id = _identity(1)
     state1.planned_contract_revision = 1
+    state1.planned_contract_set_id = _identity(1)
 
     def _persist(s: ProtectedTaskState) -> None:
         persisted["snapshot"] = s.to_dict()
@@ -1639,7 +1690,9 @@ def test_replay_completed_A_does_not_clear_unresolved_B(tmp_path):
     state.approval_granted = True
     state.approved_by = "rev"
     state.approval_revision = 1
+    state.approval_contract_set_id = _identity(1)
     state.planned_contract_revision = 1
+    state.planned_contract_set_id = _identity(1)
     claim_store.acquire("demo-kafka", "t-ab", "B", owner_id="w1", expected_target_revision=1)
 
     target = _FakeTarget(initial_revision=1)
@@ -1689,7 +1742,9 @@ def test_two_independent_workers_racing_same_operation_produce_one_effect_includ
     base_state.approval_granted = True
     base_state.approved_by = "rev"
     base_state.approval_revision = 1
+    base_state.approval_contract_set_id = _identity(1)
     base_state.planned_contract_revision = 1
+    base_state.planned_contract_set_id = _identity(1)
     snapshot = base_state.to_dict()
 
     # Two separate races: opening a claims database that does not exist yet, then the write.
@@ -1774,7 +1829,9 @@ def test_reconcile_absent_does_not_clear_another_live_owners_claim(tmp_path):
     state.approval_granted = True
     state.approved_by = "rev"
     state.approval_revision = 1
+    state.approval_contract_set_id = _identity(1)
     state.planned_contract_revision = 1
+    state.planned_contract_set_id = _identity(1)
     target = _FakeTarget(initial_revision=1)
 
     # Worker 2 sees applied=False while worker-1 still holds the live claim -> MUST stay paused & in_flight!
@@ -1819,7 +1876,9 @@ def test_self_declared_controlled_writer_cannot_retain_read_write_or_full_permis
     state.approval_granted = True
     state.approved_by = "reviewer"
     state.approval_revision = 1
+    state.approval_contract_set_id = _identity(1)
     state.planned_contract_revision = 1
+    state.planned_contract_set_id = _identity(1)
     engine._install_protected_dispatch_guard(task, policy, state)
     try:
         for flag in ("controlled_writer", "protected_write"):
@@ -1898,7 +1957,9 @@ def test_delayed_reconciliation_cannot_overwrite_committed_claim(tmp_path):
     state.approval_granted = True
     state.approved_by = "rev"
     state.approval_revision = 1
+    state.approval_contract_set_id = _identity(1)
     state.planned_contract_revision = 1
+    state.planned_contract_set_id = _identity(1)
     target = _FakeTarget(initial_revision=1)
     target.write(1, "op-2", payload={"x": 1})
 
@@ -1948,6 +2009,7 @@ class _Joint:
         self.states: list[ProtectedTaskState] = []
         self.set_partitions(250)
         self.contract = fx.register_contract(self.TASK, "ev_250")
+        self.identities: dict[str, str] = {self.TASK: fx.contract_set_id(self.TASK)}
 
     def set_partitions(self, count: int) -> None:
         """What ``ev_250`` says now. Not in the ``proven`` zone, which NCP leaves out of a prepared context."""
@@ -1962,15 +2024,28 @@ class _Joint:
         })
 
     def approved(self, policy: ProtectedExecutionPolicy, task_id: str | None = None) -> ProtectedTaskState:
-        state = build_initial_state(policy, task_id or self.TASK)
+        """A plan, and its approval by a reviewer who read the status of the task first.
+
+        The approval goes through the supported flow and is for the contracts the gate sees now. If
+        the gate sees none that are valid, it is one from before that: for the last ones it did see.
+        """
+        task_id = task_id or self.TASK
+        seen = self.worker().evaluate_before_dispatch(policy, build_initial_state(policy, task_id), task_id)
+        if seen.allowed:
+            assert seen.observed_contract_set_id is not None
+            self.identities[task_id] = seen.observed_contract_set_id
+        state = build_initial_state(policy, task_id)
         self._approve(state, policy.expected_contract_revision)
         self.states.append(state)
         return state
 
-    @staticmethod
-    def _approve(state: ProtectedTaskState, revision: int | None) -> None:
-        state.expected_contract_revision = state.planned_contract_revision = state.approval_revision = revision
-        state.approval_granted, state.approved_by = True, "reviewer"
+    def _approve(self, state: ProtectedTaskState, revision: int | None) -> None:
+        assert revision is not None and state.task_id is not None
+        state.expected_contract_revision = revision
+        state.record_approval(
+            approved_by="reviewer", contract_revision=revision,
+            contract_set_id=self.identities.get(state.task_id, "cset_never-registered"),
+        )
 
     def worker(self, endpoint: str | None = None) -> ProtectedExecutionGate:
         """A gate that shares nothing with other workers except the claims file and the server."""

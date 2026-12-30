@@ -85,6 +85,7 @@ def build_node_provenance(
     approval_required: bool | None = None,
     approval_valid: bool | None = None,
     approval_revision: int | None = None,
+    approval_contract_set_id: str | None = None,
     graph_revision: int = 0,
 ) -> dict[str, Any]:
     """Build the provenance snapshot stored on a completed graph node."""
@@ -136,6 +137,9 @@ def build_node_provenance(
             approval_revision
             if isinstance(approval_revision, int) and not isinstance(approval_revision, bool)
             else None
+        ),
+        "approval_contract_set_id": (
+            approval_contract_set_id if isinstance(approval_contract_set_id, str) else None
         ),
         "graph_revision": int(graph_revision),
         "recorded_at": _utc_now_iso(),
@@ -313,6 +317,35 @@ def _evaluate_inputs(
     return sorted(changed), sorted(unverifiable)
 
 
+def approval_refusal(
+    *,
+    approval_revision: Any,
+    approval_contract_set_id: Any,
+    live_contract_revision: int | None,
+    live_contract_set_id: str | None,
+) -> str | None:
+    """Why a recorded node approval is not for the contracts that are valid now, or None.
+
+    Without a live revision there is no contract to compare with (offline planning). With one, the
+    opaque ``contract_set_id`` has to match as well: a contract that replaces another starts at
+    revision 1 again, so the same number can belong to another contract.
+    """
+    if live_contract_revision is None and live_contract_set_id is None:
+        return None
+    if live_contract_revision is not None:
+        if isinstance(approval_revision, bool) or not isinstance(approval_revision, int) or approval_revision < 1:
+            return "approval_revision_missing"
+        if approval_revision != live_contract_revision:
+            return "approval_revision_stale"
+    if live_contract_set_id is None:
+        return "contract_identity_unavailable"
+    if not isinstance(approval_contract_set_id, str) or not approval_contract_set_id:
+        return "contract_identity_missing"
+    if approval_contract_set_id != live_contract_set_id:
+        return "approval_identity_stale"
+    return None
+
+
 def plan_selective_resume(
     graph: Mapping[str, Any],
     *,
@@ -320,6 +353,7 @@ def plan_selective_resume(
     live_policy_version: str | None = None,
     live_scope: Mapping[str, str] | None = None,
     live_contract_revision: int | None = None,
+    live_contract_set_id: str | None = None,
     evidence_status_by_node: Mapping[str, str | bool | None] | None = None,
     approval_status_by_node: Mapping[str, Mapping[str, Any] | bool | None] | None = None,
     claim_status_by_node: Mapping[str, str] | None = None,
@@ -327,7 +361,11 @@ def plan_selective_resume(
     current_output_fingerprints: Mapping[str, str] | None = None,
     current_graph_revision: int | None = None,
 ) -> ResumePlan:
-    """Compute a deterministic selective resume plan in dependency order."""
+    """Compute a deterministic selective resume plan in dependency order.
+
+    ``live_input_revisions`` must come from a read made now. Values restored with the task are what
+    was true when it was saved; pass ``None`` if nothing newer could be read.
+    """
     started = time.monotonic()
     graph_rev = (
         int(current_graph_revision)
@@ -438,18 +476,28 @@ def plan_selective_resume(
         approval_info = (approval_status_by_node or {}).get(nid)
         approval_valid: bool | None = None
         approval_rev: int | None = None
+        approval_identity: Any = None
         if isinstance(approval_info, bool):
             approval_valid = approval_info
         elif isinstance(approval_info, Mapping):
             raw_valid = approval_info.get("valid")
             approval_valid = raw_valid if isinstance(raw_valid, bool) else None
+            approval_identity = approval_info.get("contract_set_id")
             raw_rev = approval_info.get("revision")
             approval_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
         elif prov_map is not None:
             raw_valid = prov_map.get("approval_valid")
             approval_valid = raw_valid if isinstance(raw_valid, bool) else None
+            approval_identity = prov_map.get("approval_contract_set_id")
             raw_rev = prov_map.get("approval_revision")
             approval_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
+
+        refusal = approval_refusal(
+            approval_revision=approval_rev,
+            approval_contract_set_id=approval_identity,
+            live_contract_revision=live_contract_revision,
+            live_contract_set_id=live_contract_set_id,
+        )
 
         # 3. Non-completed nodes: a committed claim/effect MUST NEVER enter RERUN (e.g. crash before completion).
         if status != "completed":
@@ -461,26 +509,13 @@ def plan_selective_resume(
                 )
                 continue
             if approval_required:
-                rev_missing = live_contract_revision is not None and (
-                    isinstance(approval_rev, bool) or not isinstance(approval_rev, int) or approval_rev < 1
-                )
-                rev_stale = (
-                    live_contract_revision is not None
-                    and not rev_missing
-                    and approval_rev != live_contract_revision
-                )
                 if (
                     approval_valid is not True
-                    or rev_missing
-                    or rev_stale
+                    or refusal is not None
                     or upstream_rerun_ids
                     or upstream_needs_review
                 ):
-                    reason = (
-                        "approval_revision_stale"
-                        if rev_stale
-                        else ("approval_revision_missing" if rev_missing else "approval_required")
-                    )
+                    reason = refusal or "approval_required"
                     _record(
                         "REVIEW",
                         reason,
@@ -576,18 +611,9 @@ def plan_selective_resume(
 
         # 9. Approval check for approval-gated steps.
         if approval_required:
-            rev_missing = live_contract_revision is not None and (
-                isinstance(approval_rev, bool) or not isinstance(approval_rev, int) or approval_rev < 1
-            )
-            rev_stale = (
-                live_contract_revision is not None
-                and not rev_missing
-                and approval_rev != live_contract_revision
-            )
             if (
                 approval_valid is not True
-                or rev_missing
-                or rev_stale
+                or refusal is not None
                 or changed_inputs
                 or unverifiable_inputs
                 or policy_changed
@@ -595,27 +621,19 @@ def plan_selective_resume(
                 or upstream_needs_review
                 or evidence_invalid
             ):
-                reason = (
-                    "approval_revision_stale"
-                    if rev_stale
+                reason = refusal or (
+                    "approval_expired"
+                    if approval_valid is False
                     else (
-                        "approval_revision_missing"
-                        if rev_missing
-                        else (
-                            "approval_expired"
-                            if approval_valid is False
-                            else (
-                                "input_revisions_unavailable"
-                                if unverifiable_inputs and approval_valid is True
-                                else "approval_required"
-                            )
-                        )
+                        "input_revisions_unavailable"
+                        if unverifiable_inputs and approval_valid is True
+                        else "approval_required"
                     )
                 )
                 _record(
                     "REVIEW",
                     reason,
-                    "Approval-gated step requires fresh revision-bound human approval before proceeding.",
+                    "Approval-gated step requires fresh human approval bound to the current contracts before proceeding.",
                 )
                 continue
 

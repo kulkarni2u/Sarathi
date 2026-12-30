@@ -66,6 +66,7 @@ _REQUIRED_COVERAGE_COUNTS: tuple[str, ...] = (
     "unknown",
 )
 _SAFE_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_CONTRACT_SET_ID = re.compile(r"[A-Za-z0-9_.:-]{8,200}")
 
 
 def _sanitize_code(raw: Any, fallback: str) -> str:
@@ -138,6 +139,9 @@ class StatusCheckResult:
     authorizes_write: Literal[False] = False
     duration_ms: float = 0.0
     next_step: str = ""
+    # Opaque name of every active contract and its revision (NCP ``contract_set_id``). ``revision`` alone
+    # does not identify a contract: a replacement starts at 1 again. None from an older server.
+    contract_set_id: str | None = None
 
     def sanitized_summary(self) -> dict[str, Any]:
         """Return safe diagnostic fields without raw evidence or secrets."""
@@ -149,6 +153,7 @@ class StatusCheckResult:
             "registered": self.registered,
             "status": self.status,
             "revision": self.revision,
+            "contract_set_id": self.contract_set_id,
             "requires_revalidation": self.requires_revalidation,
             "complete": self.complete,
             "truncated": self.truncated,
@@ -880,6 +885,15 @@ def _verify_tool_schema(tool_entry: Mapping[str, Any], required_props: set[str])
         )
 
 
+def normalize_contract_set_id(value: Any) -> str | None:
+    """Return ``value`` if it can be an opaque contract-set identity, else None (treated as missing).
+
+    Only ever compared for equality. Anything else than a short token is refused, so that a server
+    cannot put text into saved state, reports or logs.
+    """
+    return value if isinstance(value, str) and _CONTRACT_SET_ID.fullmatch(value) else None
+
+
 def _evaluate_status_payload(
     payload: Mapping[str, Any],
     *,
@@ -981,6 +995,7 @@ def _evaluate_status_payload(
     task_status = raw_status if isinstance(raw_status, str) and raw_status in ("VALID", "STALE", "UNKNOWN", "EXPIRED") else None
     raw_rev = task_obj.get("revision")
     revision = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
+    contract_set_id = normalize_contract_set_id(task_obj.get("contract_set_id"))
     warning_codes = _extract_warning_codes(task_obj.get("warnings"))
     top_reval = payload.get("requires_revalidation")
     task_reval = task_obj.get("requires_revalidation")
@@ -1037,6 +1052,7 @@ def _evaluate_status_payload(
             registered=True,
             status=task_status,
             revision=revision,
+            contract_set_id=contract_set_id,
             requires_revalidation=False,
             complete=True,
             truncated=False,
@@ -1058,6 +1074,7 @@ def _evaluate_status_payload(
         registered=True,
         status=task_status,
         revision=revision,
+        contract_set_id=contract_set_id,
         requires_revalidation=False,
         complete=True,
         truncated=False,

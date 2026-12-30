@@ -24,7 +24,7 @@ from src.protected_execution import (
     ProtectedExecutionPolicy,
     build_initial_state,
 )
-from tests.test_protected_execution import _FakeTarget, _mock_valid_client
+from tests.test_protected_execution import _FakeTarget, _identity, _mock_valid_client
 
 _COLD_START = Path(__file__).resolve().parents[1] / "scripts" / "claim_store_cold_start.py"
 
@@ -136,7 +136,9 @@ def _approved_write_setup(task_id: str):
     state.approval_granted = True
     state.approved_by = "rev"
     state.approval_revision = 1
+    state.approval_contract_set_id = _identity(1)
     state.planned_contract_revision = 1
+    state.planned_contract_set_id = _identity(1)
     return policy, state
 
 

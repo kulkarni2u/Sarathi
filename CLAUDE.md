@@ -98,3 +98,4 @@ Integration with Neural Context Protocol for cross-session context and memory. `
 - **Harness first**: Any new phase or dispatch path must compile a `HarnessConfig` before running.
 - **Measured quality**: Quality gates check stored harness outcomes, not inline assertions.
 - **Policy-driven recovery**: Failure classification and retry guidance come from policy, not hardcoded conditionals in `src/runtime/recovery.py`.
+- **Approvals name their contracts**: a protected plan and its approval are bound to NCP's opaque `contract_set_id`, never to a revision number alone. Inputs saved with a task are history; only a read made now (`Engine(live_inputs_fn=...)`) says what they are.

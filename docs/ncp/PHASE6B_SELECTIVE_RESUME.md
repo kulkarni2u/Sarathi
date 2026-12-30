@@ -71,7 +71,14 @@ needs inputs or builds on a step that did.
 | Same as the step used | `REUSE` |
 | Another value | `RERUN` of the step and what depends on it |
 | Not read: no reader, an error, a missing key, or NCP refused the caller | `REVIEW` (`input_revisions_unavailable`), nothing runs |
+| Any value, but the completed step did not record what it used for an input that it declares, or recorded no usable revision | `REVIEW` (`input_provenance_incomplete`), and what depends on it waits too |
 | Changed after an earlier step used it | The next step pauses (`upstream_input_revision_changed`), and the next run reruns the earlier one |
+
+The value that a step declares in `pattern_config.input_revisions` is what the plan
+expected. It never stands in for a missing record. A step that reports only some of its
+inputs gets the others from the read right before its dispatch; without that read the gap
+stays, and the step is reviewed on resume. An input that is neither declared nor recorded
+cannot be noticed: declare every input of a step.
 
 **The CLI and the service have no reader**, as Sarathi does not know the source of
 your inputs. With `SARATHI_PHASE6_INTERVENTION` on, restored steps with recorded

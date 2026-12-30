@@ -70,6 +70,29 @@ def fingerprint_value(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def is_input_revision(value: Any) -> bool:
+    """Whether a value says which revision of an input was used: a number or text that is not blank."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def unrecorded_inputs(node: Mapping[str, Any]) -> list[str]:
+    """The inputs of a completed node for which its provenance does not say what it used.
+
+    These are the ones that its ``pattern_config`` declares and the provenance omits, and the ones
+    that the provenance names without a usable revision. The declared value is what the plan expected.
+    It is no proof of what the step used, so it never fills the gap.
+    """
+    sources = []
+    for name in ("pattern_config", "execution_provenance"):
+        source = node.get(name)
+        saved = source.get("input_revisions") if isinstance(source, Mapping) else None
+        sources.append({str(k): v for k, v in saved.items()} if isinstance(saved, Mapping) else {})
+    declared, recorded = sources
+    return sorted(key for key in {*declared, *recorded} if not is_input_revision(recorded.get(key)))
+
+
 def build_node_provenance(
     *,
     node: Mapping[str, Any],
@@ -108,11 +131,10 @@ def build_node_provenance(
         approval_required if approval_required is not None else node_meta.get("approval_required", False)
     )
     raw_inputs = input_revisions if input_revisions is not None else node_meta.get("input_revisions", {})
-    normalized_inputs: dict[str, int | str] = {}
+    # None marks an input whose revision is not known. Leaving it out would hide it from the planner.
+    normalized_inputs: dict[str, int | str | None] = {}
     if isinstance(raw_inputs, Mapping):
-        for k, v in raw_inputs.items():
-            if isinstance(v, (int, str)) and not isinstance(v, bool):
-                normalized_inputs[str(k)] = v
+        normalized_inputs = {str(k): v if is_input_revision(v) else None for k, v in raw_inputs.items()}
     normalized_scope: dict[str, str] = {}
     if isinstance(scope, Mapping):
         for k, v in scope.items():
@@ -304,12 +326,7 @@ def _evaluate_inputs(
             unverifiable.append(str(key))
             continue
         live_val = live_inputs[key]
-        if (
-            live_val is None
-            or isinstance(live_val, bool)
-            or not isinstance(live_val, (int, str))
-            or (isinstance(live_val, str) and not live_val.strip())
-        ):
+        if not is_input_revision(live_val):
             unverifiable.append(str(key))
             continue
         if live_val != saved_val:
@@ -403,7 +420,7 @@ def plan_selective_resume(
         saved_inputs: dict[str, int | str] = {}
         if prov_map is not None and isinstance(prov_map.get("input_revisions"), Mapping):
             for k, v in prov_map["input_revisions"].items():
-                if isinstance(v, (int, str)) and not isinstance(v, bool):
+                if is_input_revision(v):
                     saved_inputs[str(k)] = v
         matched_live_inputs: dict[str, int | str] = {
             k: live_input_revisions[k]
@@ -575,7 +592,18 @@ def plan_selective_resume(
             )
             continue
 
-        # 7. Check upstream output changes & input revisions.
+        # 7. Without a record of what every input was, nothing can show that they are unchanged.
+        gaps = unrecorded_inputs(node)
+        if gaps:
+            _record(
+                "REVIEW",
+                "input_provenance_incomplete",
+                f"Completed step does not say which revision of its inputs it used ({', '.join(gaps)}); "
+                "pause for review before reusing this artifact.",
+            )
+            continue
+
+        # 8. Check upstream output changes & input revisions.
         changed_inputs, unverifiable_inputs = _evaluate_inputs(saved_inputs, live_input_revisions)
         saved_policy = str(prov_map.get("policy_version") or "")
         policy_changed = live_policy_version is not None and saved_policy != str(live_policy_version)
@@ -594,7 +622,7 @@ def plan_selective_resume(
                 # Without a proven equivalent output fingerprint, downstream must rerun/review.
                 upstream_fp_changed.append(dep)
 
-        # 8. Evidence status check.
+        # 9. Evidence status check.
         raw_evidence = (
             evidence_status_by_node[nid]
             if evidence_status_by_node is not None and nid in evidence_status_by_node
@@ -609,7 +637,7 @@ def plan_selective_resume(
             continue
         evidence_invalid = raw_evidence is False or raw_evidence in ("stale", "expired", "invalid", "contested")
 
-        # 9. Approval check for approval-gated steps.
+        # 10. Approval check for approval-gated steps.
         if approval_required:
             if (
                 approval_valid is not True
@@ -637,7 +665,7 @@ def plan_selective_resume(
                 )
                 continue
 
-        # 10. Committed effects (from provenance OR durable claim store) must never be replayed as pure steps.
+        # 11. Committed effects (from provenance OR durable claim store) must never be replayed as pure steps.
         if is_committed:
             if (
                 changed_inputs
@@ -674,7 +702,7 @@ def plan_selective_resume(
                 )
             continue
 
-        # 11. Upstream REVIEW/RECONCILE propagates REVIEW to dependent steps.
+        # 12. Upstream REVIEW/RECONCILE propagates REVIEW to dependent steps.
         if upstream_needs_review:
             _record(
                 "REVIEW",
@@ -683,7 +711,7 @@ def plan_selective_resume(
             )
             continue
 
-        # 12. Pure step rerun/review triggers: unverifiable inputs pause for review; changed inputs rerun.
+        # 13. Pure step rerun/review triggers: unverifiable inputs pause for review; changed inputs rerun.
         if unverifiable_inputs:
             _record(
                 "REVIEW",

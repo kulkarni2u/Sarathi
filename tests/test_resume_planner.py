@@ -155,6 +155,8 @@ def test_downstream_reused_when_equivalent_output_fingerprint_proven():
     graph = _kafka_baseline_graph()
     nodes = {n["id"]: n for n in graph["nodes"]}
     # Simulate C having no direct size_rev input and B producing an identical output fingerprint.
+    for name in ("C", "D"):  # neither declared nor recorded: a declared input without a record needs a review
+        nodes[name]["pattern_config"].pop("input_revisions", None)
     nodes["C"]["execution_provenance"]["input_revisions"] = {}
     b_fp = nodes["B"]["execution_provenance"]["output_fingerprint"]
     c_fp = nodes["C"]["execution_provenance"]["output_fingerprint"]

@@ -60,6 +60,10 @@ All notable changes to Sarathi are documented here.
   ones and reused steps made with old inputs. They now count as history; current
   ones come from the new `Engine(live_inputs_fn=...)`, right before each step.
   Without a reader, or if it fails, such steps wait for review.
+- Selective resume also reused a completed step that declares an input its
+  provenance omits, or records without a usable revision, and the steps that
+  depend on it. They now wait for review (`input_provenance_incomplete`),
+  whatever the current value is.
 - A process that stopped between saving the change-feed cursor and applying the
   resume plan never looked at that change again. Restored steps are now checked
   once per process.

@@ -35,7 +35,7 @@ from src.protected_execution import (
     build_initial_state,
 )
 from src.protected_status import inspect_protected_status
-from src.runtime import DispatchResponse, Phase6Runtime, TaskGraphExecutor
+from src.runtime import DispatchResponse, Phase6Runtime, TaskGraphExecutor, plan_selective_resume
 from src.service.app import create_app
 from src.storage import Storage, connect, run_migrations
 from tests.test_phase6_selective_resume import (
@@ -441,3 +441,93 @@ def test_engine_hands_the_input_reader_to_the_build_phase(tmp_path):
 
     engine = Engine(policy_pack_path=str(tmp_path), ncp_enabled=False, live_inputs_fn=read)
     assert engine.phase_handlers[Phase.BUILD].live_inputs_fn is read
+
+
+# -- Records that do not say with what a declared input was used --------------------------------------------
+
+
+def _partly_recorded_graph(record: Any = None, **settings: Any) -> dict[str, Any]:
+    """B was planned with 250 partitions. What it recorded says nothing usable about them. C builds on B."""
+    graph = _completed_kafka_graph()
+    graph["nodes"] = [n for n in graph["nodes"] if n["id"] in ("A", "B", "C")]
+    step = next(n for n in graph["nodes"] if n["id"] == "B")
+    assert step["pattern_config"]["input_revisions"]["partition_count"] == 250
+    step["pattern_config"].update(settings)
+    step["execution_provenance"].update({k: v for k, v in settings.items() if k != "input_revisions"})
+    step["execution_provenance"]["input_revisions"] = {"size_rev": 7} if record is None else record
+    return graph
+
+
+SAVED_INPUTS = {"schema_rev": 1, "size_rev": 7}
+
+
+@pytest.mark.parametrize("record", [
+    None, {}, [], {"size_rev": 7, "partition_count": None}, {"size_rev": 7, "partition_count": True},
+    {"size_rev": 7, "partition_count": " "},
+], ids=["omitted", "empty", "malformed", "null", "boolean", "blank"])
+@pytest.mark.parametrize("live", [
+    {**SAVED_INPUTS, "partition_count": 500}, {**SAVED_INPUTS, "partition_count": 250}, SAVED_INPUTS, None,
+], ids=["changed", "same", "one-unread", "unread"])
+def test_step_that_did_not_record_a_declared_input_is_reviewed(record, live):
+    """The plan's 250 is not proof of what the step used, so it does not matter what the value is now."""
+    plan = plan_selective_resume(_partly_recorded_graph(record), live_input_revisions=live)
+    decided = {d.node_id: (d.decision, d.reason_code) for d in plan.node_decisions}
+    assert decided["B"] == ("REVIEW", "input_provenance_incomplete")
+    assert decided["C"] == ("REVIEW", "upstream_requires_review")
+    if live is not None:
+        assert decided["A"][0] == "REUSE"  # says what it used, and that is unchanged
+
+
+@pytest.mark.parametrize("settings", [
+    {"effect_status": "committed", "pure": False}, {"approval_required": True, "approval_valid": True},
+], ids=["committed", "approved"])
+def test_incomplete_record_is_reviewed_for_every_kind_of_step(settings):
+    plan = plan_selective_resume(
+        _partly_recorded_graph(**settings), live_input_revisions={**SAVED_INPUTS, "partition_count": 250})
+    assert next(d for d in plan.node_decisions if d.node_id == "B").decision == "REVIEW"
+
+
+@pytest.mark.parametrize("inputs", [
+    lambda: {**SAVED_INPUTS, "partition_count": 500}, lambda: SAVED_INPUTS, None,
+], ids=["changed", "one-unread", "no-reader"])
+def test_nothing_is_built_on_a_step_with_an_incomplete_record(tmp_path, inputs):
+    steps = _Steps()
+    result = TaskGraphExecutor(
+        dispatcher=steps, phase6_runtime=_runtime(tmp_path, inputs=inputs)).execute_all(_partly_recorded_graph())
+    assert steps.ran == []
+    assert (_statuses(result)["B"], _statuses(result)["C"]) == ("waiting_human", "waiting_human")
+
+
+def test_pending_step_does_not_run_on_an_incomplete_record(tmp_path):
+    """The last check before a dispatch, for a runtime that only observes and so paused nothing."""
+    graph = _partly_recorded_graph()
+    step = next(n for n in graph["nodes"] if n["id"] == "C")
+    step["status"] = "pending"
+    runtime = _runtime(tmp_path, inputs=lambda: {**SAVED_INPUTS, "partition_count": 500})
+    verdict = runtime.revalidate_before_dispatch(
+        step, graph, expected_graph_revision=int(graph.get("graph_revision", 0) or 0))
+    assert verdict == (False, "input_provenance_incomplete")
+
+
+def test_step_that_reports_only_some_inputs_leaves_no_silent_gap(tmp_path):
+    class _Partial(_Steps):
+        def dispatch(self, request: Any) -> DispatchResponse:
+            super().dispatch(request)
+            return DispatchResponse(success=True, outputs={}, evidence={}, artifacts={
+                "input_revisions": {"size_rev": 7, "unknown_rev": None}})
+
+    def graph() -> dict[str, Any]:
+        return {"task_id": "size", "nodes": [{
+            "id": "B", "title": "Size", "status": "pending", "depends_on": [],
+            "pattern_config": {"input_revisions": {"size_rev": 7, "partition_count": 250}}}]}
+
+    live = {"size_rev": 7, "partition_count": 250, "unknown_rev": 1}
+    # Nobody read the value that it ran with: the gap stays visible.
+    unread = TaskGraphExecutor(dispatcher=_Partial()).execute_all(graph()).graph_state
+    decision = plan_selective_resume(unread, live_input_revisions=live).node_decisions[0]
+    assert (decision.decision, decision.reason_code) == ("REVIEW", "input_provenance_incomplete")
+    assert "partition_count" in decision.explanation and "unknown_rev" in decision.explanation
+    # Read right before the dispatch: recorded from that.
+    read = TaskGraphExecutor(
+        dispatcher=_Partial(), phase6_runtime=_runtime(tmp_path, inputs=lambda: live)).execute_all(graph()).graph_state
+    assert read["nodes"][0]["execution_provenance"]["input_revisions"]["partition_count"] == 250

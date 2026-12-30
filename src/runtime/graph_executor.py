@@ -31,6 +31,7 @@ try:
         apply_resume_plan as _apply_resume_plan,
         build_node_provenance,
         fingerprint_value,
+        is_input_revision,
         plan_selective_resume,
     )
     from src.runtime.run_cache import NodeOutputCache, RepoIndexCache
@@ -56,11 +57,12 @@ except ImportError:
         lone_verified_survivor,
     )
     from runtime.output_index import build_artifact_index, normalize_agent_output
-    from runtime.resume_planner import (
+    from runtime.resume_planner import (  # type: ignore[no-redef]
         ResumePlan,
         apply_resume_plan as _apply_resume_plan,
         build_node_provenance,
         fingerprint_value,
+        is_input_revision,
         plan_selective_resume,
     )
     from runtime.run_cache import NodeOutputCache, RepoIndexCache
@@ -693,7 +695,8 @@ class TaskGraphExecutor:
                 input_revisions = {**(input_revisions if isinstance(input_revisions, dict) else {}), **verified}
         elif verified:
             # What the step says it used wins; what was verified before the dispatch fills in the rest.
-            input_revisions = {**verified, **input_revisions}
+            reported = {k: v for k, v in input_revisions.items() if is_input_revision(v)}
+            input_revisions = {**input_revisions, **verified, **reported}
 
         provenance = build_node_provenance(
             node=node,

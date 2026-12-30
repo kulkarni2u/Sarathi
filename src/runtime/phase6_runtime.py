@@ -48,7 +48,9 @@ try:
         StaleResumePlanError,
         apply_resume_plan,
         approval_refusal,
+        is_input_revision,
         plan_selective_resume,
+        unrecorded_inputs,
     )
 except ImportError:
     from ncp_adapter.knowledge_client import NCPKnowledgeClient, PrincipalContext  # type: ignore[no-redef]
@@ -72,7 +74,9 @@ except ImportError:
         StaleResumePlanError,
         apply_resume_plan,
         approval_refusal,
+        is_input_revision,
         plan_selective_resume,
+        unrecorded_inputs,
     )
 
 _BLOCKING_CLAIM_STATUSES: frozenset[str] = frozenset({
@@ -366,14 +370,8 @@ class Phase6Runtime:
             return None
         sanitized: dict[str, int | str] = {}
         for k, v in raw.items():
-            if (
-                v is None
-                or isinstance(v, bool)
-                or not isinstance(v, (int, str))
-                or (isinstance(v, str) and not v.strip())
-            ):
-                continue
-            sanitized[str(k)] = v
+            if is_input_revision(v):
+                sanitized[str(k)] = v
         return sanitized
 
     def _own_recheck(self) -> RecheckOutcome:
@@ -639,7 +637,8 @@ class Phase6Runtime:
 
         The same holds for what the steps before it worked from: a result that rests on an input
         which has changed, or cannot be read any more, must not be built upon. Those steps have to
-        run again first, which the next boundary plans.
+        run again first, which the next boundary plans. A step that did not record what it used
+        needs a review, whatever the value is now.
         """
         nid = str(node.get("id") or "")
         needed = _saved_input_revisions(node)
@@ -652,6 +651,11 @@ class Phase6Runtime:
                 continue
             seen.add(dep)
             upstream = by_id.get(dep, {})
+            if unrecorded_inputs(upstream):
+                with self._lock:
+                    self._verified_inputs.pop(nid, None)
+                    self._pending_recheck_triggered = True
+                return False, "input_provenance_incomplete"
             used.extend(_saved_input_revisions(upstream, planned=False).items())
             waiting.extend(str(d) for d in upstream.get("depends_on", []))
         with self._lock:

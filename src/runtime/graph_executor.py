@@ -382,11 +382,16 @@ class TaskGraphExecutor:
         fail_node_id: str | None = None,
         fail_error: str | None = None,
         harness_config: Any = None,
+        phase6_runtime: Any = None,
     ) -> GraphExecutionResult:
         """Execute up to `max_nodes` ready nodes in dependency order."""
         if max_nodes is None:
             return self.execute_all(
-                graph, fail_node_id=fail_node_id, fail_error=fail_error, harness_config=harness_config
+                graph,
+                fail_node_id=fail_node_id,
+                fail_error=fail_error,
+                harness_config=harness_config,
+                phase6_runtime=phase6_runtime,
             )
         if max_nodes <= 0:
             current = _copy_graph_state(graph)
@@ -397,6 +402,7 @@ class TaskGraphExecutor:
             fail_node_id=fail_node_id,
             fail_error=fail_error,
             harness_config=harness_config,
+            phase6_runtime=phase6_runtime,
         )
 
     def execute_all(
@@ -405,6 +411,7 @@ class TaskGraphExecutor:
         fail_node_id: str | None = None,
         fail_error: str | None = None,
         harness_config: Any = None,
+        phase6_runtime: Any = None,
     ) -> GraphExecutionResult:
         return self._execute_loop(
             graph,
@@ -412,6 +419,7 @@ class TaskGraphExecutor:
             fail_node_id=fail_node_id,
             fail_error=fail_error,
             harness_config=harness_config,
+            phase6_runtime=phase6_runtime,
         )
 
     def _execute_loop(
@@ -422,6 +430,7 @@ class TaskGraphExecutor:
         fail_node_id: str | None,
         fail_error: str | None,
         harness_config: Any = None,
+        phase6_runtime: Any = None,
     ) -> GraphExecutionResult:
         """Drive the graph to completion in batches of independent ready nodes.
 
@@ -442,7 +451,7 @@ class TaskGraphExecutor:
         # `current` from just {"nodes": ...} and drop top-level keys like
         # task_id -- see _mirror_node_started/_mirror_node_finished.
         task_id = self._isolation_task_id(effective_harness, graph)
-        runtime = self.phase6_runtime
+        runtime = phase6_runtime if phase6_runtime is not None else self.phase6_runtime
         started_runtime = False
         if runtime is not None and not getattr(runtime, "is_running", False):
             runtime.start()
@@ -458,7 +467,11 @@ class TaskGraphExecutor:
                 if not batch:
                     break
                 for ready, provider_result in self._dispatch_batch(
-                    batch, current, harness_config=effective_harness, task_id=task_id
+                    batch,
+                    current,
+                    harness_config=effective_harness,
+                    task_id=task_id,
+                    phase6_runtime=runtime,
                 ):
                     current, event, failed = self._apply_node_result(
                         current,
@@ -495,7 +508,13 @@ class TaskGraphExecutor:
         return batch
 
     def _dispatch_batch(
-        self, batch: list[dict], graph: dict, *, harness_config: Any = None, task_id: str | None = None
+        self,
+        batch: list[dict],
+        graph: dict,
+        *,
+        harness_config: Any = None,
+        task_id: str | None = None,
+        phase6_runtime: Any = None,
     ) -> list[tuple[dict, dict | None]]:
         """Dispatch a batch of independent ready nodes, concurrently when possible.
 
@@ -515,12 +534,26 @@ class TaskGraphExecutor:
             self._mirror_node_started(resolved_task_id, node)
         if len(batch) == 1 or self.max_parallel <= 1 or self.dispatcher is None:
             return [
-                (node, self._dispatch_node(node, graph=graph, harness_config=effective_harness))
+                (
+                    node,
+                    self._dispatch_node(
+                        node,
+                        graph=graph,
+                        harness_config=effective_harness,
+                        phase6_runtime=phase6_runtime,
+                    ),
+                )
                 for node in batch
             ]
         with ThreadPoolExecutor(max_workers=min(self.max_parallel, len(batch))) as pool:
             futures = [
-                pool.submit(self._dispatch_node, node, graph=graph, harness_config=effective_harness)
+                pool.submit(
+                    self._dispatch_node,
+                    node,
+                    graph=graph,
+                    harness_config=effective_harness,
+                    phase6_runtime=phase6_runtime,
+                )
                 for node in batch
             ]
             return [(node, future.result()) for node, future in zip(batch, futures)]
@@ -1232,14 +1265,20 @@ class TaskGraphExecutor:
         return cp.to_artifact(), cp.agent_input.token_budget
 
     def _dispatch_node(
-        self, node: dict, *, graph: dict | None = None, harness_config: Any = None
+        self,
+        node: dict,
+        *,
+        graph: dict | None = None,
+        harness_config: Any = None,
+        phase6_runtime: Any = None,
     ) -> dict | None:
         """Dispatch a ready node as a child work unit when a dispatcher is configured."""
         if self.dispatcher is None:
             return None
 
-        if self.phase6_runtime is not None and isinstance(graph, dict):
-            allowed, reason_code = self.phase6_runtime.revalidate_before_dispatch(
+        runtime = phase6_runtime if phase6_runtime is not None else self.phase6_runtime
+        if runtime is not None and isinstance(graph, dict):
+            allowed, reason_code = runtime.revalidate_before_dispatch(
                 node,
                 graph,
                 expected_graph_revision=int(graph.get("graph_revision", 0) or 0),

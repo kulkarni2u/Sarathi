@@ -183,6 +183,13 @@ class BuildHandler:
         if retryable_failed is not None:
             task_graph = self.graph_executor.retry_failed_node(task_graph, retryable_failed["id"])
             evidence["retried_node"] = retryable_failed["id"]
+        phase6_runtime = None
+        if task_graph:
+            try:
+                from src.runtime.phase6_runtime import build_phase6_runtime
+            except ImportError:
+                from runtime.phase6_runtime import build_phase6_runtime  # type: ignore[no-redef]
+            phase6_runtime = build_phase6_runtime(self.policy_pack, task)
         graph_execution = (
             self.graph_executor.execute_some(
                 task_graph,
@@ -196,6 +203,7 @@ class BuildHandler:
                 # is constructed once and reused across tasks, so the harness
                 # must be threaded in per call rather than at construction time.
                 harness_config=getattr(task, "harness_config", None),
+                phase6_runtime=phase6_runtime,
             )
             if task_graph else None
         )

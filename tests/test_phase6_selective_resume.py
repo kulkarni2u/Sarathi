@@ -929,6 +929,10 @@ def test_runtime_kafka_250_to_500_end_to_end_and_shared_cli_http_slack(tmp_path:
                 "resync_required": False,
             }
         ],
+        status_rev=8,
+        status_val="VALID",
+        requires_reval=False,
+        cov_status="verified",
     )
     dispatched: list[str] = []
     target_writes = {"count": 0}
@@ -953,7 +957,7 @@ def test_runtime_kafka_250_to_500_end_to_end_and_shared_cli_http_slack(tmp_path:
         client=client,
         store=store,
         scope=scope,
-        policy=_policy(),
+        policy=_policy(expected_revision=8),
         flags=Phase6FeatureFlags(
             subscriptions_enabled=True,
             intervention_enabled=True,
@@ -1076,4 +1080,223 @@ def test_runtime_keeps_phase5_guard_active_when_feed_unavailable(tmp_path: Path)
     assert dispatched == []
     assert result.events[0].action == "paused"
     assert result.events[0].provider_result["error"] == "contract_expired"
+
+
+def test_blocker_revalidate_rejects_invalid_recheck_even_when_feed_available(tmp_path: Path):
+    from src.runtime import Phase6Runtime
+
+    # Server claims status=VALID if re-polled, but last recheck outcome is invalid while feed is available.
+    client = _build_runtime_fake_feed(
+        feed_supported=True,
+        status_rev=7,
+        status_val="VALID",
+        requires_reval=False,
+        cov_status="verified",
+    )
+    rt = Phase6Runtime(
+        client=client,
+        store=AtomicSubscriberStore(tmp_path),
+        scope=CursorScope(workspace_id="ws-1", project_id="proj-1", principal_name="agent-a", pipeline_id="demo-kafka"),
+        policy=_policy(expected_revision=7),
+        flags=Phase6FeatureFlags(subscriptions_enabled=True, intervention_enabled=True),
+        task_id="size",
+    )
+    rt._last_proactive_coverage = "available"
+    rt._last_recheck_outcome = RecheckOutcome(
+        task_id="size",
+        check_completed=True,
+        valid=False,
+        reason_code="contract_stale",
+        revision=8,
+        pause_required=True,
+    )
+    graph = {"graph_revision": 1, "nodes": [{"id": "B", "depends_on": [], "pattern_config": {"pure": True}}]}
+    allowed, reason = rt.revalidate_before_dispatch(graph["nodes"][0], graph, expected_graph_revision=1)
+    assert allowed is False
+    assert reason == "contract_stale"
+
+
+@pytest.mark.parametrize(
+    "approval_entry",
+    [
+        True,
+        {"valid": True},
+        {"valid": True, "revision": None},
+        {"valid": True, "revision": True},
+        {"valid": True, "revision": 0},
+    ],
+)
+def test_blocker_approval_rejects_missing_revision_when_live_rev_known(tmp_path: Path, approval_entry: Any):
+    from src.runtime import Phase6Runtime
+
+    client = _build_runtime_fake_feed(
+        feed_supported=True,
+        status_rev=8,
+        status_val="VALID",
+        requires_reval=False,
+        cov_status="verified",
+    )
+    rt = Phase6Runtime(
+        client=client,
+        store=AtomicSubscriberStore(tmp_path),
+        scope=CursorScope(workspace_id="ws-1", project_id="proj-1", principal_name="agent-a", pipeline_id="demo-kafka"),
+        policy=_policy(expected_revision=8),
+        flags=Phase6FeatureFlags(subscriptions_enabled=True, intervention_enabled=True),
+        task_id="size",
+        approvals_fn=lambda: {"D": approval_entry},
+        live_contract_revision_fn=lambda: 8,
+    )
+    graph = {
+        "graph_revision": 1,
+        "nodes": [{"id": "D", "depends_on": [], "pattern_config": {"approval_required": True, "pure": False}}],
+    }
+    allowed, reason = rt.revalidate_before_dispatch(graph["nodes"][0], graph, expected_graph_revision=1)
+    assert allowed is False
+    assert reason == "approval_revision_missing"
+
+    plan = plan_selective_resume(
+        graph,
+        live_contract_revision=8,
+        approval_status_by_node={"D": approval_entry},
+    )
+    assert plan.node_decisions[0].decision == "REVIEW"
+    assert plan.node_decisions[0].reason_code == "approval_revision_missing"
+
+
+def test_blocker_build_phase6_runtime_constructs_for_protected_policy_only(tmp_path: Path):
+    from types import SimpleNamespace
+    from src.runtime import build_phase6_runtime
+
+    advisory_pack = SimpleNamespace(protected_execution={"enabled": False, "mode": "advisory"}, path=tmp_path / "pack")
+    task = SimpleNamespace(task_id="size", workspace_id="ws-1", project_id="proj-1", protected_state={})
+    assert build_phase6_runtime(advisory_pack, task) is None
+
+    protected_pack = SimpleNamespace(
+        protected_execution={
+            "enabled": True,
+            "mode": "protected",
+            "pipeline_id": "demo-kafka",
+            "expected_contract_revision": 7,
+            "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+            "principal_name": "agent-a",
+        },
+        path=tmp_path / "pack",
+    )
+    rt = build_phase6_runtime(protected_pack, task, state_dir=tmp_path / "phase6")
+    assert rt is not None
+    assert rt.flags.subscriptions_enabled is False
+    assert rt.flags.intervention_enabled is False
+    assert rt.flags.notifications_enabled is False
+    assert rt.scope.pipeline_id == "demo-kafka"
+    assert rt.scope.workspace_id == "ws-1"
+
+
+def test_build_handler_wires_production_phase6_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+    from src.phases.build import BuildHandler
+    from src.engine import Phase
+
+    called = {"count": 0}
+    real_builder = __import__("src.runtime.phase6_runtime", fromlist=["build_phase6_runtime"]).build_phase6_runtime
+
+    def _spy(policy_pack: Any, task: Any, **kwargs: Any) -> Any:
+        called["count"] += 1
+        return real_builder(policy_pack, task, state_dir=tmp_path / "phase6", **kwargs)
+
+    monkeypatch.setattr("src.runtime.phase6_runtime.build_phase6_runtime", _spy)
+
+    pack = SimpleNamespace(
+        protected_execution={
+            "enabled": True,
+            "mode": "protected",
+            "pipeline_id": "demo-kafka",
+            "expected_contract_revision": 7,
+            "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+            "principal_name": "agent-a",
+        },
+        workflow_patterns={},
+        task_tracking={},
+        escalation={},
+        path=tmp_path / "pack",
+    )
+    captured: dict[str, Any] = {}
+
+    class _StubExecutor:
+        ncp_context_adapter = None
+
+        def retry_failed_node(self, g: Any, nid: str) -> Any:
+            return g
+
+        def execute_some(self, graph: Any, **kwargs: Any) -> Any:
+            captured["phase6_runtime"] = kwargs.get("phase6_runtime")
+            from src.runtime.graph_executor import GraphExecutionResult
+            return GraphExecutionResult(graph_state=graph, events=[])
+
+    handler = BuildHandler(pack, dispatcher=None, graph_executor=_StubExecutor())  # type: ignore[arg-type]
+    task = SimpleNamespace(
+        task_id="size",
+        description="Scale kafka",
+        phase_results=[],
+        task_graph_state={"graph_revision": 0, "nodes": [{"id": "A", "status": "completed", "depends_on": []}]},
+        harness_config=None,
+        workspace_id="ws-1",
+        project_id="proj-1",
+        protected_state={},
+    )
+    handler.execute(task, Phase.BUILD)  # type: ignore[arg-type]
+    assert called["count"] == 1
+    assert captured["phase6_runtime"] is not None
+
+
+def test_merged_ncp_pr94_contract_fixtures_accepted():
+    """Verify Sarathi client parses every merged NCP #94 knowledge_changes_v1 fixture."""
+    ncp_fx_dir = (
+        Path(__file__).resolve().parents[2]
+        / "neural-context-protocol"
+        / "tests"
+        / "fixtures"
+        / "knowledge_changes_v1"
+    )
+    if not ncp_fx_dir.is_dir():
+        pytest.skip("Sibling neural-context-protocol checkout not present")
+
+    for name in (
+        "bootstrap.json",
+        "sample_page.json",
+        "duplicate_delivery.json",
+        "advisory_only.json",
+        "two_pages.json",
+        "restore_reset.json",
+        "denied_scope.json",
+        "unknown_version.json",
+    ):
+        fx = json.loads((ncp_fx_dir / name).read_text(encoding="utf-8"))
+        for ex in fx["exchanges"]:
+            req = ex["request"]
+            resp_payload = ex["response"]
+            client = NCPKnowledgeClient(
+                mode="mcp",
+                endpoint="http://127.0.0.1:4242/mcp",
+                principal=PrincipalContext("agent-a", "tok-a"),
+                max_retries=0,
+                http_post=lambda u, _p=resp_payload, **kw: _tools_list_with_changes()
+                if kw["json"].get("method") == "tools/list"
+                else _tool_resp(_p),
+            )
+            res = client.fetch_changes(
+                pipeline_id=req["pipeline_id"],
+                cursor=req.get("cursor"),
+                limit=req.get("limit", 50),
+            )
+            if name == "denied_scope.json":
+                assert res.ok is False
+                assert res.reason_code == "access_denied"
+            elif name == "unknown_version.json":
+                assert res.ok is False
+                assert res.reason_code == "unsupported_feed_version"
+            else:
+                assert res.ok is True, f"{name} failed: {res}"
+                assert res.version == 1
+                assert res.authorizes_write is False
+
 

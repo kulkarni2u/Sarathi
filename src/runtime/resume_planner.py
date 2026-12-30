@@ -442,31 +442,33 @@ def plan_selective_resume(
                     "Durable write claim or effect is already committed, but the node did not record completion. Pause for review; never re-execute.",
                 )
                 continue
-            if approval_required and (
-                approval_valid is not True
-                or (
+            if approval_required:
+                rev_missing = live_contract_revision is not None and (
+                    isinstance(approval_rev, bool) or not isinstance(approval_rev, int) or approval_rev < 1
+                )
+                rev_stale = (
                     live_contract_revision is not None
-                    and approval_rev is not None
+                    and not rev_missing
                     and approval_rev != live_contract_revision
                 )
-                or upstream_rerun_ids
-                or upstream_needs_review
-            ):
-                reason = (
-                    "approval_revision_stale"
-                    if (
-                        live_contract_revision is not None
-                        and approval_rev is not None
-                        and approval_rev != live_contract_revision
+                if (
+                    approval_valid is not True
+                    or rev_missing
+                    or rev_stale
+                    or upstream_rerun_ids
+                    or upstream_needs_review
+                ):
+                    reason = (
+                        "approval_revision_stale"
+                        if rev_stale
+                        else ("approval_revision_missing" if rev_missing else "approval_required")
                     )
-                    else "approval_required"
-                )
-                _record(
-                    "REVIEW",
-                    reason,
-                    "Step requires valid revision-bound human approval before proceeding.",
-                )
-                continue
+                    _record(
+                        "REVIEW",
+                        reason,
+                        "Step requires valid revision-bound human approval before proceeding.",
+                    )
+                    continue
             if upstream_needs_review:
                 _record(
                     "REVIEW",
@@ -556,13 +558,17 @@ def plan_selective_resume(
 
         # 9. Approval check for approval-gated steps.
         if approval_required:
+            rev_missing = live_contract_revision is not None and (
+                isinstance(approval_rev, bool) or not isinstance(approval_rev, int) or approval_rev < 1
+            )
             rev_stale = (
                 live_contract_revision is not None
-                and approval_rev is not None
+                and not rev_missing
                 and approval_rev != live_contract_revision
             )
             if (
                 approval_valid is not True
+                or rev_missing
                 or rev_stale
                 or changed_inputs
                 or policy_changed
@@ -570,8 +576,14 @@ def plan_selective_resume(
                 or upstream_needs_review
                 or evidence_invalid
             ):
-                reason = "approval_revision_stale" if rev_stale else (
-                    "approval_expired" if approval_valid is False else "approval_required"
+                reason = (
+                    "approval_revision_stale"
+                    if rev_stale
+                    else (
+                        "approval_revision_missing"
+                        if rev_missing
+                        else ("approval_expired" if approval_valid is False else "approval_required")
+                    )
                 )
                 _record(
                     "REVIEW",

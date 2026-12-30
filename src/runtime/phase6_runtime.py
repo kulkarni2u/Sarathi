@@ -516,28 +516,132 @@ class Phase6Runtime:
             if isinstance(info, bool):
                 if not info:
                     return False, "approval_required"
+                if live_rev is not None:
+                    return False, "approval_revision_missing"
             elif isinstance(info, Mapping):
                 if info.get("valid") is not True:
                     return False, "approval_required"
                 app_rev = info.get("revision")
-                if live_rev is not None and isinstance(app_rev, int) and app_rev != live_rev:
-                    return False, "approval_revision_stale"
+                if live_rev is not None:
+                    if isinstance(app_rev, bool) or not isinstance(app_rev, int) or app_rev < 1:
+                        return False, "approval_revision_missing"
+                    if app_rev != live_rev:
+                        return False, "approval_revision_stale"
             elif info is None:
                 return False, "approval_required"
 
-        # Always keep Phase 5 authoritative checks active on protected nodes when feed is unavailable.
+        # Never ignore an invalid recheck outcome even when the change feed is available.
         with self._lock:
-            proactive_coverage = self._last_proactive_coverage
-        if proactive_coverage in ("unavailable", "error"):
-            check = self.subscriber._default_recheck(
-                self.task_id,
-                requirements_by_task={
-                    self.task_id: [req.to_dict() for req in self.policy.requirements]
-                },
-                expected_revisions={self.task_id: self.policy.expected_contract_revision},
-                principal=self.principal,
-            )
-            if not check.valid:
-                return False, check.reason_code
+            last_recheck = self._last_recheck_outcome
+        if last_recheck is not None and not last_recheck.valid:
+            return False, last_recheck.reason_code
+
+        # Always keep authoritative Phase 5 checks active before dispatch regardless of feed state.
+        check = self.subscriber._default_recheck(
+            self.task_id,
+            requirements_by_task={
+                self.task_id: [req.to_dict() for req in self.policy.requirements]
+            },
+            expected_revisions={self.task_id: self.policy.expected_contract_revision},
+            principal=self.principal,
+        )
+        if not check.valid:
+            with self._lock:
+                self._last_recheck_outcome = check
+            return False, check.reason_code
 
         return True, "ok"
+
+
+def build_phase6_runtime(
+    policy_pack: Any,
+    task: Any,
+    *,
+    state_dir: str | Path | None = None,
+    claim_store_path: str | Path | None = None,
+    client: NCPKnowledgeClient | None = None,
+    flags: Phase6FeatureFlags | None = None,
+    deliver_diagnostic_fn: DiagnosticDeliverFn | None = None,
+) -> Phase6Runtime | None:
+    """Construct a production ``Phase6Runtime`` for a protected task.
+
+    Returns ``None`` for advisory (unprotected) tasks so non-protected workflows
+    are completely untouched. All three Phase 6B feature flags default to
+    ``False`` via ``Phase6FeatureFlags.from_env()``.
+    """
+    section = getattr(policy_pack, "protected_execution", None)
+    task_id = str(getattr(task, "task_id", "") or "").strip()
+    if not isinstance(section, Mapping) or not section or not task_id:
+        return None
+    policy = ProtectedExecutionPolicy.from_section(section, task_id=task_id)
+    if not policy.is_protected or not policy.pipeline_id:
+        return None
+
+    eff_flags = flags if flags is not None else Phase6FeatureFlags.from_env()
+    principal = (
+        PrincipalContext.from_env(
+            env_var=policy.principal_token_env,
+            principal_name=policy.principal_name,
+        )
+        if policy.principal_token_env
+        else None
+    )
+    eff_client = client or NCPKnowledgeClient(
+        mode=policy.ncp_mode,
+        endpoint=policy.endpoint or "http://127.0.0.1:4242/mcp",
+        principal=principal,
+        timeout_seconds=policy.timeout_seconds,
+        max_retries=policy.max_retries,
+    )
+    pack_path = getattr(policy_pack, "path", None) or getattr(policy_pack, "root", None)
+    if state_dir is not None:
+        eff_state_dir = Path(state_dir)
+    elif pack_path:
+        eff_state_dir = Path(pack_path).resolve().parent / ".sarathi" / "phase6"
+    else:
+        eff_state_dir = Path(".sarathi") / "phase6"
+
+    workspace_id = str(getattr(task, "workspace_id", None) or "default")
+    project_id = str(getattr(task, "project_id", None) or "default")
+    principal_name = principal.principal_name if principal is not None else (policy.principal_name or "unauthenticated")
+    scope = CursorScope(
+        workspace_id=workspace_id,
+        project_id=project_id,
+        principal_name=principal_name,
+        pipeline_id=policy.pipeline_id,
+    )
+    store = AtomicSubscriberStore(eff_state_dir)
+
+    def _approvals_from_task() -> dict[str, Mapping[str, Any] | bool | None]:
+        pstate = getattr(task, "protected_state", None)
+        if not isinstance(pstate, Mapping):
+            return {}
+        node_approvals = pstate.get("node_approvals")
+        if isinstance(node_approvals, Mapping):
+            return {str(k): v for k, v in node_approvals.items()}
+        return {}
+
+    def _claims_from_store() -> dict[str, str]:
+        pstate = getattr(task, "protected_state", None)
+        if not isinstance(pstate, Mapping):
+            return {}
+        node_claims = pstate.get("node_claims")
+        if isinstance(node_claims, Mapping):
+            return {str(k): str(v) for k, v in node_claims.items()}
+        return {}
+
+    return Phase6Runtime(
+        client=eff_client,
+        store=store,
+        scope=scope,
+        policy=policy,
+        flags=eff_flags,
+        task_id=task_id,
+        claim_store_path=claim_store_path,
+        principal=principal,
+        claims_fn=_claims_from_store,
+        approvals_fn=_approvals_from_task,
+        live_contract_revision_fn=lambda: policy.expected_contract_revision,
+        deliver_diagnostic_fn=deliver_diagnostic_fn,
+    )
+

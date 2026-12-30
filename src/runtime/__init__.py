@@ -65,6 +65,7 @@ from .recovery import (
 )
 from .phase6_runtime import (
     Phase6Runtime,
+    build_phase6_runtime,
     read_persisted_status_snapshot_readonly,
     save_persisted_status_snapshot,
 )
@@ -163,6 +164,7 @@ __all__ = [
     "validate_recovery_classification_config",
     "NodeResumeDecision",
     "Phase6Runtime",
+    "build_phase6_runtime",
     "read_persisted_status_snapshot_readonly",
     "save_persisted_status_snapshot",
     "ResumeDecision",

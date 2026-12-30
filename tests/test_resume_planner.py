@@ -537,3 +537,75 @@ def test_p0_control_genuinely_pure_node_still_reruns_on_changed_inputs():
     )
     assert "analyze" in updated["ready_nodes"]
 
+
+# ── Round 3 Regression tests: unverifiable inputs pause for REVIEW ───────────
+
+@pytest.mark.parametrize(
+    "live_inputs",
+    [
+        None,
+        {},
+        {"partition_count": None},
+        {"partition_count": True},
+        {"partition_count": "   "},
+    ],
+)
+def test_round3_unverifiable_input_revisions_pause_for_review(live_inputs: Any):
+    node = {
+        "id": "size",
+        "title": "Compute Kafka size",
+        "status": "completed",
+        "depends_on": [],
+        "execution_provenance": build_node_provenance(
+            node={"id": "size", "depends_on": []},
+            outputs={"brokers": 6},
+            upstream_output_fingerprints={},
+            input_revisions={"partition_count": 250},
+        ),
+    }
+    graph = {"graph_revision": 1, "nodes": [node]}
+    plan = plan_selective_resume(graph, live_input_revisions=live_inputs)
+    dec = plan.node_decisions[0]
+    assert dec.decision == "REVIEW"
+    assert dec.reason_code == "input_revisions_unavailable"
+
+    # Committed node with unverifiable inputs also pauses for REVIEW rather than REUSE.
+    committed = {
+        "id": "write",
+        "title": "Committed write",
+        "status": "completed",
+        "depends_on": [],
+        "execution_provenance": build_node_provenance(
+            node={"id": "write", "depends_on": []},
+            outputs={"ok": True},
+            upstream_output_fingerprints={},
+            input_revisions={"partition_count": 250},
+            effect_status="committed",
+        ),
+    }
+    c_plan = plan_selective_resume({"graph_revision": 1, "nodes": [committed]}, live_input_revisions=live_inputs)
+    assert c_plan.node_decisions[0].decision == "REVIEW"
+    assert c_plan.node_decisions[0].reason_code == "input_revisions_unavailable"
+
+
+def test_round3_changed_and_matching_partition_count_decisions():
+    node = {
+        "id": "size",
+        "title": "Compute Kafka size",
+        "status": "completed",
+        "depends_on": [],
+        "execution_provenance": build_node_provenance(
+            node={"id": "size", "depends_on": []},
+            outputs={"brokers": 6},
+            upstream_output_fingerprints={},
+            input_revisions={"partition_count": 250},
+        ),
+    }
+    graph = {"graph_revision": 1, "nodes": [node]}
+    rerun_plan = plan_selective_resume(graph, live_input_revisions={"partition_count": 500})
+    assert rerun_plan.node_decisions[0].decision == "RERUN"
+    assert rerun_plan.node_decisions[0].reason_code == "input_revision_changed"
+
+    reuse_plan = plan_selective_resume(graph, live_input_revisions={"partition_count": 250})
+    assert reuse_plan.node_decisions[0].decision == "REUSE"
+    assert reuse_plan.node_decisions[0].reason_code == "inputs_and_policy_unchanged"

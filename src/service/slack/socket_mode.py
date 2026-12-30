@@ -6,11 +6,12 @@ injected app/client doubles and never open a network connection.
 from __future__ import annotations
 
 import argparse
+import os
 from collections.abc import Callable, Mapping, Sequence
 from threading import Event
 from typing import Any
 
-from src.service.slack.config import SlackSocketConfig
+from src.service.slack.config import SlackConfigurationError, SlackSocketConfig
 from src.service.slack.workflow import (
     SELECTION_ACTION_ID,
     SlackEnvelope,
@@ -24,13 +25,13 @@ class SocketModeRunner:
         self,
         *,
         config: SlackSocketConfig,
-        storage: Storage,
+        storage: Storage | None = None,
         app_factory: Callable[[SlackSocketConfig], object],
         diagnostic_notifier: Any = None,
     ) -> None:
         self.config = config
         self.storage = storage
-        self.workflow = SlackWorkflow(storage=storage, config=config)
+        self.workflow = SlackWorkflow(storage=storage, config=config) if storage is not None else None
         self.app = app_factory(config)
         self.diagnostic_notifier = diagnostic_notifier
 
@@ -203,6 +204,103 @@ class SocketModeRunner:
                 "bot_id": event.get("bot_id"), "is_bot": bool(event.get("subtype")),
             },
         )
+
+
+def build_diagnostic_delivery_callback(
+    *,
+    store: Any,
+    scope: Any,
+    notifications_enabled: bool,
+    target_channel_id: str | None = None,
+    target_team_id: str | None = None,
+    task_screen_base_url: str | None = None,
+    config: SlackSocketConfig | None = None,
+    slack_client: Any = None,
+    runner: SocketModeRunner | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Callable[[Any, str | None], Any] | None:
+    """Build a diagnostic delivery callback backed by ``SocketModeRunner``.
+
+    Returns ``None`` when notifications are disabled, Slack configuration is
+    absent/incomplete, no target channel can be determined safely, or
+    ``slack_sdk`` is not installed. Always enforces workspace, team, and channel
+    allowlist checks and restart-safe deduplication via
+    ``SlackDiagnosticNotifier``.
+    """
+    if not notifications_enabled:
+        return None
+    source = os.environ if env is None else env
+    from src.service.slack.diagnostics import SlackDiagnosticNotifier
+
+    if runner is not None:
+        eff_config = runner.config
+        eff_runner = runner
+        if eff_runner.diagnostic_notifier is None:
+            app_client = slack_client if slack_client is not None else getattr(eff_runner.app, "client", None)
+            if app_client is None:
+                return None
+            eff_runner.diagnostic_notifier = SlackDiagnosticNotifier(
+                config=eff_config,
+                slack_client=app_client,
+                store=store,
+                scope=scope,
+                notifications_enabled=True,
+                task_screen_base_url=task_screen_base_url,
+            )
+    else:
+        if config is None:
+            try:
+                eff_config = SlackSocketConfig.from_env(source)
+            except SlackConfigurationError:
+                return None
+        else:
+            eff_config = config
+        if slack_client is None:
+            try:
+                from slack_sdk.web import WebClient
+            except ImportError:
+                return None
+            slack_client = WebClient(token=eff_config.bot_token)
+
+        class _ClientHolder:
+            client = slack_client
+
+        notifier = SlackDiagnosticNotifier(
+            config=eff_config,
+            slack_client=slack_client,
+            store=store,
+            scope=scope,
+            notifications_enabled=True,
+            task_screen_base_url=task_screen_base_url,
+        )
+        eff_runner = SocketModeRunner(
+            config=eff_config,
+            storage=None,
+            app_factory=lambda _: _ClientHolder(),
+            diagnostic_notifier=notifier,
+        )
+
+    channel_id = (
+        str(target_channel_id or "").strip()
+        or str(source.get("SARATHI_SLACK_DIAGNOSTIC_CHANNEL_ID") or "").strip()
+    )
+    if not channel_id:
+        if len(eff_config.channel_ids) == 1:
+            channel_id = next(iter(eff_config.channel_ids))
+        else:
+            return None
+    team_id = str(target_team_id or "").strip() or eff_config.team_id
+
+    def _deliver(report: Any, event_id: str | None) -> Any:
+        return eff_runner.deliver_diagnostic_alert(
+            report,
+            workspace_id=scope.workspace_id,
+            team_id=team_id,
+            channel_id=channel_id,
+            event_id=event_id,
+        )
+
+    return _deliver
 
 
 def _selection_blocks(actions: Mapping[str, Any]) -> list[dict[str, Any]]:

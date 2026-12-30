@@ -83,6 +83,15 @@ _BLOCKING_CLAIM_STATUSES: frozenset[str] = frozenset({
     "reconciled_committed",
 })
 
+_AUTH_UNVERIFIED_REASON_CODES: frozenset[str] = frozenset({
+    "access_denied",
+    "unauthorized",
+    "missing_credentials",
+    "principal_missing",
+    "mcp_unavailable",
+    "unsupported_tools",
+})
+
 
 def _snapshot_path(state_dir: str | Path, task_id: str) -> Path:
     digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:32]
@@ -148,7 +157,7 @@ def read_persisted_status_snapshot_readonly(
 
 
 DiagnosticDeliverFn = Callable[[ProtectedStatusReport, str | None], Any]
-LiveInputsFn = Callable[[], Mapping[str, int | str]]
+LiveInputsFn = Callable[[], Mapping[str, int | str] | None]
 ClaimsFn = Callable[[], Mapping[str, str]]
 ApprovalsFn = Callable[[], Mapping[str, Mapping[str, Any] | bool | None]]
 RevisionFn = Callable[[], int | None]
@@ -324,7 +333,23 @@ class Phase6Runtime:
     def _current_live_inputs(self) -> dict[str, int | str] | None:
         if self._live_inputs_fn is None:
             return None
-        return dict(self._live_inputs_fn())
+        try:
+            raw = self._live_inputs_fn()
+        except Exception:
+            return None
+        if not isinstance(raw, Mapping):
+            return None
+        sanitized: dict[str, int | str] = {}
+        for k, v in raw.items():
+            if (
+                v is None
+                or isinstance(v, bool)
+                or not isinstance(v, (int, str))
+                or (isinstance(v, str) and not v.strip())
+            ):
+                continue
+            sanitized[str(k)] = v
+        return sanitized
 
     def _current_live_revision(self, outcome: RecheckOutcome | None = None) -> int | None:
         if outcome is not None and outcome.revision is not None:
@@ -419,6 +444,12 @@ class Phase6Runtime:
         live_claims = self._current_claims()
         live_approvals = self._current_approvals()
         live_inputs = self._current_live_inputs()
+        if (
+            outcome is not None
+            and not outcome.valid
+            and outcome.reason_code in _AUTH_UNVERIFIED_REASON_CODES
+        ):
+            live_inputs = None
         live_rev = self._current_live_revision(outcome)
 
         expected_rev = int(graph.get("graph_revision", 0) or 0)
@@ -561,7 +592,9 @@ def build_phase6_runtime(
     claim_store_path: str | Path | None = None,
     client: NCPKnowledgeClient | None = None,
     flags: Phase6FeatureFlags | None = None,
+    live_inputs_fn: LiveInputsFn | None = None,
     deliver_diagnostic_fn: DiagnosticDeliverFn | None = None,
+    slack_runner: Any = None,
 ) -> Phase6Runtime | None:
     """Construct a production ``Phase6Runtime`` for a protected task.
 
@@ -630,6 +663,58 @@ def build_phase6_runtime(
             return {str(k): str(v) for k, v in node_claims.items()}
         return {}
 
+    def _live_inputs_from_task() -> dict[str, int | str] | None:
+        """Read current authorized input revisions without falling back to saved provenance."""
+        pstate = getattr(task, "protected_state", None)
+        if not isinstance(pstate, Mapping):
+            return None
+        if "live_input_revisions" in pstate:
+            raw_inputs = pstate.get("live_input_revisions")
+        elif "input_revisions" in pstate:
+            raw_inputs = pstate.get("input_revisions")
+        else:
+            return None
+        if not isinstance(raw_inputs, Mapping):
+            return None
+        resolved: dict[str, int | str] = {}
+        for k, v in raw_inputs.items():
+            if (
+                v is None
+                or isinstance(v, bool)
+                or not isinstance(v, (int, str))
+                or (isinstance(v, str) and not v.strip())
+            ):
+                continue
+            resolved[str(k)] = v
+        return resolved
+
+    eff_live_inputs_fn: LiveInputsFn = live_inputs_fn if live_inputs_fn is not None else _live_inputs_from_task
+
+    eff_deliver_fn = deliver_diagnostic_fn
+    if eff_deliver_fn is None and eff_flags.notifications_enabled:
+        pstate = getattr(task, "protected_state", None)
+        pstate_map: Mapping[str, Any] = pstate if isinstance(pstate, Mapping) else {}
+        raw_channel = pstate_map.get("slack_channel_id") or section.get("slack_channel_id")
+        raw_team = pstate_map.get("slack_team_id") or section.get("slack_team_id")
+        raw_url = (
+            pstate_map.get("task_screen_base_url")
+            or section.get("task_screen_base_url")
+            or os.environ.get("SARATHI_TASK_SCREEN_BASE_URL")
+        )
+        try:
+            from src.service.slack.socket_mode import build_diagnostic_delivery_callback
+        except ImportError:
+            from service.slack.socket_mode import build_diagnostic_delivery_callback  # type: ignore[import-not-found,no-redef]
+        eff_deliver_fn = build_diagnostic_delivery_callback(
+            store=store,
+            scope=scope,
+            notifications_enabled=True,
+            target_channel_id=str(raw_channel).strip() if raw_channel else None,
+            target_team_id=str(raw_team).strip() if raw_team else None,
+            task_screen_base_url=str(raw_url).strip() if raw_url else None,
+            runner=slack_runner,
+        )
+
     return Phase6Runtime(
         client=eff_client,
         store=store,
@@ -639,9 +724,10 @@ def build_phase6_runtime(
         task_id=task_id,
         claim_store_path=claim_store_path,
         principal=principal,
+        live_inputs_fn=eff_live_inputs_fn,
         claims_fn=_claims_from_store,
         approvals_fn=_approvals_from_task,
         live_contract_revision_fn=lambda: policy.expected_contract_revision,
-        deliver_diagnostic_fn=deliver_diagnostic_fn,
+        deliver_diagnostic_fn=eff_deliver_fn,
     )
 

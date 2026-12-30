@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,8 +37,10 @@ from src.runtime import (
     DispatchResponse,
     TaskGraphExecutor,
     apply_resume_plan,
+    build_node_provenance,
     compare_selective_vs_full_rerun,
     plan_selective_resume,
+    read_persisted_status_snapshot_readonly,
 )
 from src.service.app import create_app
 from src.service.slack.config import SlackSocketConfig
@@ -1248,55 +1251,567 @@ def test_build_handler_wires_production_phase6_runtime(tmp_path: Path, monkeypat
     assert captured["phase6_runtime"] is not None
 
 
-def test_merged_ncp_pr94_contract_fixtures_accepted():
-    """Verify Sarathi client parses every merged NCP #94 knowledge_changes_v1 fixture."""
-    ncp_fx_dir = (
-        Path(__file__).resolve().parents[2]
-        / "neural-context-protocol"
-        / "tests"
-        / "fixtures"
-        / "knowledge_changes_v1"
-    )
-    if not ncp_fx_dir.is_dir():
-        pytest.skip("Sibling neural-context-protocol checkout not present")
+_NCP_PR94_FIXTURES = (
+    "bootstrap.json",
+    "sample_page.json",
+    "duplicate_delivery.json",
+    "advisory_only.json",
+    "two_pages.json",
+    "restore_reset.json",
+    "denied_scope.json",
+    "unknown_version.json",
+)
 
-    for name in (
-        "bootstrap.json",
-        "sample_page.json",
-        "duplicate_delivery.json",
-        "advisory_only.json",
-        "two_pages.json",
-        "restore_reset.json",
-        "denied_scope.json",
-        "unknown_version.json",
-    ):
-        fx = json.loads((ncp_fx_dir / name).read_text(encoding="utf-8"))
-        for ex in fx["exchanges"]:
-            req = ex["request"]
-            resp_payload = ex["response"]
-            client = NCPKnowledgeClient(
-                mode="mcp",
-                endpoint="http://127.0.0.1:4242/mcp",
-                principal=PrincipalContext("agent-a", "tok-a"),
-                max_retries=0,
-                http_post=lambda u, _p=resp_payload, **kw: _tools_list_with_changes()
-                if kw["json"].get("method") == "tools/list"
-                else _tool_resp(_p),
+
+def _round3_kafka_graph() -> dict[str, Any]:
+    a_prov = build_node_provenance(
+        node={"id": "A", "depends_on": []},
+        outputs={"schema": "orders-v1"},
+        upstream_output_fingerprints={},
+        input_revisions={"schema_rev": 1},
+        policy_version="p-v1",
+        scope={"pipeline_id": "demo-kafka", "workspace_id": "ws-1"},
+    )
+    b_prov = build_node_provenance(
+        node={"id": "B", "depends_on": ["A"]},
+        outputs={"brokers": 6},
+        upstream_output_fingerprints={"A": a_prov["output_fingerprint"]},
+        input_revisions={"size_rev": 7, "partition_count": 250},
+        policy_version="p-v1",
+        scope={"pipeline_id": "demo-kafka", "workspace_id": "ws-1"},
+    )
+    c_prov = build_node_provenance(
+        node={"id": "C", "depends_on": ["B"]},
+        outputs={"validated": True},
+        upstream_output_fingerprints={"B": b_prov["output_fingerprint"]},
+        input_revisions={"size_rev": 7},
+        policy_version="p-v1",
+        scope={"pipeline_id": "demo-kafka", "workspace_id": "ws-1"},
+    )
+    d_prov = build_node_provenance(
+        node={"id": "D", "depends_on": ["C"]},
+        outputs={},
+        upstream_output_fingerprints={"C": c_prov["output_fingerprint"]},
+        input_revisions={"size_rev": 7},
+        policy_version="p-v1",
+        scope={"pipeline_id": "demo-kafka", "workspace_id": "ws-1"},
+        pure=False,
+        effect_status="none",
+        approval_required=True,
+        approval_valid=True,
+        approval_revision=7,
+    )
+    return {
+        "task_id": "size",
+        "policy_version": "p-v1",
+        "scope": {"pipeline_id": "demo-kafka", "workspace_id": "ws-1"},
+        "graph_revision": 4,
+        "nodes": [
+            {"id": "A", "title": "Schema", "status": "completed", "depends_on": [], "execution_provenance": a_prov},
+            {"id": "B", "title": "Sizing", "status": "completed", "depends_on": ["A"], "execution_provenance": b_prov},
+            {"id": "C", "title": "Validate", "status": "completed", "depends_on": ["B"], "execution_provenance": c_prov},
+            {
+                "id": "D",
+                "title": "Deploy",
+                "status": "completed",
+                "depends_on": ["C"],
+                "pattern_config": {"pure": False, "effect_status": "none", "approval_required": True},
+                "execution_provenance": d_prov,
+            },
+        ],
+    }
+
+
+def _install_fake_slack_sdk(monkeypatch: pytest.MonkeyPatch, messages: list[dict[str, Any]]) -> None:
+    import sys
+    import types
+
+    class _FakeWebClient:
+        def __init__(self, *, token: str) -> None:
+            self.token = token
+
+        def chat_postMessage(self, **kwargs: Any) -> dict[str, Any]:
+            messages.append(dict(kwargs))
+            return {"ok": True, "channel": kwargs.get("channel"), "ts": f"{len(messages)}.0"}
+
+    slack_mod = types.ModuleType("slack_sdk")
+    web_mod = types.ModuleType("slack_sdk.web")
+    web_mod.WebClient = _FakeWebClient  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "slack_sdk", slack_mod)
+    monkeypatch.setitem(sys.modules, "slack_sdk.web", web_mod)
+
+
+def _install_round3_ncp_http(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    changes_pages: list[dict[str, Any]],
+    status_rev: int = 8,
+    status_val: str = "VALID",
+    requires_reval: bool = False,
+    status_error: str | None = None,
+) -> None:
+    import httpx
+
+    page_idx = {"n": 0}
+
+    def _post(url: str, **kw: Any) -> Any:
+        body = kw["json"]
+        method = body.get("method")
+        if method == "tools/list":
+            return _tools_list_with_changes()
+        params = body.get("params") or {}
+        name = params.get("name")
+        if name == "ncp_knowledge_changes":
+            if page_idx["n"] < len(changes_pages):
+                payload = changes_pages[page_idx["n"]]
+                page_idx["n"] += 1
+                return _tool_resp(payload)
+            last_cursor = changes_pages[-1]["next_cursor"] if changes_pages else "c0"
+            return _tool_resp(
+                {
+                    "version": 1,
+                    "pipeline_id": "demo-kafka",
+                    "events": [],
+                    "next_cursor": last_cursor,
+                    "has_more": False,
+                    "resync_required": False,
+                }
             )
-            res = client.fetch_changes(
-                pipeline_id=req["pipeline_id"],
-                cursor=req.get("cursor"),
-                limit=req.get("limit", 50),
+        if name == "ncp_knowledge_status":
+            if status_error is not None:
+                return _tool_resp({"available": False, "error": status_error})
+            return _tool_resp(
+                _status_payload(
+                    revision=status_rev,
+                    status=status_val,
+                    requires_revalidation=requires_reval,
+                )
             )
-            if name == "denied_scope.json":
-                assert res.ok is False
-                assert res.reason_code == "access_denied"
-            elif name == "unknown_version.json":
-                assert res.ok is False
-                assert res.reason_code == "unsupported_feed_version"
-            else:
-                assert res.ok is True, f"{name} failed: {res}"
-                assert res.version == 1
-                assert res.authorizes_write is False
+        if name == "ncp_knowledge_coverage":
+            return _tool_resp(_coverage_payload(item_status="verified"))
+        raise AssertionError(f"Unexpected MCP tool call: {name}")
+
+    monkeypatch.setattr(httpx, "post", _post)
+
+
+def test_round3_build_handler_real_executor_live_inputs_and_slack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Drive BuildHandler + real TaskGraphExecutor with NO injected runtime callbacks."""
+    from types import SimpleNamespace
+    from src.engine import Phase
+    from src.phases.build import BuildHandler
+
+    messages: list[dict[str, Any]] = []
+    _install_fake_slack_sdk(monkeypatch, messages)
+    monkeypatch.setenv("SARATHI_PHASE6_SUBSCRIPTIONS", "true")
+    monkeypatch.setenv("SARATHI_PHASE6_INTERVENTION", "true")
+    monkeypatch.setenv("SARATHI_PHASE6_NOTIFICATIONS", "true")
+    monkeypatch.setenv("AGENT_TOKEN", "tok-agent-a")
+    monkeypatch.setenv("SARATHI_SLACK_APP_TOKEN", "xapp-test")
+    monkeypatch.setenv("SARATHI_SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SARATHI_SLACK_TEAM_ID", "T123")
+    monkeypatch.setenv("SARATHI_SLACK_CHANNEL_IDS", "C_ALLOWED")
+    monkeypatch.setenv("SARATHI_SLACK_APPROVER_IDS", "U_APP")
+    monkeypatch.setenv("SARATHI_SLACK_WORKSPACE_ID", "ws-1")
+    monkeypatch.setenv("SARATHI_SLACK_DIAGNOSTIC_CHANNEL_ID", "C_ALLOWED")
+    monkeypatch.setenv("SARATHI_TASK_SCREEN_BASE_URL", "https://sarathi.internal")
+
+    change_page = {
+        "version": 1,
+        "pipeline_id": "demo-kafka",
+        "events": [
+            {
+                "event_id": "ev11",
+                "task_id": "size",
+                "kind": "source_changed",
+                "signal": "recheck",
+                "revision": 8,
+                "reason": "revision_changed",
+                "observed_at": "2026-12-29T18:00:00Z",
+            }
+        ],
+        "next_cursor": "c11",
+        "has_more": False,
+        "resync_required": False,
+    }
+    _install_round3_ncp_http(monkeypatch, changes_pages=[change_page], status_rev=8)
+
+    pack_file = tmp_path / "pack" / "policy.yaml"
+    pack_file.parent.mkdir(parents=True, exist_ok=True)
+    pack_file.write_text("", encoding="utf-8")
+    pack = SimpleNamespace(
+        protected_execution={
+            "enabled": True,
+            "mode": "protected",
+            "pipeline_id": "demo-kafka",
+            "expected_contract_revision": 8,
+            "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+            "principal_name": "agent-a",
+            "principal_token_env": "AGENT_TOKEN",
+            "endpoint": "http://127.0.0.1:4242/mcp",
+            "max_retries": 0,
+        },
+        workflow_patterns={},
+        task_tracking={},
+        escalation={},
+        path=pack_file,
+    )
+
+    dispatched: list[str] = []
+    target_writes = {"count": 0}
+
+    class _RecordingDispatcher:
+        def dispatch(self, request: Any) -> DispatchResponse:
+            dispatched.append(request.task_id)
+            if request.task_id == "D":
+                target_writes["count"] += 1
+            return DispatchResponse(
+                success=True,
+                outputs={"brokers": 12} if request.task_id == "B" else {"validated": True},
+                evidence={"verified": True},
+                artifacts={
+                    "input_revisions": {"size_rev": 8, "partition_count": 500}
+                    if request.task_id == "B"
+                    else {"size_rev": 8}
+                },
+            )
+
+    task = SimpleNamespace(
+        task_id="size",
+        description="Scale kafka",
+        phase_results=[],
+        task_graph_state=_round3_kafka_graph(),
+        harness_config=None,
+        workspace_id="ws-1",
+        project_id="proj-1",
+        protected_state={
+            "mode": "protected",
+            "pipeline_id": "demo-kafka",
+            "live_input_revisions": {"schema_rev": 1, "size_rev": 8, "partition_count": 500},
+            "node_approvals": {"D": {"valid": True, "revision": 7}},
+        },
+    )
+
+    # Normal BuildHandler path: NO slack_runner, NO deliver_diagnostic_fn, NO live_inputs_fn injected.
+    result = BuildHandler(pack, dispatcher=_RecordingDispatcher()).execute(task, Phase.BUILD)  # type: ignore[arg-type]
+    assert dispatched == ["B", "C"]
+    assert target_writes["count"] == 0
+    statuses = {n["id"]: n["status"] for n in result.artifacts["task_graph_state"]["nodes"]}
+    assert statuses == {"A": "completed", "B": "completed", "C": "completed", "D": "waiting_human"}
+
+    # One redacted, read-only alert delivered to allowed channel with zero action blocks.
+    assert len(messages) == 1
+    assert messages[0]["channel"] == "C_ALLOWED"
+    assert "REUSE=1, RERUN=2, REVIEW=1, RECONCILE=0" in messages[0]["text"]
+    assert "https://sarathi.internal/task/size" in messages[0]["text"]
+    assert not any(b.get("type") == "actions" for b in messages[0]["blocks"])
+
+    # Restart with same state dir & re-emitted event ev11: deduplicated (zero duplicate alerts).
+    phase6_dir = pack_file.parent / ".sarathi" / "phase6"
+    persisted = read_persisted_status_snapshot_readonly(phase6_dir, "size", expected_workspace_id="ws-1")
+    assert persisted is not None
+    assert persisted["selective_resume"]["counts"] == {"REUSE": 1, "RERUN": 2, "REVIEW": 1, "RECONCILE": 0}
+
+    _install_round3_ncp_http(monkeypatch, changes_pages=[change_page], status_rev=8)
+    # Force reset of cursor file by invoking a fresh store state copy keeping alert_dedup_ids.
+    restarted_store = AtomicSubscriberStore(phase6_dir)
+    scope = CursorScope(workspace_id="ws-1", project_id="proj-1", principal_name="agent-a", pipeline_id="demo-kafka")
+    st = restarted_store.load(scope)
+    assert len(st.alert_dedup_ids) == 1
+    st.cursor = None
+    st.seen_event_ids = []
+    restarted_store.save(st)
+
+    task_restart = SimpleNamespace(
+        task_id="size",
+        description="Scale kafka",
+        phase_results=[],
+        task_graph_state=_round3_kafka_graph(),
+        harness_config=None,
+        workspace_id="ws-1",
+        project_id="proj-1",
+        protected_state=dict(task.protected_state),
+    )
+    BuildHandler(pack, dispatcher=_RecordingDispatcher()).execute(task_restart, Phase.BUILD)  # type: ignore[arg-type]
+    assert len(messages) == 1
+
+    # Denied channel receives ZERO alerts.
+    denied_pack_file = tmp_path / "denied_pack" / "policy.yaml"
+    denied_pack_file.parent.mkdir(parents=True, exist_ok=True)
+    denied_pack_file.write_text("", encoding="utf-8")
+    denied_pack = SimpleNamespace(**{**pack.__dict__, "path": denied_pack_file})
+    _install_round3_ncp_http(monkeypatch, changes_pages=[change_page], status_rev=8)
+    monkeypatch.setenv("SARATHI_SLACK_DIAGNOSTIC_CHANNEL_ID", "C_DENIED")
+    task_denied = SimpleNamespace(
+        task_id="size",
+        description="Scale kafka",
+        phase_results=[],
+        task_graph_state=_round3_kafka_graph(),
+        harness_config=None,
+        workspace_id="ws-1",
+        project_id="proj-1",
+        protected_state=dict(task.protected_state),
+    )
+    BuildHandler(denied_pack, dispatcher=_RecordingDispatcher()).execute(task_denied, Phase.BUILD)  # type: ignore[arg-type]
+    assert len(messages) == 1
+
+    # Wrong workspace receives ZERO alerts.
+    ws_pack_file = tmp_path / "ws_pack" / "policy.yaml"
+    ws_pack_file.parent.mkdir(parents=True, exist_ok=True)
+    ws_pack_file.write_text("", encoding="utf-8")
+    ws_pack = SimpleNamespace(**{**pack.__dict__, "path": ws_pack_file})
+    _install_round3_ncp_http(monkeypatch, changes_pages=[change_page], status_rev=8)
+    monkeypatch.setenv("SARATHI_SLACK_DIAGNOSTIC_CHANNEL_ID", "C_ALLOWED")
+    task_wrong_ws = SimpleNamespace(
+        task_id="size",
+        description="Scale kafka",
+        phase_results=[],
+        task_graph_state=_round3_kafka_graph(),
+        harness_config=None,
+        workspace_id="ws-other",
+        project_id="proj-1",
+        protected_state=dict(task.protected_state),
+    )
+    BuildHandler(ws_pack, dispatcher=_RecordingDispatcher()).execute(task_wrong_ws, Phase.BUILD)  # type: ignore[arg-type]
+    assert len(messages) == 1
+
+
+@pytest.mark.parametrize(
+    "protected_state",
+    [
+        {"mode": "protected", "pipeline_id": "demo-kafka"},
+        {"mode": "protected", "pipeline_id": "demo-kafka", "live_input_revisions": {"schema_rev": 1, "size_rev": 8, "partition_count": None}},
+    ],
+)
+def test_round3_build_handler_pauses_when_live_input_revision_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    protected_state: dict[str, Any],
+):
+    from types import SimpleNamespace
+    from src.engine import Phase
+    from src.phases.build import BuildHandler
+
+    monkeypatch.setenv("SARATHI_PHASE6_SUBSCRIPTIONS", "true")
+    monkeypatch.setenv("SARATHI_PHASE6_INTERVENTION", "true")
+    monkeypatch.setenv("SARATHI_PHASE6_NOTIFICATIONS", "false")
+    monkeypatch.setenv("AGENT_TOKEN", "tok-agent-a")
+    _install_round3_ncp_http(
+        monkeypatch,
+        changes_pages=[
+            {
+                "version": 1,
+                "pipeline_id": "demo-kafka",
+                "events": [
+                    {
+                        "event_id": "ev20",
+                        "task_id": "size",
+                        "kind": "source_changed",
+                        "signal": "recheck",
+                        "revision": 8,
+                        "reason": "revision_changed",
+                        "observed_at": "2026-12-29T18:00:00Z",
+                    }
+                ],
+                "next_cursor": "c20",
+                "has_more": False,
+                "resync_required": False,
+            }
+        ],
+        status_rev=8,
+    )
+
+    pack_file = tmp_path / "pack" / "policy.yaml"
+    pack_file.parent.mkdir(parents=True, exist_ok=True)
+    pack_file.write_text("", encoding="utf-8")
+    pack = SimpleNamespace(
+        protected_execution={
+            "enabled": True,
+            "mode": "protected",
+            "pipeline_id": "demo-kafka",
+            "expected_contract_revision": 8,
+            "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+            "principal_name": "agent-a",
+            "principal_token_env": "AGENT_TOKEN",
+            "endpoint": "http://127.0.0.1:4242/mcp",
+            "max_retries": 0,
+        },
+        workflow_patterns={},
+        task_tracking={},
+        escalation={},
+        path=pack_file,
+    )
+    dispatched: list[str] = []
+
+    class _NoDispatch:
+        def dispatch(self, request: Any) -> DispatchResponse:
+            dispatched.append(request.task_id)
+            return DispatchResponse(success=True, outputs={}, evidence={})
+
+    task = SimpleNamespace(
+        task_id="size",
+        description="Scale kafka",
+        phase_results=[],
+        task_graph_state=_round3_kafka_graph(),
+        harness_config=None,
+        workspace_id="ws-1",
+        project_id="proj-1",
+        protected_state=protected_state,
+    )
+    result = BuildHandler(pack, dispatcher=_NoDispatch()).execute(task, Phase.BUILD)  # type: ignore[arg-type]
+    assert dispatched == []
+    nodes_by_id = {n["id"]: n for n in result.artifacts["task_graph_state"]["nodes"]}
+    assert nodes_by_id["B"]["status"] == "waiting_human"
+    assert nodes_by_id["B"]["resume_decision"] == "REVIEW"
+    assert nodes_by_id["C"]["status"] == "waiting_human"
+    assert nodes_by_id["D"]["status"] == "waiting_human"
+    if "live_input_revisions" not in protected_state:
+        assert nodes_by_id["A"]["status"] == "waiting_human"
+        assert nodes_by_id["A"]["resume_reason_code"] == "input_revisions_unavailable"
+        assert nodes_by_id["B"]["resume_reason_code"] == "upstream_requires_review"
+    else:
+        assert nodes_by_id["A"]["status"] == "completed"
+        assert nodes_by_id["B"]["resume_reason_code"] == "input_revisions_unavailable"
+
+
+def test_round3_build_handler_pauses_on_auth_denied_status_recheck(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+    from src.engine import Phase
+    from src.phases.build import BuildHandler
+
+    monkeypatch.setenv("SARATHI_PHASE6_SUBSCRIPTIONS", "true")
+    monkeypatch.setenv("SARATHI_PHASE6_INTERVENTION", "true")
+    monkeypatch.setenv("SARATHI_PHASE6_NOTIFICATIONS", "false")
+    monkeypatch.setenv("AGENT_TOKEN", "tok-agent-a")
+    _install_round3_ncp_http(
+        monkeypatch,
+        changes_pages=[
+            {
+                "version": 1,
+                "pipeline_id": "demo-kafka",
+                "events": [
+                    {
+                        "event_id": "ev21",
+                        "task_id": "size",
+                        "kind": "source_changed",
+                        "signal": "recheck",
+                        "revision": 8,
+                        "reason": "revision_changed",
+                        "observed_at": "2026-12-29T18:00:00Z",
+                    }
+                ],
+                "next_cursor": "c21",
+                "has_more": False,
+                "resync_required": False,
+            }
+        ],
+        status_error="access_denied",
+    )
+
+    pack_file = tmp_path / "pack" / "policy.yaml"
+    pack_file.parent.mkdir(parents=True, exist_ok=True)
+    pack_file.write_text("", encoding="utf-8")
+    pack = SimpleNamespace(
+        protected_execution={
+            "enabled": True,
+            "mode": "protected",
+            "pipeline_id": "demo-kafka",
+            "expected_contract_revision": 8,
+            "requirements": [{"key": "partition_count", "scope_id": "demo-kafka"}],
+            "principal_name": "agent-a",
+            "principal_token_env": "AGENT_TOKEN",
+            "endpoint": "http://127.0.0.1:4242/mcp",
+            "max_retries": 0,
+        },
+        workflow_patterns={},
+        task_tracking={},
+        escalation={},
+        path=pack_file,
+    )
+    dispatched: list[str] = []
+
+    class _NoDispatch:
+        def dispatch(self, request: Any) -> DispatchResponse:
+            dispatched.append(request.task_id)
+            return DispatchResponse(success=True, outputs={}, evidence={})
+
+    task = SimpleNamespace(
+        task_id="size",
+        description="Scale kafka",
+        phase_results=[],
+        task_graph_state=_round3_kafka_graph(),
+        harness_config=None,
+        workspace_id="ws-1",
+        project_id="proj-1",
+        protected_state={
+            "mode": "protected",
+            "pipeline_id": "demo-kafka",
+            "live_input_revisions": {"schema_rev": 1, "size_rev": 8, "partition_count": 500},
+        },
+    )
+    result = BuildHandler(pack, dispatcher=_NoDispatch()).execute(task, Phase.BUILD)  # type: ignore[arg-type]
+    assert dispatched == []
+    nodes_by_id = {n["id"]: n for n in result.artifacts["task_graph_state"]["nodes"]}
+    assert nodes_by_id["A"]["status"] == "waiting_human"
+    assert nodes_by_id["A"]["resume_reason_code"] == "input_revisions_unavailable"
+    assert nodes_by_id["B"]["status"] == "waiting_human"
+    assert nodes_by_id["B"]["resume_reason_code"] == "upstream_requires_review"
+
+
+@pytest.mark.parametrize("fixture_name", _NCP_PR94_FIXTURES)
+def test_merged_ncp_pr94_contract_fixtures_accepted(fixture_name: str):
+    """Verify Sarathi client parses every merged NCP #94 knowledge_changes_v1 fixture."""
+    env_dir = os.environ.get("SARATHI_NCP_FIXTURES_DIR", "").strip()
+    if env_dir:
+        ncp_fx_dir = Path(env_dir)
+        assert ncp_fx_dir.is_dir(), f"SARATHI_NCP_FIXTURES_DIR does not exist: {ncp_fx_dir}"
+    else:
+        ncp_fx_dir = (
+            Path(__file__).resolve().parents[2]
+            / "neural-context-protocol"
+            / "tests"
+            / "fixtures"
+            / "knowledge_changes_v1"
+        )
+        if not ncp_fx_dir.is_dir():
+            pytest.skip("Sibling neural-context-protocol checkout not present and SARATHI_NCP_FIXTURES_DIR unset")
+
+    fixture_path = ncp_fx_dir / fixture_name
+    assert fixture_path.is_file(), f"Missing NCP PR #94 fixture: {fixture_path}"
+    fx = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert fx.get("exchanges"), f"Fixture {fixture_name} contains no exchanges"
+    for ex in fx["exchanges"]:
+        req = ex["request"]
+        resp_payload = ex["response"]
+        client = NCPKnowledgeClient(
+            mode="mcp",
+            endpoint="http://127.0.0.1:4242/mcp",
+            principal=PrincipalContext("agent-a", "tok-a"),
+            max_retries=0,
+            http_post=lambda u, _p=resp_payload, **kw: _tools_list_with_changes()
+            if kw["json"].get("method") == "tools/list"
+            else _tool_resp(_p),
+        )
+        res = client.fetch_changes(
+            pipeline_id=req["pipeline_id"],
+            cursor=req.get("cursor"),
+            limit=req.get("limit", 50),
+        )
+        if fixture_name == "denied_scope.json":
+            assert res.ok is False
+            assert res.reason_code == "access_denied"
+        elif fixture_name == "unknown_version.json":
+            assert res.ok is False
+            assert res.reason_code == "unsupported_feed_version"
+        else:
+            assert res.ok is True, f"{fixture_name} failed: {res}"
+            assert res.version == 1
+            assert res.authorizes_write is False
+
 
 

@@ -279,20 +279,38 @@ def _scope_differs(saved_scope: Mapping[str, Any], live_scope: Mapping[str, str]
     return False
 
 
-def _inputs_changed(
+def _evaluate_inputs(
     saved_inputs: Mapping[str, Any],
     live_inputs: Mapping[str, int | str] | None,
-) -> list[str]:
-    if not saved_inputs or live_inputs is None:
-        return []
+) -> tuple[list[str], list[str]]:
+    """Return ``(changed_keys, unverifiable_keys)`` for required saved inputs.
+
+    If a node has saved required inputs and live input revisions are missing,
+    omitted, ``None``, boolean, non-scalar, or blank, those keys are reported as
+    unverifiable so the planner pauses for review instead of reusing blindly.
+    """
+    if not saved_inputs:
+        return [], []
+    if live_inputs is None:
+        return [], sorted(str(k) for k in saved_inputs)
     changed: list[str] = []
+    unverifiable: list[str] = []
     for key, saved_val in saved_inputs.items():
         if key not in live_inputs:
-            changed.append(str(key))
+            unverifiable.append(str(key))
             continue
-        if live_inputs[key] != saved_val:
+        live_val = live_inputs[key]
+        if (
+            live_val is None
+            or isinstance(live_val, bool)
+            or not isinstance(live_val, (int, str))
+            or (isinstance(live_val, str) and not live_val.strip())
+        ):
+            unverifiable.append(str(key))
+            continue
+        if live_val != saved_val:
             changed.append(str(key))
-    return sorted(changed)
+    return sorted(changed), sorted(unverifiable)
 
 
 def plan_selective_resume(
@@ -523,7 +541,7 @@ def plan_selective_resume(
             continue
 
         # 7. Check upstream output changes & input revisions.
-        changed_inputs = _inputs_changed(saved_inputs, live_input_revisions)
+        changed_inputs, unverifiable_inputs = _evaluate_inputs(saved_inputs, live_input_revisions)
         saved_policy = str(prov_map.get("policy_version") or "")
         policy_changed = live_policy_version is not None and saved_policy != str(live_policy_version)
 
@@ -571,6 +589,7 @@ def plan_selective_resume(
                 or rev_missing
                 or rev_stale
                 or changed_inputs
+                or unverifiable_inputs
                 or policy_changed
                 or upstream_fp_changed
                 or upstream_needs_review
@@ -582,7 +601,15 @@ def plan_selective_resume(
                     else (
                         "approval_revision_missing"
                         if rev_missing
-                        else ("approval_expired" if approval_valid is False else "approval_required")
+                        else (
+                            "approval_expired"
+                            if approval_valid is False
+                            else (
+                                "input_revisions_unavailable"
+                                if unverifiable_inputs and approval_valid is True
+                                else "approval_required"
+                            )
+                        )
                     )
                 )
                 _record(
@@ -596,15 +623,28 @@ def plan_selective_resume(
         if is_committed:
             if (
                 changed_inputs
+                or unverifiable_inputs
                 or policy_changed
                 or upstream_fp_changed
                 or evidence_invalid
                 or upstream_needs_review
                 or not bool(prov_map.get("artifact_verified", True))
             ):
+                reason = (
+                    "input_revisions_unavailable"
+                    if unverifiable_inputs
+                    and not (
+                        changed_inputs
+                        or policy_changed
+                        or upstream_fp_changed
+                        or evidence_invalid
+                        or upstream_needs_review
+                    )
+                    else "committed_effect_inputs_changed"
+                )
                 _record(
                     "REVIEW",
-                    "committed_effect_inputs_changed",
+                    reason,
                     "Effect is already committed; never replay it as a pure step. Pause for operator review/reconciliation.",
                 )
             else:
@@ -625,7 +665,14 @@ def plan_selective_resume(
             )
             continue
 
-        # 12. Pure step rerun triggers: input revisions, upstream output changes, policy, evidence, artifact.
+        # 12. Pure step rerun/review triggers: unverifiable inputs pause for review; changed inputs rerun.
+        if unverifiable_inputs:
+            _record(
+                "REVIEW",
+                "input_revisions_unavailable",
+                f"Required input revisions cannot be verified ({', '.join(unverifiable_inputs)}); pause for review before reusing this artifact.",
+            )
+            continue
         if changed_inputs:
             _record(
                 "RERUN",

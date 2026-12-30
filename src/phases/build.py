@@ -81,9 +81,11 @@ class BuildHandler:
         ncp_artifact_adapter=None,
         ncp_whisper_router=None,
         ncp_persistence_adapter=None,
+        slack_runner=None,
     ):
         self.policy_pack = policy_pack
         self.dispatcher = dispatcher
+        self.slack_runner = slack_runner
         patterns_policy = WorkflowPatternsPolicy.from_policy_section(
             getattr(policy_pack, "workflow_patterns", {}) or {}
         )
@@ -189,7 +191,11 @@ class BuildHandler:
                 from src.runtime.phase6_runtime import build_phase6_runtime
             except ImportError:
                 from runtime.phase6_runtime import build_phase6_runtime  # type: ignore[no-redef]
-            phase6_runtime = build_phase6_runtime(self.policy_pack, task)
+            phase6_runtime = build_phase6_runtime(
+                self.policy_pack,
+                task,
+                slack_runner=self.slack_runner,
+            )
         graph_execution = (
             self.graph_executor.execute_some(
                 task_graph,

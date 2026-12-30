@@ -417,6 +417,8 @@ class PersistenceManager:
             "current_phase": task.current_phase.value if task.current_phase else None,
             "task_class": getattr(task, "task_class", TaskClass.ANALYSIS).value,
             "pipeline_id": getattr(task, "pipeline_id", None),
+            "workspace_id": getattr(task, "workspace_id", None),
+            "project_id": getattr(task, "project_id", None),
             "protected_state": getattr(task, "protected_state", None),
             "harness_config": harness_dict,
             "provider_session_ids": task.provider_session_ids,
@@ -473,6 +475,8 @@ class PersistenceManager:
                 crash_reconciliation=task_data.get("crash_reconciliation"),
                 provider_session_ids=task_data.get("provider_session_ids", {}),
                 pipeline_id=task_data.get("pipeline_id"),
+                workspace_id=task_data.get("workspace_id"),
+                project_id=task_data.get("project_id"),
                 protected_state=task_data.get("protected_state"),
             )
 
@@ -559,6 +563,8 @@ class TaskContext:
     # protected-execution state (mode, requirements, revision, pause reason,
     # approval, idempotency key, context_ids, and redacted audit events).
     pipeline_id: str | None = None
+    workspace_id: str | None = None
+    project_id: str | None = None
     protected_state: dict[str, Any] | None = None
     # Why run_task/resume_task returned early this call: "cancelled",
     # "timeout", "rejected", "approval_required", or "protected_execution_paused".

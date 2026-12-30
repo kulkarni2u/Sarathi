@@ -1814,4 +1814,208 @@ def test_merged_ncp_pr94_contract_fixtures_accepted(fixture_name: str):
             assert res.authorizes_write is False
 
 
+def test_p1_protected_task_state_round_trip_and_legacy_omission():
+    """ProtectedTaskState preserves Phase 6 fields when set and omits them when unset."""
+    from src.protected_execution import ProtectedTaskState
 
+    legacy = ProtectedTaskState.from_dict(
+        {"mode": "protected", "pipeline_id": "demo-kafka", "task_id": "size"}
+    ).to_dict()
+    for key in (
+        "live_input_revisions",
+        "input_revisions",
+        "node_approvals",
+        "node_claims",
+        "slack_channel_id",
+        "slack_team_id",
+        "task_screen_base_url",
+    ):
+        assert key not in legacy
+
+    rich_raw = {
+        "mode": "protected",
+        "pipeline_id": "demo-kafka",
+        "task_id": "size",
+        "live_input_revisions": {"schema_rev": 1, "partition_count": None},
+        "input_revisions": {"schema_rev": 1, "partition_count": 250},
+        "node_approvals": {"D": {"valid": True, "revision": 7}, "E": False, "F": None},
+        "node_claims": {"W": "committed"},
+        "slack_channel_id": "C_ALLOWED",
+        "slack_team_id": "T123",
+        "task_screen_base_url": "https://sarathi.internal",
+    }
+    state = ProtectedTaskState.from_dict(rich_raw)
+    # Mutating original input must not mutate deserialized state.
+    rich_raw["node_approvals"]["D"]["revision"] = 99  # type: ignore[index]
+    rich_raw["live_input_revisions"]["schema_rev"] = 99  # type: ignore[index]
+
+    dumped = state.to_dict()
+    assert dumped["live_input_revisions"] == {"schema_rev": 1, "partition_count": None}
+    assert dumped["input_revisions"] == {"schema_rev": 1, "partition_count": 250}
+    assert dumped["node_approvals"] == {"D": {"valid": True, "revision": 7}, "E": False, "F": None}
+    assert dumped["node_claims"] == {"W": "committed"}
+    assert dumped["slack_channel_id"] == "C_ALLOWED"
+    assert dumped["slack_team_id"] == "T123"
+    assert dumped["task_screen_base_url"] == "https://sarathi.internal"
+
+    # Explicit empty live_input_revisions dict must stay present (not collapse to None).
+    empty_live = ProtectedTaskState.from_dict(
+        {"mode": "protected", "pipeline_id": "demo-kafka", "live_input_revisions": {}}
+    ).to_dict()
+    assert "live_input_revisions" in empty_live
+    assert empty_live["live_input_revisions"] == {}
+
+
+def test_p1_engine_persistence_and_build_handler_use_real_task_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Real TaskContext survives Engine._resolve_protected_execution + PersistenceManager into BuildHandler."""
+    from src.engine import Engine, PersistenceManager, Phase, TaskContext
+    from src.phases.build import BuildHandler
+    from src.runtime import build_phase6_runtime
+
+    messages: list[dict[str, Any]] = []
+    _install_fake_slack_sdk(monkeypatch, messages)
+    monkeypatch.setenv("SARATHI_PHASE6_SUBSCRIPTIONS", "true")
+    monkeypatch.setenv("SARATHI_PHASE6_INTERVENTION", "true")
+    monkeypatch.setenv("SARATHI_PHASE6_NOTIFICATIONS", "true")
+    monkeypatch.setenv("AGENT_TOKEN", "tok-agent-a")
+    monkeypatch.setenv("SARATHI_SLACK_APP_TOKEN", "xapp-test")
+    monkeypatch.setenv("SARATHI_SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SARATHI_SLACK_TEAM_ID", "T123")
+    monkeypatch.setenv("SARATHI_SLACK_CHANNEL_IDS", "C_ALLOWED")
+    monkeypatch.setenv("SARATHI_SLACK_APPROVER_IDS", "U_APP")
+    monkeypatch.setenv("SARATHI_SLACK_WORKSPACE_ID", "ws-1")
+
+    change_page = {
+        "version": 1,
+        "pipeline_id": "demo-kafka",
+        "events": [
+            {
+                "event_id": "ev-real-1",
+                "task_id": "size",
+                "kind": "source_changed",
+                "signal": "recheck",
+                "revision": 8,
+                "reason": "revision_changed",
+                "observed_at": "2026-12-29T18:00:00Z",
+            }
+        ],
+        "next_cursor": "c-real-1",
+        "has_more": False,
+        "resync_required": False,
+    }
+    _install_round3_ncp_http(monkeypatch, changes_pages=[change_page], status_rev=8)
+
+    pack_dir = tmp_path / "policy-pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    (pack_dir / "protected-execution.md").write_text(
+        "```yaml\n"
+        "enabled: true\n"
+        "mode: protected\n"
+        "pipeline_id: demo-kafka\n"
+        "expected_contract_revision: 8\n"
+        "principal_name: agent-a\n"
+        "principal_token_env: AGENT_TOKEN\n"
+        "endpoint: http://127.0.0.1:4242/mcp\n"
+        "max_retries: 0\n"
+        "requirements:\n"
+        "  - key: partition_count\n"
+        "    scope_id: demo-kafka\n"
+        "```\n",
+        encoding="utf-8",
+    )
+
+    graph = _round3_kafka_graph()
+    # Add an already-committed write node whose claim lives in protected_state.node_claims.
+    w_prov = build_node_provenance(
+        node={"id": "W", "depends_on": []},
+        outputs={"written": True},
+        upstream_output_fingerprints={},
+        input_revisions={"size_rev": 7},
+        policy_version="p-v1",
+        scope={"pipeline_id": "demo-kafka", "workspace_id": "ws-1"},
+        effect_status="committed",
+    )
+    graph["nodes"].append(
+        {"id": "W", "title": "Committed write", "status": "completed", "depends_on": [], "execution_provenance": w_prov}
+    )
+
+    task = TaskContext(
+        task_id="size",
+        description="Scale kafka",
+        workspace_id="ws-1",
+        project_id="proj-1",
+        pipeline_id="demo-kafka",
+        task_graph_state=graph,
+        protected_state={
+            "mode": "protected",
+            "pipeline_id": "demo-kafka",
+            "task_id": "size",
+            "live_input_revisions": {"schema_rev": 1, "size_rev": 8, "partition_count": 500},
+            "node_approvals": {"D": {"valid": True, "revision": 7}},
+            "node_claims": {"W": "committed"},
+            "slack_channel_id": "C_ALLOWED",
+            "slack_team_id": "T123",
+            "task_screen_base_url": "https://sarathi.internal",
+        },
+    )
+
+    engine = Engine(policy_pack_path=str(pack_dir))
+    # Execute the exact engine conversion that previously dropped Phase 6 fields.
+    _policy, pe_state = engine._resolve_protected_execution(task)
+    assert pe_state.live_input_revisions == {"schema_rev": 1, "size_rev": 8, "partition_count": 500}
+    assert pe_state.node_approvals == {"D": {"valid": True, "revision": 7}}
+    assert pe_state.node_claims == {"W": "committed"}
+    assert task.protected_state["live_input_revisions"] == {"schema_rev": 1, "size_rev": 8, "partition_count": 500}
+    assert task.protected_state["node_approvals"] == {"D": {"valid": True, "revision": 7}}
+    assert task.protected_state["node_claims"] == {"W": "committed"}
+
+    # Persist and reload the real TaskContext from disk.
+    pm = PersistenceManager(storage_path=str(tmp_path / "tasks"))
+    pm.save_task(task)
+    reloaded = pm.load_task("size")
+    assert reloaded is not None
+    assert reloaded.workspace_id == "ws-1"
+    assert reloaded.project_id == "proj-1"
+    assert reloaded.protected_state is not None
+    assert reloaded.protected_state["live_input_revisions"] == {"schema_rev": 1, "size_rev": 8, "partition_count": 500}
+    assert reloaded.protected_state["node_approvals"] == {"D": {"valid": True, "revision": 7}}
+    assert reloaded.protected_state["node_claims"] == {"W": "committed"}
+
+    # Confirm build_phase6_runtime reads the real workspace_id/project_id scope from reloaded TaskContext.
+    rt = build_phase6_runtime(engine.policy_pack, reloaded, state_dir=tmp_path / "phase6")
+    assert rt is not None
+    assert rt.scope.workspace_id == "ws-1"
+    assert rt.scope.project_id == "proj-1"
+    assert rt._current_live_inputs() == {"schema_rev": 1, "size_rev": 8, "partition_count": 500}
+    assert rt._current_approvals() == {"D": {"valid": True, "revision": 7}}
+    assert rt._current_claims() == {"W": "committed"}
+
+    # Run BuildHandler with the real TaskGraphExecutor and NO injected callbacks.
+    dispatched: list[str] = []
+
+    class _RecordingDispatcher:
+        def dispatch(self, request: Any) -> DispatchResponse:
+            dispatched.append(request.task_id)
+            return DispatchResponse(
+                success=True,
+                outputs={"brokers": 12} if request.task_id == "B" else {"validated": True},
+                evidence={"verified": True},
+                artifacts={
+                    "input_revisions": {"size_rev": 8, "partition_count": 500}
+                    if request.task_id == "B"
+                    else {"size_rev": 8}
+                },
+            )
+
+    result = BuildHandler(engine.policy_pack, dispatcher=_RecordingDispatcher()).execute(reloaded, Phase.BUILD)
+    assert dispatched == ["B", "C"]
+    statuses = {n["id"]: n["status"] for n in result.artifacts["task_graph_state"]["nodes"]}
+    # A reused, B & C rerun, D waits for fresh approval, committed W paused for review (never replayed).
+    assert statuses == {"A": "completed", "B": "completed", "C": "completed", "D": "waiting_human", "W": "waiting_human"}
+    assert len(messages) == 1
+    assert messages[0]["channel"] == "C_ALLOWED"
+    assert "https://sarathi.internal/task/size" in messages[0]["text"]
+    assert not any(b.get("type") == "actions" for b in messages[0]["blocks"])

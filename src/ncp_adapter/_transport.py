@@ -696,6 +696,47 @@ class NCPTransportMixin:
             raise RuntimeError(f"NCP MCP record_outcome failed: {response['error']}")
         return _mcp_tool_result(response)
 
+    def _call_intelligence_report(
+        self,
+        *,
+        pipeline_id: str,
+        record: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Call NCP ``ncp_intelligence_report {pipeline_id, record}`` over MCP.
+
+        Returns NCP's status dict (``accepted``, ``duplicate``, ``quarantined``,
+        ``rejected``, or ``unavailable``). Never mutates trust or ranking.
+        """
+        if self.mode != "mcp":
+            return {"status": "unavailable", "error": "unsupported_transport"}
+        import httpx
+        try:
+            payload = {
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {
+                    "name": "ncp_intelligence_report",
+                    "arguments": {"pipeline_id": pipeline_id, "record": record},
+                },
+                "id": 1,
+            }
+            resp = httpx.post(
+                self.endpoint,
+                headers=self._auth_headers(),
+                json=payload,
+                timeout=_TRANSPORT_TIMEOUT,
+            )
+            resp.raise_for_status()
+            response = resp.json()
+        except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException):
+            return {"status": "unavailable", "error": "transport_error"}
+        if "error" in response:
+            return {"status": "unavailable", "error": "rpc_error"}
+        result = _mcp_tool_result(response)
+        if not isinstance(result, dict) or not result.get("status"):
+            return {"status": "unavailable", "error": "malformed_response"}
+        return result
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------

@@ -1,0 +1,31 @@
+{
+  "scenario": "sarathi_phase7_edge_cases",
+  "description": "Sarathi-only edge cases kept separate from NCP's published intelligence_v1 fixtures.",
+  "legacy_ncp_response": {
+    "context": "[NCP:BUDGET] ctx_used:0.10 steps:1/? elapsed:1s pressure:low\n\n[NCP:CONSCIOUS]\nid:s.pravaha role:build ncp_v:1.0\ntask:t1\n\n[NCP:SUBCONSCIOUS]\nchunk:sub_legacy layer:semantic src:tool_result trust:0.80\n  legacy memory line\n",
+    "retrieved_chunk_ids": ["sub_legacy"]
+  },
+  "retrieval_error_response": {
+    "context": "[NCP:SUBCONSCIOUS]\nchunk:p1 layer:semantic src:tool_result trust:0.90\n  required policy\n",
+    "retrieved_chunk_ids": ["p1"],
+    "retrieval": null,
+    "retrieval_error": "ledger_unavailable"
+  },
+  "refusal_required_unavailable": {
+    "context": "",
+    "pending_whisper_ids": [],
+    "retrieved_chunk_ids": [],
+    "retrieval": null,
+    "required_unavailable": ["chunk-missing"]
+  },
+  "refusal_insufficient_budget": {
+    "context": "",
+    "pending_whisper_ids": [],
+    "retrieved_chunk_ids": [],
+    "retrieval": null,
+    "insufficient_budget": {
+      "required_tokens": 612,
+      "budget_tokens": 1
+    }
+  }
+}

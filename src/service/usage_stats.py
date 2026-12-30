@@ -358,6 +358,14 @@ def build_phase7_comparison_stats(
         cand: dict[str, Any] = raw_cand if isinstance(raw_cand, dict) else {}
         classes[task_class] = {
             "pair_count": entry.get("pair_count", 0),
+            "matched_pairs": entry.get("matched_pairs", entry.get("pair_count", 0)),
+            "comparable_measured_pairs": entry.get("comparable_measured_pairs", 0),
+            "incomplete_usage_pairs": entry.get("incomplete_usage_pairs", 0),
+            "missing_arms": entry.get("missing_arms", 0),
+            "duplicate_arms": entry.get("duplicate_arms", 0),
+            "mismatched_arms": entry.get("mismatched_arms", 0),
+            "measured_coverage_complete": bool(entry.get("measured_coverage_complete", False)),
+            "label": entry.get("label", "exploratory"),
             "fixed_tokens_per_success": fixed.get("tokens_per_success"),
             "candidate_tokens_per_success": cand.get("tokens_per_success"),
             "savings": entry.get("savings"),

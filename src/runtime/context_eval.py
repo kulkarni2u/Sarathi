@@ -1,16 +1,20 @@
 """Phase 7B frozen-task evaluation, replay isolation, and paired comparison runner.
 
-Design rules (``Antigravity_Sarathi_Phases_7B-9B.pdf`` & ``Shared_Architecture_Phases_7-9.pdf``):
-- Assign a ``TaskClass`` before dispatch using only observable scope and change type.
-- Compare distinct task classes separately (never pool a localized PR with a migration).
-- Pair fixed and candidate runs on identical frozen tasks and alternate order
-  (``fixed, candidate`` on even pairs; ``candidate, fixed`` on odd pairs).
-- Include planning, verification, and retries in token totals.
-- Separate ``measured``, ``estimated``, and ``unavailable`` usage; mark zero
-  denominators ``None`` (unavailable).
+Fixes P1.5 and P1.6 from ``Sarathi_PR_27_Antigravity_Review.pdf``:
+- Join pairs strictly by ``(replay_set_id, freeze_digest, pair_index)``.
+- Require exactly one ``fixed`` arm and one ``candidate`` arm per pair with
+  compatible ``cache_state``; explicitly report ``missing_arms``,
+  ``duplicate_arms``, and ``mismatched_arms``.
+- Keep ``measured`` and ``estimated`` usage strictly separate. Compute
+  ``tokens_per_success`` and ``savings`` ONLY across comparable matched pairs
+  where BOTH arms have ``usage.mode == "measured"`` (never dividing partial
+  measured tokens by total successes).
+- Withhold ``eligible_for_checkpoint`` whenever measured coverage is incomplete
+  (missing/unavailable usage, estimated usage, unmatched arms, or fewer than
+  ``min_pairs`` comparable measured pairs); label partial results
+  ``"exploratory"``.
 - Prevent replay from mutating trust, production memory, user notifications,
   or external targets (``ReplayIsolationGuard``).
-- Restore fixed budgets for unsupported, sparse, or regressing classes.
 """
 
 from __future__ import annotations
@@ -24,8 +28,10 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from src.ncp_adapter.intelligence_v1 import (
+    CacheState,
     EnvelopeDeduplicator,
     EnvelopeScope,
+    EvaluationMeta,
     OutcomeV1,
     UsageBreakdown,
     build_outcome_v1_envelope,
@@ -71,11 +77,7 @@ def classify_task_for_eval(
     observable_scope: str,
     change_type: str,
 ) -> TaskClass:
-    """Deterministically assign a ``TaskClass`` before dispatch.
-
-    Uses only observable scope and change type so localized PR reviews and
-    schema/data migrations always land in separate comparison classes.
-    """
+    """Deterministically assign a ``TaskClass`` before dispatch."""
     scope = observable_scope.strip().lower()
     change = change_type.strip().lower()
 
@@ -170,14 +172,20 @@ class ReplayRunResult:
 
     result: Literal["success", "failure", "paused", "escalated", "cancelled", "timed_out"]
     retrieval_ids: tuple[str, ...]
-    used_ids: tuple[str, ...]
-    verified_ids: tuple[str, ...]
+    used_ids: tuple[str, ...] | None
+    verified_ids: tuple[str, ...] | None
     retries: int
     corrections: int
     elapsed_ms: float
     usage: UsageBreakdown
     missing_mandatory_evidence: bool = False
     cold_cache: bool = True
+    cache_state: CacheState | None = None
+
+    def resolved_cache_state(self) -> CacheState:
+        if self.cache_state is not None:
+            return self.cache_state
+        return "cold" if self.cold_cache else "warm"
 
 
 @dataclass(frozen=True)
@@ -195,6 +203,7 @@ class PairedReplayRecord:
     missing_mandatory_evidence: bool
     outcome: OutcomeV1
     dedup_status: str
+    cache_state: CacheState = "cold"
 
 
 class PairedReplayRunner:
@@ -222,6 +231,7 @@ class PairedReplayRunner:
             )
             for position, variant in enumerate(order):
                 run_out = execute_fn(spec, variant, self.guard)
+                cache_state = run_out.resolved_cache_state()
                 attempt_id = f"{spec.run_id}:{variant}:p{idx}"
                 record_id = f"eval_{spec.task_id}_{spec.run_id}_{variant}_{idx}"
                 outcome = build_outcome_v1_envelope(
@@ -238,6 +248,8 @@ class PairedReplayRunner:
                     corrections=run_out.corrections,
                     elapsed_ms=run_out.elapsed_ms,
                     usage=run_out.usage,
+                    cache_state=cache_state,
+                    evaluation=EvaluationMeta(case_id=spec.task_id, order=position + 1, split="holdout"),
                 )
                 dedup = self.deduplicator.register(outcome.envelope)
                 records.append(
@@ -253,6 +265,7 @@ class PairedReplayRunner:
                         missing_mandatory_evidence=run_out.missing_mandatory_evidence,
                         outcome=outcome,
                         dedup_status=dedup.status,
+                        cache_state=cache_state,
                     )
                 )
         return records
@@ -266,43 +279,57 @@ def _percentile(values: Sequence[float], pct: float) -> float | None:
     return float(sorted_vals[min(idx, len(sorted_vals) - 1)])
 
 
-def _summarize_variant(records: Sequence[PairedReplayRecord]) -> dict[str, Any]:
-    attempts = len(records)
-    successes = sum(1 for r in records if r.outcome.result == "success")
+def _effective_cache_state(rec: PairedReplayRecord) -> CacheState:
+    if rec.outcome.cache_state != "unknown":
+        return rec.outcome.cache_state
+    return rec.cache_state
+
+
+def _summarize_variant(
+    all_records: Sequence[PairedReplayRecord],
+    measured_records: Sequence[PairedReplayRecord],
+    estimated_records: Sequence[PairedReplayRecord],
+) -> dict[str, Any]:
+    attempts = len(all_records)
+    successes = sum(1 for r in all_records if r.outcome.result == "success")
+    retries_total = sum(r.outcome.retries for r in all_records)
+    corrections_total = sum(r.outcome.corrections for r in all_records)
+    missing_evidence = sum(1 for r in all_records if r.missing_mandatory_evidence)
+    latencies = [r.outcome.elapsed_ms for r in all_records]
+
     measured_tokens = 0
-    measured_attempts = 0
-    estimated_tokens = 0
-    estimated_attempts = 0
-    unavailable_attempts = 0
-    retries_total = sum(r.outcome.retries for r in records)
-    corrections_total = sum(r.outcome.corrections for r in records)
-    missing_evidence = sum(1 for r in records if r.missing_mandatory_evidence)
-    latencies = [r.outcome.elapsed_ms for r in records]
+    measured_successes = 0
     token_samples: list[int] = []
+    for r in measured_records:
+        eff = r.outcome.usage.effective_total_tokens()
+        if eff is not None:
+            measured_tokens += eff
+            token_samples.append(eff)
+        if r.outcome.result == "success":
+            measured_successes += 1
 
-    for r in records:
-        usage = r.outcome.usage
-        if usage.mode == "measured":
-            eff = usage.effective_total_tokens()
-            if eff is not None:
-                measured_tokens += eff
-                measured_attempts += 1
-                token_samples.append(eff)
-            else:
-                unavailable_attempts += 1
-        elif usage.mode == "estimated":
-            eff = usage.effective_total_tokens()
-            if eff is not None:
-                estimated_tokens += eff
-                estimated_attempts += 1
-            else:
-                unavailable_attempts += 1
-        else:
-            unavailable_attempts += 1
+    estimated_tokens = 0
+    estimated_successes = 0
+    for r in estimated_records:
+        eff = r.outcome.usage.effective_total_tokens()
+        if eff is not None:
+            estimated_tokens += eff
+        if r.outcome.result == "success":
+            estimated_successes += 1
 
+    unavailable_attempts = sum(1 for r in all_records if r.outcome.usage.mode == "unavailable")
+    estimated_attempts = sum(1 for r in all_records if r.outcome.usage.mode == "estimated")
+    measured_attempts = sum(1 for r in all_records if r.outcome.usage.mode == "measured")
+
+    # Never divide partial measured tokens by total successes across mixed/missing modes.
     tokens_per_success = (
-        (measured_tokens / successes)
-        if successes > 0 and measured_attempts > 0 and unavailable_attempts == 0
+        (measured_tokens / measured_successes)
+        if measured_successes > 0
+        else None
+    )
+    estimated_tokens_per_success = (
+        (estimated_tokens / estimated_successes)
+        if estimated_successes > 0
         else None
     )
     success_rate = (successes / attempts) if attempts > 0 else None
@@ -314,8 +341,10 @@ def _summarize_variant(records: Sequence[PairedReplayRecord]) -> dict[str, Any]:
         "success_rate": success_rate,
         "measured_attempts": measured_attempts,
         "measured_total_tokens": measured_tokens,
+        "measured_successes": measured_successes,
         "estimated_attempts": estimated_attempts,
         "estimated_total_tokens": estimated_tokens,
+        "estimated_tokens_per_success": estimated_tokens_per_success,
         "unavailable_usage_attempts": unavailable_attempts,
         "tokens_per_success": tokens_per_success,
         "tokens_variance": variance,
@@ -337,10 +366,15 @@ def summarize_paired_results(
 ) -> dict[str, dict[str, Any]]:
     """Summarize paired evaluations per task class (never mixing classes).
 
-    Follows the Shared Architecture formulas:
-    - ``tokens_per_success = measured_total_tokens / successful_tasks`` (``None`` if zero/missing)
-    - ``savings = 1 - candidate_rate / fixed_rate`` (``None`` if zero/missing denominator)
-    - Recommends ``restore_fixed_budget`` for unsupported, sparse, or regressing classes.
+    - Matches pairs strictly by ``(replay_set_id, freeze_digest, pair_index)``.
+    - Requires exactly one ``fixed`` arm and one ``candidate`` arm per pair
+      with compatible ``cache_state``; reports missing, duplicate, and
+      mismatched arms explicitly.
+    - Computes ``tokens_per_success`` and ``savings`` strictly on comparable
+      pairs where BOTH arms have ``usage.mode == "measured"``.
+    - Withholds ``eligible_for_checkpoint`` whenever required measured coverage
+      is incomplete (partial/estimated/unavailable usage or unmatched arms),
+      labeling those results ``"exploratory"``.
     """
     by_class: dict[str, list[PairedReplayRecord]] = {}
     for rec in records:
@@ -350,25 +384,94 @@ def summarize_paired_results(
 
     summary: dict[str, dict[str, Any]] = {}
     for task_class, class_records in sorted(by_class.items()):
-        fixed_recs = [r for r in class_records if r.variant == "fixed"]
-        cand_recs = [r for r in class_records if r.variant == "candidate"]
-        fixed_stats = _summarize_variant(fixed_recs)
-        cand_stats = _summarize_variant(cand_recs)
+        groups: dict[tuple[str, str, int], dict[str, list[PairedReplayRecord]]] = {}
+        for rec in class_records:
+            key = (rec.replay_set_id, rec.freeze_digest, rec.pair_index)
+            groups.setdefault(key, {"fixed": [], "candidate": []})[rec.variant].append(rec)
 
-        fixed_tps = fixed_stats["tokens_per_success"]
-        cand_tps = cand_stats["tokens_per_success"]
+        matched_pairs: list[tuple[PairedReplayRecord, PairedReplayRecord]] = []
+        missing_arms = 0
+        duplicate_arms = 0
+        mismatched_arms = 0
+
+        for _key, arms in sorted(groups.items()):
+            fixed_list = arms["fixed"]
+            cand_list = arms["candidate"]
+            if len(fixed_list) > 1 or len(cand_list) > 1:
+                duplicate_arms += max(0, len(fixed_list) - 1) + max(0, len(cand_list) - 1)
+                continue
+            if len(fixed_list) == 0 or len(cand_list) == 0:
+                missing_arms += 1
+                continue
+            fixed_rec, cand_rec = fixed_list[0], cand_list[0]
+            if (
+                fixed_rec.task_class != cand_rec.task_class
+                or _effective_cache_state(fixed_rec) != _effective_cache_state(cand_rec)
+            ):
+                mismatched_arms += 1
+                continue
+            matched_pairs.append((fixed_rec, cand_rec))
+
+        measured_pairs = [
+            (f, c)
+            for f, c in matched_pairs
+            if f.outcome.usage.mode == "measured" and c.outcome.usage.mode == "measured"
+        ]
+        estimated_pairs = [
+            (f, c)
+            for f, c in matched_pairs
+            if f.outcome.usage.mode == "estimated" and c.outcome.usage.mode == "estimated"
+        ]
+        incomplete_usage_pairs = len(matched_pairs) - len(measured_pairs)
+
+        matched_fixed = [f for f, _ in matched_pairs]
+        matched_cand = [c for _, c in matched_pairs]
+        measured_fixed = [f for f, _ in measured_pairs]
+        measured_cand = [c for _, c in measured_pairs]
+        estimated_fixed = [f for f, _ in estimated_pairs]
+        estimated_cand = [c for _, c in estimated_pairs]
+
+        fixed_stats = _summarize_variant(matched_fixed, measured_fixed, estimated_fixed)
+        cand_stats = _summarize_variant(matched_cand, measured_cand, estimated_cand)
+
+        # Savings only when ALL matched pairs are measured (zero incomplete pairs) and denominators > 0.
+        complete_measured_coverage = (
+            len(matched_pairs) > 0 and incomplete_usage_pairs == 0
+        )
+        fixed_tps = fixed_stats["tokens_per_success"] if complete_measured_coverage else None
+        cand_tps = cand_stats["tokens_per_success"] if complete_measured_coverage else None
         savings = (
             (1.0 - (cand_tps / fixed_tps))
             if fixed_tps is not None and cand_tps is not None and fixed_tps > 0
             else None
         )
 
-        pair_count = min(fixed_stats["attempts"], cand_stats["attempts"])
+        # Keep tokens_per_success null when measured coverage across matched pairs is incomplete.
+        if not complete_measured_coverage:
+            fixed_stats["tokens_per_success"] = None
+            cand_stats["tokens_per_success"] = None
+
+        pair_count = len(matched_pairs)
         reasons: list[str] = []
+        exploratory = False
+
         if supported_classes is not None and task_class not in supported_classes:
             reasons.append("unsupported_class")
-        if pair_count < min_pairs:
+        if pair_count < min_pairs or len(measured_pairs) < min_pairs:
             reasons.append("sparse_samples")
+            exploratory = True
+        if incomplete_usage_pairs > 0 or len(matched_pairs) == 0:
+            reasons.append("incomplete_measured_coverage")
+            exploratory = True
+        if missing_arms > 0:
+            reasons.append("missing_arms")
+            exploratory = True
+        if duplicate_arms > 0:
+            reasons.append("duplicate_arms")
+            exploratory = True
+        if mismatched_arms > 0:
+            reasons.append("mismatched_arms")
+            exploratory = True
         if (
             fixed_stats["success_rate"] is not None
             and cand_stats["success_rate"] is not None
@@ -386,14 +489,40 @@ def summarize_paired_results(
             reasons.append("token_regression")
         if cand_stats["missing_mandatory_evidence"] > fixed_stats["missing_mandatory_evidence"]:
             reasons.append("missing_mandatory_evidence_increase")
+        if complete_measured_coverage and savings is None:
+            reasons.append("unavailable_denominator")
+            exploratory = True
 
         rollback_recommended = bool(reasons)
+        if rollback_recommended:
+            recommendation = "exploratory" if (exploratory and not any(
+                r in reasons
+                for r in (
+                    "unsupported_class",
+                    "quality_regression",
+                    "latency_regression",
+                    "token_regression",
+                    "missing_mandatory_evidence_increase",
+                )
+            )) else "restore_fixed_budget"
+        else:
+            recommendation = "eligible_for_checkpoint"
+
         summary[task_class] = {
             "pair_count": pair_count,
+            "matched_pairs": pair_count,
+            "comparable_measured_pairs": len(measured_pairs),
+            "comparable_estimated_pairs": len(estimated_pairs),
+            "incomplete_usage_pairs": incomplete_usage_pairs,
+            "missing_arms": missing_arms,
+            "duplicate_arms": duplicate_arms,
+            "mismatched_arms": mismatched_arms,
+            "measured_coverage_complete": complete_measured_coverage,
+            "label": "exploratory" if exploratory else "complete",
             "fixed": fixed_stats,
             "candidate": cand_stats,
             "savings": savings,
-            "recommendation": "restore_fixed_budget" if rollback_recommended else "eligible_for_checkpoint",
+            "recommendation": recommendation,
             "reasons": reasons,
         }
     return summary

@@ -9,6 +9,7 @@ from typing import Any, Iterable, Mapping
 from . import NCPNotAvailableError
 from ._transport import NCPTransportMixin, _mcp_tool_result, parse_chunk_ids
 from .intelligence_v1 import (
+    ConnectionScope,
     EnvelopeScope,
     IntelligenceContractError,
     RetrievalItem,
@@ -379,40 +380,178 @@ class NCPContextAdapter(NCPTransportMixin):
         }
 
     # ------------------------------------------------------------------
-    # Phase 7B: retrieval.v1 parsing and bounded selection (opt-in)
+    # Phase 7B: retrieval.v1 parsing, refusals, and bounded selection
     # ------------------------------------------------------------------
+
+    def call_traced_context(
+        self,
+        args: Mapping[str, Any],
+        *,
+        trace: Mapping[str, Any],
+        expected_scope: EnvelopeScope | ConnectionScope | None = None,
+        handler: Any = None,
+    ) -> tuple[str, RetrievalV1 | None, dict[str, Any]]:
+        """Issue an opt-in traced ``ncp_get_context`` call and parse its full answer.
+
+        Does NOT modify non-traced callers. Supports either an in-process
+        ``handler`` (e.g. ``ncp.mcp.server.make_handlers(...)["ncp_get_context"]``)
+        or MCP HTTP transport. Refusals return ``context=""`` and
+        ``meta={"mode": "refused", "paused": True, "dispatch_allowed": False, ...}``.
+        """
+        request_args = dict(args)
+        request_args["trace"] = dict(trace)
+        if not request_args.get("pipeline_id") and getattr(self, "default_pipeline_id", None):
+            request_args["pipeline_id"] = self.default_pipeline_id
+
+        if handler is not None:
+            raw_response = handler(request_args)
+            if not isinstance(raw_response, Mapping):
+                raise NCPNotAvailableError("NCP traced get_context returned non-mapping response")
+        elif self.mode == "mcp":
+            import httpx
+            try:
+                payload = {
+                    "jsonrpc": "2.0",
+                    "method": "tools/call",
+                    "params": {"name": "ncp_get_context", "arguments": request_args},
+                    "id": 1,
+                }
+                resp = httpx.post(
+                    self.endpoint,
+                    headers=self._auth_headers(),
+                    json=payload,
+                    timeout=30,
+                )
+                resp.raise_for_status()
+                raw_response = _mcp_tool_result(resp.json())
+            except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException) as exc:
+                raise NCPNotAvailableError(f"NCP MCP traced get_context failed: {exc}") from exc
+        else:
+            raise NCPNotAvailableError("traced get_context requires MCP mode or an in-process handler")
+
+        parsed, meta = self.parse_retrieval_response(raw_response, expected_scope=expected_scope)
+        if meta.get("paused"):
+            return "", None, meta
+        context_text = raw_response.get("context", "")
+        return context_text if isinstance(context_text, str) else "", parsed, meta
 
     def parse_retrieval_response(
         self,
         raw: Mapping[str, Any],
         *,
-        expected_scope: EnvelopeScope | None = None,
+        expected_scope: EnvelopeScope | ConnectionScope | None = None,
     ) -> tuple[RetrievalV1 | None, dict[str, Any]]:
-        """Parse an NCP retrieval response, supporting legacy responses safely.
+        """Parse a full ``ncp_get_context`` response or standalone ``retrieval.v1`` record.
 
-        - If ``raw`` carries ``schema_version``/``kind`` (versioned envelope):
-          strictly validates ``retrieval.v1`` (unknown major versions and scope
-          conflicts raise ``IntelligenceContractError``).
-        - If ``raw`` predates ``intelligence_v1`` (older NCP response): returns
-          ``(None, {"mode": "legacy_fallback", ...})`` so callers stay on the
-          fixed context path without losing safety checks.
+        Order of checks (matches NCP PR #96):
+        1. Explicit refusals (``required_unavailable``, ``insufficient_budget``)
+           pause immediately with ``dispatch_allowed=False`` — never treated as legacy.
+        2. ``retrieval_error`` (``ledger_unavailable``, ``unsupported_id``) marks the
+           context usable without a recorded retrieval id.
+        3. Nested ``raw["retrieval"]`` (full ``ncp_get_context`` answer) is strictly
+           validated against ``expected_scope`` and its ``record_id`` retained for the attempt.
+        4. Standalone ``retrieval.v1`` envelope (``is_intelligence_envelope(raw)``).
+        5. Genuine legacy pre-v1 response (no refusal, no ``retrieval_error``, no
+           ``retrieval`` key) degrades cleanly to ``legacy_fallback``.
         """
+        if not isinstance(raw, Mapping):
+            raise IntelligenceContractError("invalid_record", "response must be a mapping")
+
+        # 1. Explicit refusals take precedence over everything else.
+        req_unavail = raw.get("required_unavailable")
+        if req_unavail:
+            missing_ids = [str(item) for item in req_unavail] if isinstance(req_unavail, (list, tuple)) else [str(req_unavail)]
+            return None, {
+                "mode": "refused",
+                "paused": True,
+                "pause_reason": "required_unavailable",
+                "required_unavailable": missing_ids,
+                "dispatch_allowed": False,
+                "context_usable": False,
+            }
+
+        insuff_budget = raw.get("insufficient_budget")
+        if isinstance(insuff_budget, Mapping):
+            return None, {
+                "mode": "refused",
+                "paused": True,
+                "pause_reason": "insufficient_budget",
+                "insufficient_budget": {
+                    "required_tokens": insuff_budget.get("required_tokens"),
+                    "budget_tokens": insuff_budget.get("budget_tokens"),
+                },
+                "dispatch_allowed": False,
+                "context_usable": False,
+            }
+
+        # 2. retrieval_error: context is good, but no retrieval record was persisted.
+        retrieval_error = raw.get("retrieval_error")
+        if retrieval_error is not None:
+            self._track_response_chunks(raw)
+            return None, {
+                "mode": "retrieval_error",
+                "paused": False,
+                "retrieval_error": str(retrieval_error),
+                "context_usable": True,
+                "dispatch_allowed": True,
+                "retrieval_id": None,
+            }
+
+        # 3. Full ncp_get_context response containing nested "retrieval" record.
+        if "retrieval" in raw:
+            nested = raw.get("retrieval")
+            if nested is None:
+                # Server answered with explicit null retrieval and no refusal/error:
+                # cannot promise required_ids semantics, so stay on fixed legacy path.
+                self._track_response_chunks(raw)
+                return None, {"mode": "legacy_fallback", "reason": "null_retrieval", "paused": False, "dispatch_allowed": True}
+            parsed = parse_retrieval_v1(nested, expected_scope=expected_scope)
+            if self.outcome_ledger is not None and hasattr(self.outcome_ledger, "note_retrieval"):
+                self.outcome_ledger.note_retrieval(parsed.retrieval_id)
+            self._track_response_chunks(raw)
+            meta: dict[str, Any] = {
+                "mode": "retrieval_v1",
+                "paused": False,
+                "dispatch_allowed": True,
+                "context_usable": True,
+                "retrieval_id": parsed.retrieval_id,
+                "policy_version": parsed.policy_version,
+                "variant": parsed.variant,
+            }
+            if isinstance(raw.get("recommendation"), Mapping):
+                meta["recommendation"] = dict(raw["recommendation"])
+            return parsed, meta
+
+        # 4. Standalone retrieval.v1 envelope (e.g. direct fixture / ledger record).
         if is_intelligence_envelope(raw):
             parsed = parse_retrieval_v1(raw, expected_scope=expected_scope)
             if self.outcome_ledger is not None and hasattr(self.outcome_ledger, "note_retrieval"):
                 self.outcome_ledger.note_retrieval(parsed.retrieval_id)
             return parsed, {
                 "mode": "retrieval_v1",
+                "paused": False,
+                "dispatch_allowed": True,
+                "context_usable": True,
                 "retrieval_id": parsed.retrieval_id,
                 "policy_version": parsed.policy_version,
+                "variant": parsed.variant,
             }
-        # Older NCP response: preserve existing chunk tracking and fall back cleanly.
+
+        # 5. Genuine older NCP response: preserve chunk tracking and fall back cleanly.
+        self._track_response_chunks(raw)
+        return None, {
+            "mode": "legacy_fallback",
+            "reason": "pre_v1_response",
+            "paused": False,
+            "dispatch_allowed": True,
+        }
+
+    def _track_response_chunks(self, raw: Mapping[str, Any]) -> None:
         legacy_ids = raw.get("retrieved_chunk_ids")
         if isinstance(legacy_ids, list):
             self._note_consumed([str(item) for item in legacy_ids])
-        elif isinstance(raw.get("context"), str):
+        elif isinstance(raw.get("context"), str) and raw["context"]:
             self._note_consumed(parse_chunk_ids(raw["context"]))
-        return None, {"mode": "legacy_fallback", "reason": "pre_v1_response"}
 
     def select_retrieval_items(
         self,

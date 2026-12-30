@@ -44,11 +44,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: kulkarni2u/neural-context-protocol
-          # Head of NCP PR #95. Move both pins to its merge commit once that is merged.
-          ref: 3c186a796b52ca1e8eacdddf5c9f152e2f0db1d4
+          # Head of NCP PR #96. Move both pins to its merge commit once that is merged.
+          ref: 466ec22aee090efcb0eeacad12941215e325a855
           path: .ncp-fixtures
           sparse-checkout: |
             tests/fixtures/knowledge_changes_v1
+            tests/fixtures/intelligence_v1
           sparse-checkout-cone-mode: true
 
       - name: Set up Python
@@ -59,16 +60,21 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@3c186a796b52ca1e8eacdddf5c9f152e2f0db1d4"
+          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@466ec22aee090efcb0eeacad12941215e325a855"
           python -m pip install -e ".[tui]"
-          python -c "import ncp.consistency, ncp.integration.service"
+          python -c "import ncp.consistency, ncp.integration.service, ncp.intelligence.tracing, ncp.intelligence.records"
           python -m pip install pytest
+
+      - name: Verify pinned intelligence_v1 fixtures directory exists
+        run: |
+          test -f "${{ github.workspace }}/.ncp-fixtures/tests/fixtures/intelligence_v1/manifest.json"
 
       - name: Run tests
         env:
           SARATHI_NCP_PGVECTOR_DSN: postgresql://postgres:postgres@127.0.0.1:5432/ncp
           SARATHI_NCP_REDIS_URL: redis://127.0.0.1:6379/0
           SARATHI_NCP_FIXTURES_DIR: ${{ github.workspace }}/.ncp-fixtures/tests/fixtures/knowledge_changes_v1
+          SARATHI_NCP_INTELLIGENCE_FIXTURES_DIR: ${{ github.workspace }}/.ncp-fixtures/tests/fixtures/intelligence_v1
         run: pytest -q -rs --junitxml=tests.xml
 
       # A skip would leave the job green, so the four cases are required by name.
@@ -123,6 +129,29 @@ jobs:
               "unknown_version.json",
           )
           wanted = {f"{test}[{fixture}]" for fixture in fixtures}
+          passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
+                    if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}
+          for name in sorted(wanted):
+              print("passed " if name in passed else "MISSING", name)
+          sys.exit(bool(wanted - passed))
+          EOF
+
+      # Require all Phase 7B published intelligence_v1 fixture & round-trip tests to run and pass.
+      - name: Require the NCP PR #96 intelligence_v1 tests to have run
+        run: |
+          python - <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          wanted = {
+              "test_published_manifest_sha256_and_records_cases",
+              "test_published_f01_baseline_deliveries_against_real_ncp_ledger",
+              "test_published_f02_missing_input_all_cases",
+              "test_published_f03_replacement_timeline",
+              "test_real_ncp_traced_context_refusals_and_outcome_delivery_across_restart",
+              "test_p15_mixed_and_missing_usage_prevent_false_savings_and_eligibility",
+              "test_p16_pair_matching_disjoint_duplicate_mismatched_and_valid_control",
+          }
           passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
                     if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}
           for name in sorted(wanted):

@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from ._transport import NCPTransportMixin, parse_chunk_ids
 from .intelligence_v1 import (
+    CacheState,
     DedupResult,
     EnvelopeDeduplicator,
     EnvelopeScope,
+    EvaluationMeta,
     OutcomeV1,
     UsageBreakdown,
     build_outcome_v1_envelope,
@@ -284,23 +287,34 @@ class NCPOutcomeReporter(NCPTransportMixin):
         variant: str,
         attempt_id: str,
         result: str,
-        used_ids: Sequence[str],
-        verified_ids: Sequence[str],
+        used_ids: Sequence[str] | None,
+        verified_ids: Sequence[str] | None,
         retries: int,
         corrections: int,
         elapsed_ms: float,
         usage: UsageBreakdown,
         deduplicator: EnvelopeDeduplicator | None = None,
+        pipeline_id: str | None = None,
+        send_remote: bool = False,
+        report_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        cache_state: CacheState = "unknown",
+        evaluation: EvaluationMeta | None = None,
         replay_mode: bool = False,
         occurred_at: str | None = None,
     ) -> dict[str, Any]:
-        """Build and register one ``outcome.v1`` record for a single attempt.
+        """Build, locally persist, and optionally deliver one ``outcome.v1`` record.
 
         - Preserves existing one-per-task ``report()`` trust feedback (never calls it).
-        - Uses ``deduplicator`` (keyed by ``(scope, kind, record_id)``) so duplicate
-          acknowledgements produce one attempt and one usage charge, and conflicting
-          duplicates are quarantined.
-        - When ``replay_mode=True``, never writes to NCP trust/production memory.
+        - Explicitly separates ``local_status`` (local deduplicator) from
+          ``remote_status`` (NCP ``ncp_intelligence_report`` ledger acceptance).
+          ``delivered`` is ``True`` ONLY when the remote ledger confirmed
+          ``"accepted"`` or ``"duplicate"``.
+        - Sends ``{"pipeline_id": ..., "record": ...}`` when ``report_fn`` is
+          given or ``send_remote=True``. When ``replay_mode=True``, remote sends
+          are skipped unless ``report_fn`` is explicitly supplied (and NCP never
+          mutates trust or tunes candidate budgets on ``evaluation`` records).
         """
         outcome_v1: OutcomeV1 = build_outcome_v1_envelope(
             record_id=record_id,
@@ -316,24 +330,70 @@ class NCPOutcomeReporter(NCPTransportMixin):
             corrections=corrections,
             elapsed_ms=elapsed_ms,
             usage=usage,
+            provider=provider,
+            model=model,
+            cache_state=cache_state,
+            evaluation=evaluation,
             occurred_at=occurred_at,
         )
         dedup_result: DedupResult | None = None
+        local_status: str
         if deduplicator is not None:
             dedup_result = deduplicator.register(outcome_v1.envelope)
-            status = dedup_result.status
+            local_status = dedup_result.status
         else:
-            status = "accepted"
+            local_status = "not_persisted"
+
+        effective_pipeline_id = pipeline_id or scope.pipeline_id
+        record_dict = redact_trace(outcome_v1.to_envelope_dict())
+
+        remote_status = "not_sent"
+        remote_error: str | None = None
+        remote_detail: str | None = None
+        delivered = False
+
+        should_send = (report_fn is not None) or (send_remote and not replay_mode)
+        if should_send and local_status != "quarantined":
+            try:
+                if report_fn is not None:
+                    remote_resp = report_fn({"pipeline_id": effective_pipeline_id, "record": record_dict})
+                else:
+                    remote_resp = self._call_intelligence_report(
+                        pipeline_id=effective_pipeline_id,
+                        record=record_dict,
+                    )
+            except Exception:
+                remote_resp = {"status": "unavailable", "error": "transport_error"}
+
+            if isinstance(remote_resp, dict):
+                r_status = str(remote_resp.get("status") or "unavailable")
+                remote_status = r_status
+                delivered = r_status in ("accepted", "duplicate")
+                if remote_resp.get("error"):
+                    remote_error = str(remote_resp["error"])
+                if remote_resp.get("detail"):
+                    remote_detail = str(remote_resp["detail"])
+            else:
+                remote_status = "unavailable"
+                remote_error = "malformed_response"
 
         summary: dict[str, Any] = {
-            "status": status,
+            "status": remote_status if should_send else local_status,
+            "local_status": local_status,
+            "remote_status": remote_status,
+            "delivered": delivered,
+            "pipeline_id": effective_pipeline_id,
             "record_id": outcome_v1.envelope.record_id,
             "attempt_id": outcome_v1.attempt_id,
             "replay_mode": replay_mode,
             "trust_mutated": False,
             "usage_mode": usage.mode,
-            "envelope": redact_trace(outcome_v1.to_envelope_dict()),
+            "envelope": record_dict,
         }
+        if remote_error is not None:
+            summary["remote_error"] = remote_error
+        if remote_detail is not None:
+            summary["remote_detail"] = remote_detail
         if dedup_result is not None:
             summary["digest"] = dedup_result.digest
             if dedup_result.existing_digest is not None:

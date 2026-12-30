@@ -32,6 +32,9 @@ requirements:
 
 - `pipeline_id` must be a stable pipeline identifier **distinct** from `task_id`.
 - `requirements` must be non-empty when `enabled: true` / `mode: protected`.
+- `expected_contract_revision` is a first check only: a contract that replaces
+  another starts at 1 again. Plans and approvals are bound to NCP's
+  `contract_set_id`, which `sarathi status TASK_ID --protected` prints.
 - `principal_token_env` names an environment variable holding the bearer token
   for an authenticated NCP principal. Never place raw tokens in policy files.
 - `include_debt_diagnostics` records sanitized debt counts for diagnostics only.

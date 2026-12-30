@@ -48,6 +48,7 @@ from src.service.slack.diagnostics import (
     SlackDiagnosticNotifier,
     format_redacted_slack_diagnostic,
 )
+from tests.test_protected_execution import _identity
 
 PHASE6_FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "ncp_phase6"
 if not PHASE6_FIXTURES.exists():
@@ -102,6 +103,7 @@ def _status_payload(
             "registered": True,
             "status": status,
             "revision": revision,
+            "contract_set_id": _identity(revision),
             "requires_revalidation": requires_revalidation,
             "warnings": [],
         },
@@ -632,6 +634,8 @@ def test_scenario_write_race_cas_reject_lost_ack_and_concurrent_resume(tmp_path:
     state = build_initial_state(pol, "size")
     state.approval_granted = True
     state.approval_revision = 7
+    state.planned_contract_revision = 7
+    state.approval_contract_set_id = state.planned_contract_set_id = _identity(7)
 
     def _write_fn(expected_rev: str | int, idem_key: str) -> dict[str, Any]:
         with lock:
@@ -670,6 +674,8 @@ def test_scenario_write_race_cas_reject_lost_ack_and_concurrent_resume(tmp_path:
     state2 = build_initial_state(pol, "size")
     state2.approval_granted = True
     state2.approval_revision = 7
+    state2.planned_contract_revision = 7
+    state2.approval_contract_set_id = state2.planned_contract_set_id = _identity(7)
 
     out_lost = gate.execute_protected_write(
         pol,
@@ -1394,11 +1400,21 @@ def _install_round3_ncp_http(
     monkeypatch.setattr(httpx, "post", _post)
 
 
+def _read_inputs(task: Any) -> dict[str, int | str]:
+    """Stands for a read of the current input revisions from their source."""
+    assert task.task_id == "size"
+    return {"schema_rev": 1, "size_rev": 8, "partition_count": 500}
+
+
+def _unreadable_inputs(task: Any) -> dict[str, int | str]:
+    raise ConnectionError("the source of the inputs is down")
+
+
 def test_round3_build_handler_real_executor_live_inputs_and_slack(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Drive BuildHandler + real TaskGraphExecutor with NO injected runtime callbacks."""
+    """Drive BuildHandler + real TaskGraphExecutor. The only thing injected is what reads the current inputs."""
     from types import SimpleNamespace
     from src.engine import Phase
     from src.phases.build import BuildHandler
@@ -1489,13 +1505,12 @@ def test_round3_build_handler_real_executor_live_inputs_and_slack(
         protected_state={
             "mode": "protected",
             "pipeline_id": "demo-kafka",
-            "live_input_revisions": {"schema_rev": 1, "size_rev": 8, "partition_count": 500},
             "node_approvals": {"D": {"valid": True, "revision": 7}},
         },
     )
 
-    # Normal BuildHandler path: NO slack_runner, NO deliver_diagnostic_fn, NO live_inputs_fn injected.
-    result = BuildHandler(pack, dispatcher=_RecordingDispatcher()).execute(task, Phase.BUILD)  # type: ignore[arg-type]
+    # Normal BuildHandler path: NO slack_runner, NO deliver_diagnostic_fn injected.
+    result = BuildHandler(pack, dispatcher=_RecordingDispatcher(), live_inputs_fn=_read_inputs).execute(task, Phase.BUILD)  # type: ignore[arg-type]
     assert dispatched == ["B", "C"]
     assert target_writes["count"] == 0
     statuses = {n["id"]: n["status"] for n in result.artifacts["task_graph_state"]["nodes"]}
@@ -1534,7 +1549,7 @@ def test_round3_build_handler_real_executor_live_inputs_and_slack(
         project_id="proj-1",
         protected_state=dict(task.protected_state),
     )
-    BuildHandler(pack, dispatcher=_RecordingDispatcher()).execute(task_restart, Phase.BUILD)  # type: ignore[arg-type]
+    BuildHandler(pack, dispatcher=_RecordingDispatcher(), live_inputs_fn=_read_inputs).execute(task_restart, Phase.BUILD)  # type: ignore[arg-type]
     assert len(messages) == 1
 
     # Denied channel receives ZERO alerts.
@@ -1554,7 +1569,7 @@ def test_round3_build_handler_real_executor_live_inputs_and_slack(
         project_id="proj-1",
         protected_state=dict(task.protected_state),
     )
-    BuildHandler(denied_pack, dispatcher=_RecordingDispatcher()).execute(task_denied, Phase.BUILD)  # type: ignore[arg-type]
+    BuildHandler(denied_pack, dispatcher=_RecordingDispatcher(), live_inputs_fn=_read_inputs).execute(task_denied, Phase.BUILD)  # type: ignore[arg-type]
     assert len(messages) == 1
 
     # Wrong workspace receives ZERO alerts.
@@ -1574,22 +1589,32 @@ def test_round3_build_handler_real_executor_live_inputs_and_slack(
         project_id="proj-1",
         protected_state=dict(task.protected_state),
     )
-    BuildHandler(ws_pack, dispatcher=_RecordingDispatcher()).execute(task_wrong_ws, Phase.BUILD)  # type: ignore[arg-type]
+    BuildHandler(ws_pack, dispatcher=_RecordingDispatcher(), live_inputs_fn=_read_inputs).execute(task_wrong_ws, Phase.BUILD)  # type: ignore[arg-type]
     assert len(messages) == 1
 
 
 @pytest.mark.parametrize(
-    "protected_state",
+    "live_inputs_fn, a_status",
     [
-        {"mode": "protected", "pipeline_id": "demo-kafka"},
-        {"mode": "protected", "pipeline_id": "demo-kafka", "live_input_revisions": {"schema_rev": 1, "size_rev": 8, "partition_count": None}},
+        (None, "waiting_human"),
+        (_unreadable_inputs, "waiting_human"),
+        (lambda task: None, "waiting_human"),
+        (lambda task: {"schema_rev": 1, "size_rev": 8, "partition_count": None}, "completed"),
     ],
+    ids=["no-reader", "reader-fails", "nothing-read", "one-missing"],
 )
+@pytest.mark.parametrize("restored", [None, 250, 500])
 def test_round3_build_handler_pauses_when_live_input_revision_unavailable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    protected_state: dict[str, Any],
+    live_inputs_fn: Any,
+    a_status: str,
+    restored: int | None,
 ):
+    """Values that were restored with the task never stand in for a read, whether they look old or new."""
+    protected_state: dict[str, Any] = {"mode": "protected", "pipeline_id": "demo-kafka"}
+    if restored is not None:
+        protected_state["live_input_revisions"] = {"schema_rev": 1, "size_rev": 8, "partition_count": restored}
     from types import SimpleNamespace
     from src.engine import Phase
     from src.phases.build import BuildHandler
@@ -1660,19 +1685,19 @@ def test_round3_build_handler_pauses_when_live_input_revision_unavailable(
         project_id="proj-1",
         protected_state=protected_state,
     )
-    result = BuildHandler(pack, dispatcher=_NoDispatch()).execute(task, Phase.BUILD)  # type: ignore[arg-type]
+    handler = BuildHandler(pack, dispatcher=_NoDispatch(), live_inputs_fn=live_inputs_fn)
+    result = handler.execute(task, Phase.BUILD)  # type: ignore[arg-type]
     assert dispatched == []
     nodes_by_id = {n["id"]: n for n in result.artifacts["task_graph_state"]["nodes"]}
     assert nodes_by_id["B"]["status"] == "waiting_human"
     assert nodes_by_id["B"]["resume_decision"] == "REVIEW"
     assert nodes_by_id["C"]["status"] == "waiting_human"
     assert nodes_by_id["D"]["status"] == "waiting_human"
-    if "live_input_revisions" not in protected_state:
-        assert nodes_by_id["A"]["status"] == "waiting_human"
+    assert nodes_by_id["A"]["status"] == a_status
+    if a_status == "waiting_human":
         assert nodes_by_id["A"]["resume_reason_code"] == "input_revisions_unavailable"
         assert nodes_by_id["B"]["resume_reason_code"] == "upstream_requires_review"
     else:
-        assert nodes_by_id["A"]["status"] == "completed"
         assert nodes_by_id["B"]["resume_reason_code"] == "input_revisions_unavailable"
 
 
@@ -1871,6 +1896,9 @@ def test_p1_engine_persistence_and_build_handler_use_real_task_context(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Real TaskContext survives Engine._resolve_protected_execution + PersistenceManager into BuildHandler."""
+    # The engine keeps the change-feed cursor below the working directory. Without this, a second run
+    # from one directory finds the event of the first run consumed and dispatches nothing.
+    monkeypatch.chdir(tmp_path)
     from src.engine import Engine, PersistenceManager, Phase, TaskContext
     from src.phases.build import BuildHandler
     from src.runtime import build_phase6_runtime
@@ -1985,15 +2013,19 @@ def test_p1_engine_persistence_and_build_handler_use_real_task_context(
     assert reloaded.protected_state["node_claims"] == {"W": "committed"}
 
     # Confirm build_phase6_runtime reads the real workspace_id/project_id scope from reloaded TaskContext.
-    rt = build_phase6_runtime(engine.policy_pack, reloaded, state_dir=tmp_path / "phase6")
+    rt = build_phase6_runtime(
+        engine.policy_pack, reloaded, state_dir=tmp_path / "phase6", live_inputs_fn=lambda: _read_inputs(reloaded)
+    )
     assert rt is not None
     assert rt.scope.workspace_id == "ws-1"
     assert rt.scope.project_id == "proj-1"
     assert rt._current_live_inputs() == {"schema_rev": 1, "size_rev": 8, "partition_count": 500}
+    no_reader = build_phase6_runtime(engine.policy_pack, reloaded, state_dir=tmp_path / "phase6")
+    assert no_reader is not None and no_reader._current_live_inputs() is None
     assert rt._current_approvals() == {"D": {"valid": True, "revision": 7}}
     assert rt._current_claims() == {"W": "committed"}
 
-    # Run BuildHandler with the real TaskGraphExecutor and NO injected callbacks.
+    # Run BuildHandler with the real TaskGraphExecutor and a reader of the current inputs.
     dispatched: list[str] = []
 
     class _RecordingDispatcher:
@@ -2010,7 +2042,9 @@ def test_p1_engine_persistence_and_build_handler_use_real_task_context(
                 },
             )
 
-    result = BuildHandler(engine.policy_pack, dispatcher=_RecordingDispatcher()).execute(reloaded, Phase.BUILD)
+    handler = BuildHandler(engine.policy_pack, dispatcher=_RecordingDispatcher(), live_inputs_fn=_read_inputs)
+    result = handler.execute(reloaded, Phase.BUILD)
+    assert (tmp_path / ".sarathi" / "phase6").is_dir()
     assert dispatched == ["B", "C"]
     statuses = {n["id"]: n["status"] for n in result.artifacts["task_graph_state"]["nodes"]}
     # A reused, B & C rerun, D waits for fresh approval, committed W paused for review (never replayed).

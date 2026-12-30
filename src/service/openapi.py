@@ -996,7 +996,21 @@ ROUTES: list[dict[str, Any]] = [
             "properties": {
                 "name": {"type": "string"},
                 "status": {"type": "string"},
-                "metadata": OBJECT_SCHEMA,
+                "metadata": {
+                    "type": "object",
+                    "description": (
+                        "For a full-engine task that protected execution paused, approving needs both "
+                        "contract_revision and contract_set_id, as shown by the protected status that "
+                        "the approver reviewed."
+                    ),
+                    "properties": {
+                        "approved_by": {"type": "string"},
+                        "note": {"type": "string"},
+                        "contract_revision": {"type": "integer", "minimum": 1},
+                        "contract_set_id": {"type": "string"},
+                    },
+                    "additionalProperties": True,
+                },
             },
             "required": ["name", "status"],
         },

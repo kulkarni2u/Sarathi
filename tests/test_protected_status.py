@@ -88,11 +88,17 @@ def _tool_result(payload: dict[str, Any], status_code: int = 200) -> _Resp:
     )
 
 
+def _identity(revision: Any) -> str:
+    """The opaque ``contract_set_id`` that the fake NCP servers here give for a contract revision."""
+    return f"cset_fake-{revision}"
+
+
 def _valid_status_payload(
     *,
     pipeline_id: str = "demo-kafka",
     task_id: str = "task-1",
     revision: int = 7,
+    contract_set_id: str | None = None,
     status: str = "VALID",
     registered: bool = True,
     requires_revalidation: bool = False,
@@ -113,6 +119,7 @@ def _valid_status_payload(
             "registered": registered,
             "status": status,
             "revision": revision,
+            "contract_set_id": contract_set_id if contract_set_id is not None else _identity(revision),
             "requires_revalidation": requires_revalidation,
             "warnings": warnings or [],
         },
@@ -375,8 +382,10 @@ def test_checks_satisfied_never_authorizes_write():
     policy = _policy(expected_revision=7)
     state = build_initial_state(policy, "task-1")
     state.planned_contract_revision = 7
+    state.planned_contract_set_id = _identity(7)
     state.approval_granted = True
     state.approval_revision = 7
+    state.approval_contract_set_id = _identity(7)
     state.approved_by = "reviewer"
     client = _make_client(
         status_resp=_tool_result(_valid_status_payload(revision=7)),
@@ -412,9 +421,11 @@ def test_lost_ack_with_changed_revision_prioritizes_reconcile_and_retains_plan_b
     policy = _policy(expected_revision=7)
     state = build_initial_state(policy, "task-1")
     state.planned_contract_revision = 7
+    state.planned_contract_set_id = _identity(7)
     state.observed_contract_revision = 7
     state.approval_granted = True
     state.approval_revision = 7
+    state.approval_contract_set_id = _identity(7)
     state.pending_write_idempotency_key = "IDEM_SECRET_KEY_123"
     state.ambiguous_write = True
     state.last_check_status = "PAUSED"
@@ -501,8 +512,10 @@ def test_generic_outage_does_not_infer_restore_and_labels_cached_not_live():
     state = build_initial_state(policy, "task-1")
     state.observed_contract_revision = 7
     state.planned_contract_revision = 7
+    state.planned_contract_set_id = _identity(7)
     state.approval_granted = True
     state.approval_revision = 7
+    state.approval_contract_set_id = _identity(7)
     client = _make_client(status_resp=ConnectionError("refused"))
 
     report = inspect_protected_status(
@@ -527,8 +540,10 @@ def test_visibility_unavailable_requests_reviewer_recovery_and_renewal():
     policy = _policy(expected_revision=7)
     state = build_initial_state(policy, "task-1")
     state.planned_contract_revision = 7
+    state.planned_contract_set_id = _identity(7)
     state.approval_granted = True
     state.approval_revision = 7
+    state.approval_contract_set_id = _identity(7)
     client = _make_client(
         status_resp=_tool_result({"available": False, "error": "visibility_unavailable"})
     )
@@ -585,8 +600,10 @@ def test_context_ids_flagged_unverified_after_restart():
     policy = _policy(expected_revision=7)
     state = build_initial_state(policy, "task-1")
     state.planned_contract_revision = 7
+    state.planned_contract_set_id = _identity(7)
     state.approval_granted = True
     state.approval_revision = 7
+    state.approval_contract_set_id = _identity(7)
     state.ncp_context_ids = ["ctx-old-1", "ctx-old-2"]
     client = _make_client(
         status_resp=_tool_result(_valid_status_payload(revision=7)),
@@ -663,12 +680,16 @@ def test_mismatched_task_identities_deny_before_advisory_claims_or_ncp(tmp_path,
     policy = _policy(expected_revision=7)
     state_b = build_initial_state(policy, "task-B")
     state_b.planned_contract_revision = 7
+    state_b.planned_contract_set_id = _identity(7)
     state_b.approval_granted = True
     state_b.approval_revision = 7
+    state_b.approval_contract_set_id = _identity(7)
     state_a = build_initial_state(policy, "task-A")
     state_a.planned_contract_revision = 7
+    state_a.planned_contract_set_id = _identity(7)
     state_a.approval_granted = True
     state_a.approval_revision = 7
+    state_a.approval_contract_set_id = _identity(7)
 
     bad_payloads = [
         # Top-level task_id mismatch
@@ -723,7 +744,10 @@ def test_missing_legacy_identity_handled_conservatively():
     # Protected task missing top-level task_id and protected_state.task_id -> never checks_satisfied.
     pe_no_tid = build_initial_state(policy, "task-legacy").to_dict()
     pe_no_tid.pop("task_id", None)
-    pe_no_tid.update(planned_contract_revision=7, approval_granted=True, approval_revision=7)
+    pe_no_tid.update(
+        planned_contract_revision=7, planned_contract_set_id=_identity(7),
+        approval_granted=True, approval_revision=7, approval_contract_set_id=_identity(7),
+    )
     rep = inspect_protected_status(
         task_id="task-legacy",
         task_data={"pipeline_id": "demo-kafka", "protected_state": pe_no_tid},
@@ -754,8 +778,10 @@ def test_claim_store_omitted_missing_inaccessible_and_healthy_empty(tmp_path):
     policy = _policy(expected_revision=7)
     state = build_initial_state(policy, "task-1")
     state.planned_contract_revision = 7
+    state.planned_contract_set_id = _identity(7)
     state.approval_granted = True
     state.approval_revision = 7
+    state.approval_contract_set_id = _identity(7)
     client = _make_client(
         status_resp=_tool_result(_valid_status_payload(revision=7)),
         coverage_resp=_tool_result(_valid_coverage_payload()),
@@ -894,8 +920,10 @@ def test_incomplete_and_unregistered_reports_marked_unknown():
     policy = _policy(expected_revision=7)
     state = build_initial_state(policy, "task-1")
     state.planned_contract_revision = 7
+    state.planned_contract_set_id = _identity(7)
     state.approval_granted = True
     state.approval_revision = 7
+    state.approval_contract_set_id = _identity(7)
 
     for payload, expected_code in (
         (_valid_status_payload(registered=False, revision=0, status="UNKNOWN", requires_revalidation=True), "contract_unregistered"),
@@ -1040,9 +1068,11 @@ def test_ordinary_status_cli_parser_accepts_protected_and_json_flags():
 def _healthy_pe(policy: ProtectedExecutionPolicy, task_id: str = "task-1", *, rev: int = 7) -> dict[str, Any]:
     state = build_initial_state(policy, task_id)
     state.planned_contract_revision = rev
+    state.planned_contract_set_id = _identity(rev)
     state.observed_contract_revision = rev
     state.approval_granted = True
     state.approval_revision = rev
+    state.approval_contract_set_id = _identity(rev)
     state.approved_by = "reviewer"
     state.last_check_status = "READY"
     return state.to_dict()

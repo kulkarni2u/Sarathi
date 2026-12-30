@@ -1345,6 +1345,12 @@ class ServiceApp:
                         "approved": decision == "approved",
                         "approved_by": approval_metadata.get("approved_by", "service"),
                         "note": approval_metadata.get("note"),
+                        # What the approver reviewed; a protected task needs both, see Engine.record_protected_approval.
+                        **{
+                            key: approval_metadata[key]
+                            for key in ("contract_revision", "contract_set_id")
+                            if key in approval_metadata
+                        },
                     })
                 except RuntimeError as exc:
                     raise ServiceError("approval_required", str(exc), 409) from exc

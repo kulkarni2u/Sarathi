@@ -37,7 +37,7 @@ Every concurrent blocker stays visible in `remaining_blockers`.
 1. **Unauthorized, wrong scope, or mismatched task identity** (`access_denied`, `missing_principal`, `principal_unauthorized`, `scope_mismatch`, `task_id_mismatch`) — Generic denial before advisory return, claim reads, or any remote lookup; reveals no task existence, claim details, or another principal's evidence.
 2. **Unknown write outcome or unavailable claim store** (`ambiguous_write_reconciliation_required`, `claim_store_missing` when explicitly configured, `claim_store_unavailable`, `claim_store_wal_readonly_unavailable`, `claim_store_concurrent_write`, `claim_store_inconsistent`, `claim_store_schema_invalid`) — Reconcile/restore first. `allow_retry` and `clear_claim_allowed` are always `false`.
 3. **Recovery or unavailable NCP** (`visibility_unavailable`, `mcp_unavailable`, `mcp_timeout`, `malformed_response`, `unsupported_tools`, `direct_mode_unsupported`, `tool_error`) — Preserve claims and holds. Report the sanitized server reason code. Generic outages never infer a sidecar restore.
-4. **Changed evidence, plan, legacy identity, or unverified context** (`contract_unregistered`, `missing_task_status`, `contract_stale`, `contract_expired`, `contract_evidence_unavailable`, `revalidation_required`, `revision_mismatch`, `replan_required`, `approval_required`, `approval_revision_stale`, `coverage_*`, `truncated_response`, `incomplete_report`, `legacy_identity_missing`, `context_unverified`) — Identify the changed revision, coverage category, or unverified context and require refresh (`refresh_context` / `refresh_evidence_and_replan` / `renew_approval`) with `allow_retry=false` before dependent work resumes.
+4. **Changed evidence, plan, legacy identity, or unverified context** (`contract_unregistered`, `missing_task_status`, `contract_stale`, `contract_expired`, `contract_evidence_unavailable`, `revalidation_required`, `revision_mismatch`, `replan_required`, `approval_required`, `approval_revision_stale`, `approval_identity_stale`, `contract_identity_missing`, `contract_identity_unavailable`, `coverage_*`, `truncated_response`, `incomplete_report`, `legacy_identity_missing`, `context_unverified`) — Identify the changed revision, coverage category, or unverified context and require refresh (`refresh_context` / `refresh_evidence_and_replan` / `renew_approval`) with `allow_retry=false` before dependent work resumes.
 5. **Checks currently satisfied** (`checks_satisfied`) — Suggest the normal `sarathi resume TASK_ID` flow only when no higher-priority blocker or unverified context remains. `authorizes_write` is always `false`; target revision, permissions, and evidence are rechecked on resume and before any write.
 
 ## Versioned JSON schema (`sarathi.protected_status.v1`)
@@ -66,7 +66,7 @@ filesystem paths.
 2. Do **not** clear any claim from the status screen.
 3. Reconcile the pending operation with the target:
    - If already applied, normal recovery records `reconciled_committed` without repeating the write.
-   - If absent and the contract revision changed, refresh the plan and obtain fresh revision-bound approval before retrying.
+   - If absent and the contracts changed, refresh the plan and obtain fresh approval for the current `contract_set_id` before retrying.
 
 ### After a sidecar restore or `visibility_unavailable`
 1. Keep the sidecar, holds, and claims file intact.

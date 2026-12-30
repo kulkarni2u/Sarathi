@@ -47,7 +47,10 @@ try:
         ResumePlan,
         StaleResumePlanError,
         apply_resume_plan,
+        approval_refusal,
+        is_input_revision,
         plan_selective_resume,
+        unrecorded_inputs,
     )
 except ImportError:
     from ncp_adapter.knowledge_client import NCPKnowledgeClient, PrincipalContext  # type: ignore[no-redef]
@@ -70,7 +73,10 @@ except ImportError:
         ResumePlan,
         StaleResumePlanError,
         apply_resume_plan,
+        approval_refusal,
+        is_input_revision,
         plan_selective_resume,
+        unrecorded_inputs,
     )
 
 _BLOCKING_CLAIM_STATUSES: frozenset[str] = frozenset({
@@ -83,13 +89,18 @@ _BLOCKING_CLAIM_STATUSES: frozenset[str] = frozenset({
     "reconciled_committed",
 })
 
-_AUTH_UNVERIFIED_REASON_CODES: frozenset[str] = frozenset({
-    "access_denied",
-    "unauthorized",
-    "missing_credentials",
-    "principal_missing",
-    "mcp_unavailable",
-    "unsupported_tools",
+# Refusals that say the evidence changed. The caller is authorized and NCP answered, so inputs read now
+# are current and can show which steps to run again. After any other refusal they count as unverified.
+_EVIDENCE_CHANGED_REASON_CODES: frozenset[str] = frozenset({
+    "contract_stale",
+    "contract_expired",
+    "contract_evidence_unavailable",
+    "revalidation_required",
+    "revision_mismatch",
+    "coverage_missing",
+    "coverage_stale",
+    "coverage_contested",
+    "coverage_unverified",
 })
 
 
@@ -156,11 +167,24 @@ def read_persisted_status_snapshot_readonly(
     return dict(report) if isinstance(report, Mapping) else None
 
 
+def _needing_attention(plan: Any) -> set[tuple[Any, Any, Any]]:
+    """The steps that a plan (as a dict) does not reuse, each with its decision and reason."""
+    entries = plan.get("decisions") if isinstance(plan, Mapping) else None
+    if not isinstance(entries, Sequence):
+        return set()
+    return {
+        (e.get("node_id"), e.get("decision"), e.get("reason_code"))
+        for e in entries
+        if isinstance(e, Mapping) and e.get("decision") != "REUSE"
+    }
+
+
 DiagnosticDeliverFn = Callable[[ProtectedStatusReport, str | None], Any]
 LiveInputsFn = Callable[[], Mapping[str, int | str] | None]
 ClaimsFn = Callable[[], Mapping[str, str]]
 ApprovalsFn = Callable[[], Mapping[str, Mapping[str, Any] | bool | None]]
 RevisionFn = Callable[[], int | None]
+IdentityFn = Callable[[], str | None]
 
 
 class Phase6Runtime:
@@ -183,6 +207,7 @@ class Phase6Runtime:
         claims_fn: ClaimsFn | None = None,
         approvals_fn: ApprovalsFn | None = None,
         live_contract_revision_fn: RevisionFn | None = None,
+        planned_contract_set_id_fn: IdentityFn | None = None,
         deliver_diagnostic_fn: DiagnosticDeliverFn | None = None,
         on_advisory: Callable[[AdvisoryNotice], bool | None] | None = None,
         on_graph_updated: Callable[[dict[str, Any]], None] | None = None,
@@ -200,6 +225,10 @@ class Phase6Runtime:
         self._claims_fn = claims_fn
         self._approvals_fn = approvals_fn
         self._live_contract_revision_fn = live_contract_revision_fn
+        self._planned_contract_set_id_fn = planned_contract_set_id_fn
+        self._verified_inputs: dict[str, dict[str, int | str]] = {}
+        # Steps restored as completed have not been checked by this process yet.
+        self._restored_steps_checked = False
         self._deliver_diagnostic_fn = deliver_diagnostic_fn
         self._on_advisory = on_advisory
         self._on_graph_updated = on_graph_updated
@@ -341,15 +370,23 @@ class Phase6Runtime:
             return None
         sanitized: dict[str, int | str] = {}
         for k, v in raw.items():
-            if (
-                v is None
-                or isinstance(v, bool)
-                or not isinstance(v, (int, str))
-                or (isinstance(v, str) and not v.strip())
-            ):
-                continue
-            sanitized[str(k)] = v
+            if is_input_revision(v):
+                sanitized[str(k)] = v
         return sanitized
+
+    def _own_recheck(self) -> RecheckOutcome:
+        """Ask NCP now whether this task's contracts and required evidence still hold."""
+        return self.subscriber._default_recheck(
+            self.task_id,
+            requirements_by_task={self.task_id: [req.to_dict() for req in self.policy.requirements]},
+            expected_revisions={self.task_id: self.policy.expected_contract_revision},
+            principal=self.principal,
+        )
+
+    def verified_inputs_for(self, node_id: str) -> dict[str, int | str]:
+        """The required inputs of a node as read right before its dispatch was allowed."""
+        with self._lock:
+            return dict(self._verified_inputs.get(node_id, {}))
 
     def _current_live_revision(self, outcome: RecheckOutcome | None = None) -> int | None:
         if outcome is not None and outcome.revision is not None:
@@ -365,7 +402,17 @@ class Phase6Runtime:
         plan: ResumePlan,
         proactive_coverage: str,
         event_id: str | None = None,
+        always_notify: bool = True,
     ) -> ProtectedStatusReport:
+        # A restart without news only alerts about what the last saved report did not say already.
+        notify = always_notify
+        if not notify:
+            reported = read_persisted_status_snapshot_readonly(
+                self.store.state_dir, self.task_id, expected_workspace_id=self.scope.workspace_id
+            )
+            notify = not _needing_attention(plan.to_dict()) <= _needing_attention(
+                (reported or {}).get("selective_resume")
+            )
         base_report = inspect_protected_status(
             task_id=self.task_id,
             task_data=task_data,
@@ -393,7 +440,8 @@ class Phase6Runtime:
         with self._lock:
             self._last_report = enriched
         if (
-            self.flags.notifications_enabled
+            notify
+            and self.flags.notifications_enabled
             and self._deliver_diagnostic_fn is not None
             and (plan.requires_pause or plan.rerun_nodes or enriched.task_state == "paused")
         ):
@@ -422,35 +470,38 @@ class Phase6Runtime:
 
         with self._lock:
             recheck_triggered = self._pending_recheck_triggered
-            outcome = self._last_recheck_outcome
             event_id = self._pending_event_id
             proactive_coverage = self._last_proactive_coverage
             self._pending_recheck_triggered = False
 
-        if not (recheck_triggered or force_plan):
+        # A cursor that was saved before a crash does not bring its event back, so what was restored is
+        # checked once by each process that may act on it, whether or not there is news.
+        restored = (
+            self.flags.intervention_enabled
+            and not self._restored_steps_checked
+            and any(
+                isinstance(n, Mapping) and str(n.get("status", "")).lower() == "completed"
+                for n in graph.get("nodes", [])
+            )
+        )
+        self._restored_steps_checked = True
+        if not (recheck_triggered or force_plan or restored):
             return graph
 
-        # Phase 5 guard remains active when feed is unavailable: run authoritative check.
-        if outcome is None or proactive_coverage in ("unavailable", "error", "disabled"):
-            outcome = self.subscriber._default_recheck(
-                self.task_id,
-                requirements_by_task={
-                    self.task_id: [req.to_dict() for req in self.policy.requirements]
-                },
-                expected_revisions={self.task_id: self.policy.expected_contract_revision},
-                principal=self.principal,
-            )
+        # Always decided by a check made now. The one that the feed triggered may be of another task, and older.
+        outcome = self._own_recheck()
+        with self._lock:
+            self._last_recheck_outcome = outcome
 
         live_claims = self._current_claims()
         live_approvals = self._current_approvals()
-        live_inputs = self._current_live_inputs()
-        if (
-            outcome is not None
-            and not outcome.valid
-            and outcome.reason_code in _AUTH_UNVERIFIED_REASON_CODES
-        ):
-            live_inputs = None
+        live_inputs = (
+            self._current_live_inputs()
+            if outcome.valid or outcome.reason_code in _EVIDENCE_CHANGED_REASON_CODES
+            else None
+        )
         live_rev = self._current_live_revision(outcome)
+        live_identity = outcome.status_result.contract_set_id if outcome.status_result is not None else None
 
         expected_rev = int(graph.get("graph_revision", 0) or 0)
         plan = plan_selective_resume(
@@ -462,6 +513,7 @@ class Phase6Runtime:
                 "workspace_id": self.scope.workspace_id,
             },
             live_contract_revision=live_rev,
+            live_contract_set_id=live_identity,
             approval_status_by_node=live_approvals or None,
             claim_status_by_node=live_claims or None,
             current_graph_revision=expected_rev,
@@ -480,6 +532,7 @@ class Phase6Runtime:
             plan=plan,
             proactive_coverage=proactive_coverage,
             event_id=event_id,
+            always_notify=recheck_triggered or force_plan,
         )
 
         if not self.flags.intervention_enabled:
@@ -540,48 +593,96 @@ class Phase6Runtime:
             if (isinstance(prov, Mapping) and "approval_required" in prov)
             else (cfg.get("approval_required", False) if isinstance(cfg, Mapping) else False)
         )
+        approval_info = self._current_approvals().get(nid) if approval_required else None
         if approval_required:
-            approvals = self._current_approvals()
-            info = approvals.get(nid)
-            live_rev = self._current_live_revision()
-            if isinstance(info, bool):
-                if not info:
-                    return False, "approval_required"
-                if live_rev is not None:
-                    return False, "approval_revision_missing"
-            elif isinstance(info, Mapping):
-                if info.get("valid") is not True:
-                    return False, "approval_required"
-                app_rev = info.get("revision")
-                if live_rev is not None:
-                    if isinstance(app_rev, bool) or not isinstance(app_rev, int) or app_rev < 1:
-                        return False, "approval_revision_missing"
-                    if app_rev != live_rev:
-                        return False, "approval_revision_stale"
-            elif info is None:
+            approved = approval_info if isinstance(approval_info, bool) else (
+                approval_info.get("valid") if isinstance(approval_info, Mapping) else None
+            )
+            if approved is not True:
                 return False, "approval_required"
 
         # Never ignore an invalid recheck outcome even when the change feed is available.
         with self._lock:
             last_recheck = self._last_recheck_outcome
-        if last_recheck is not None and not last_recheck.valid:
+        if last_recheck is not None and last_recheck.task_id == self.task_id and not last_recheck.valid:
             return False, last_recheck.reason_code
 
         # Always keep authoritative Phase 5 checks active before dispatch regardless of feed state.
-        check = self.subscriber._default_recheck(
-            self.task_id,
-            requirements_by_task={
-                self.task_id: [req.to_dict() for req in self.policy.requirements]
-            },
-            expected_revisions={self.task_id: self.policy.expected_contract_revision},
-            principal=self.principal,
-        )
+        check = self._own_recheck()
         if not check.valid:
             with self._lock:
                 self._last_recheck_outcome = check
             return False, check.reason_code
 
+        # The plan and the node's approval have to be for the contracts that were valid in that check.
+        live_identity = check.status_result.contract_set_id if check.status_result is not None else None
+        planned = self._planned_contract_set_id_fn() if self._planned_contract_set_id_fn is not None else None
+        if planned is not None and planned != live_identity:
+            return False, "contract_identity_unavailable" if live_identity is None else "replan_required"
+        if approval_required:
+            info = approval_info if isinstance(approval_info, Mapping) else {}
+            refusal = approval_refusal(
+                approval_revision=info.get("revision"),
+                approval_contract_set_id=info.get("contract_set_id"),
+                live_contract_revision=self._current_live_revision(check),
+                live_contract_set_id=live_identity,
+            )
+            if refusal is not None:
+                return False, refusal
+
+        return self._refresh_inputs(node, graph)
+
+    def _refresh_inputs(self, node: Mapping[str, Any], graph: Mapping[str, Any]) -> tuple[bool, str]:
+        """Read the inputs this step needs, right before it runs. Saved values only say which ones.
+
+        The same holds for what the steps before it worked from: a result that rests on an input
+        which has changed, or cannot be read any more, must not be built upon. Those steps have to
+        run again first, which the next boundary plans. A step that did not record what it used
+        needs a review, whatever the value is now.
+        """
+        nid = str(node.get("id") or "")
+        needed = _saved_input_revisions(node)
+        by_id = {str(n.get("id")): n for n in graph.get("nodes", []) if isinstance(n, Mapping)}
+        used: list[tuple[str, Any]] = []
+        seen, waiting = {nid}, [str(d) for d in node.get("depends_on", [])]
+        while waiting:
+            dep = waiting.pop()
+            if dep in seen:
+                continue
+            seen.add(dep)
+            upstream = by_id.get(dep, {})
+            if unrecorded_inputs(upstream):
+                with self._lock:
+                    self._verified_inputs.pop(nid, None)
+                    self._pending_recheck_triggered = True
+                return False, "input_provenance_incomplete"
+            used.extend(_saved_input_revisions(upstream, planned=False).items())
+            waiting.extend(str(d) for d in upstream.get("depends_on", []))
+        with self._lock:
+            self._verified_inputs.pop(nid, None)
+        if not needed and not used:
+            return True, "ok"
+        live = self._current_live_inputs() or {}
+        if not {*needed, *(key for key, _ in used)} <= set(live):
+            return False, "input_revisions_unavailable"
+        if any(live[key] != value for key, value in used):
+            with self._lock:
+                self._pending_recheck_triggered = True
+            return False, "upstream_input_revision_changed"
+        with self._lock:
+            self._verified_inputs[nid] = {key: live[key] for key in needed}
         return True, "ok"
+
+
+def _saved_input_revisions(node: Mapping[str, Any], *, planned: bool = True) -> dict[str, Any]:
+    """The inputs a node was completed with and, if ``planned``, those it was planned with. History, not facts."""
+    found: dict[str, Any] = {}
+    for name in ("pattern_config", "execution_provenance") if planned else ("execution_provenance",):
+        source = node.get(name)
+        saved = source.get("input_revisions") if isinstance(source, Mapping) else None
+        if isinstance(saved, Mapping):
+            found.update({str(k): v for k, v in saved.items()})
+    return found
 
 
 def build_phase6_runtime(
@@ -599,7 +700,10 @@ def build_phase6_runtime(
     """Construct a production ``Phase6Runtime`` for a protected task.
 
     Returns ``None`` for advisory (unprotected) tasks so non-protected workflows
-    are completely untouched. All three Phase 6B feature flags default to
+    are completely untouched. ``live_inputs_fn`` reads the current input revisions from their
+    source, as a principal that may. Without it, inputs cannot be verified: the
+    ``live_input_revisions`` and ``input_revisions`` saved with the task are history, so steps that
+    need inputs wait for review. All three Phase 6B feature flags default to
     ``False`` via ``Phase6FeatureFlags.from_env()``.
     """
     section = getattr(policy_pack, "protected_execution", None)
@@ -663,32 +767,10 @@ def build_phase6_runtime(
             return {str(k): str(v) for k, v in node_claims.items()}
         return {}
 
-    def _live_inputs_from_task() -> dict[str, int | str] | None:
-        """Read current authorized input revisions without falling back to saved provenance."""
+    def _planned_contract_set_id() -> str | None:
         pstate = getattr(task, "protected_state", None)
-        if not isinstance(pstate, Mapping):
-            return None
-        if "live_input_revisions" in pstate:
-            raw_inputs = pstate.get("live_input_revisions")
-        elif "input_revisions" in pstate:
-            raw_inputs = pstate.get("input_revisions")
-        else:
-            return None
-        if not isinstance(raw_inputs, Mapping):
-            return None
-        resolved: dict[str, int | str] = {}
-        for k, v in raw_inputs.items():
-            if (
-                v is None
-                or isinstance(v, bool)
-                or not isinstance(v, (int, str))
-                or (isinstance(v, str) and not v.strip())
-            ):
-                continue
-            resolved[str(k)] = v
-        return resolved
-
-    eff_live_inputs_fn: LiveInputsFn = live_inputs_fn if live_inputs_fn is not None else _live_inputs_from_task
+        value = pstate.get("planned_contract_set_id") if isinstance(pstate, Mapping) else None
+        return value if isinstance(value, str) and policy.require_approval_for_replan else None
 
     eff_deliver_fn = deliver_diagnostic_fn
     if eff_deliver_fn is None and eff_flags.notifications_enabled:
@@ -724,10 +806,10 @@ def build_phase6_runtime(
         task_id=task_id,
         claim_store_path=claim_store_path,
         principal=principal,
-        live_inputs_fn=eff_live_inputs_fn,
+        live_inputs_fn=live_inputs_fn,
         claims_fn=_claims_from_store,
         approvals_fn=_approvals_from_task,
-        live_contract_revision_fn=lambda: policy.expected_contract_revision,
+        planned_contract_set_id_fn=_planned_contract_set_id,
         deliver_diagnostic_fn=eff_deliver_fn,
     )
 

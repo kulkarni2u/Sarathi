@@ -8,6 +8,8 @@ policy (``policy-pack/protected-execution.md``). Protected tasks:
   before dispatch, before each write, and on resume/restart.
 - Never downgrade to advisory mode or fall back to an unprotected provider.
 - Persist paused state with safe reason codes and operator guidance.
+- Bind the saved plan and its approval to the identity of the live contract set,
+  because a contract that replaces another can have the same revision number.
 - Audit reason codes and timings without raw evidence, held markers, or secrets.
 - Enforce target compare-and-set preconditions and durable idempotency keys on
   writes, triggering reconciliation on ambiguous outcomes / lost acks.
@@ -24,7 +26,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -36,6 +38,7 @@ try:
         NCPKnowledgeClient,
         PrincipalContext,
         StatusCheckResult,
+        normalize_contract_set_id,
     )
 except ImportError:
     from ncp_adapter.knowledge_client import (  # type: ignore[no-redef]
@@ -44,6 +47,7 @@ except ImportError:
         NCPKnowledgeClient,
         PrincipalContext,
         StatusCheckResult,
+        normalize_contract_set_id,
     )
 
 logger = logging.getLogger("sarathi.protected_execution")
@@ -341,6 +345,34 @@ class ProtectedTaskState:
     slack_channel_id: str | None = None
     slack_team_id: str | None = None
     task_screen_base_url: str | None = None
+    # Which contract set the last allowed check saw, the plan was made for and the approval was given
+    # for: NCP's opaque ``contract_set_id``. Omitted from to_dict() when None. A revision number without
+    # one (saved by an older Sarathi, or read from an older NCP server) never authorizes a write.
+    observed_contract_set_id: str | None = None
+    planned_contract_set_id: str | None = None
+    approval_contract_set_id: str | None = None
+
+    def bind_plan(self, *, contract_revision: int | None, contract_set_id: str | None) -> None:
+        """Record which contract set the current plan was made for."""
+        self.planned_contract_revision = contract_revision
+        self.planned_contract_set_id = normalize_contract_set_id(contract_set_id)
+
+    def record_approval(self, *, approved_by: str, contract_revision: int, contract_set_id: str) -> None:
+        """Record a human approval of the plan for exactly one contract set. The plan is bound to it as well."""
+        identity = normalize_contract_set_id(contract_set_id)
+        if identity is None:
+            raise ValueError("approval needs the contract_set_id that the approver reviewed")
+        self.bind_plan(contract_revision=contract_revision, contract_set_id=identity)
+        self.approval_granted = True
+        self.approved_by = approved_by
+        self.approval_revision = contract_revision
+        self.approval_contract_set_id = identity
+
+    def clear_approval(self) -> None:
+        self.approval_granted = False
+        self.approved_by = None
+        self.approval_revision = None
+        self.approval_contract_set_id = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -381,6 +413,9 @@ class ProtectedTaskState:
             payload["slack_team_id"] = self.slack_team_id
         if self.task_screen_base_url is not None:
             payload["task_screen_base_url"] = self.task_screen_base_url
+        for name in ("observed_contract_set_id", "planned_contract_set_id", "approval_contract_set_id"):
+            if getattr(self, name) is not None:
+                payload[name] = getattr(self, name)
         return payload
 
     @classmethod
@@ -442,6 +477,9 @@ class ProtectedTaskState:
             slack_channel_id=raw_slack_channel if isinstance(raw_slack_channel, str) else None,
             slack_team_id=raw_slack_team if isinstance(raw_slack_team, str) else None,
             task_screen_base_url=raw_task_url if isinstance(raw_task_url, str) else None,
+            observed_contract_set_id=normalize_contract_set_id(raw.get("observed_contract_set_id")),
+            planned_contract_set_id=normalize_contract_set_id(raw.get("planned_contract_set_id")),
+            approval_contract_set_id=normalize_contract_set_id(raw.get("approval_contract_set_id")),
         )
 
     def add_audit_event(
@@ -494,6 +532,8 @@ class CheckVerdict:
     status_snapshot: dict[str, Any] | None = None
     coverage_snapshot: dict[str, Any] | None = None
     debt_summary: dict[str, Any] | None = None
+    # Opaque identity of the contract set behind ``observed_revision``; None if the server gave none.
+    observed_contract_set_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -907,9 +947,7 @@ class ProtectedExecutionGate:
 
     @staticmethod
     def _clear_approval(state: ProtectedTaskState) -> None:
-        state.approval_granted = False
-        state.approved_by = None
-        state.approval_revision = None
+        state.clear_approval()
 
     @staticmethod
     def _should_clear_approval(reason_code: str) -> bool:
@@ -1041,6 +1079,7 @@ class ProtectedExecutionGate:
                 next_step=status_res.next_step,
                 duration_ms=(time.monotonic() - start) * 1000.0,
                 observed_revision=status_res.revision,
+                observed_contract_set_id=status_res.contract_set_id,
                 status_snapshot=status_res.sanitized_summary(),
                 debt_summary=debt_summary,
             )
@@ -1060,6 +1099,7 @@ class ProtectedExecutionGate:
                 next_step=coverage_res.next_step,
                 duration_ms=total_ms,
                 observed_revision=status_res.revision,
+                observed_contract_set_id=status_res.contract_set_id,
                 status_snapshot=status_res.sanitized_summary(),
                 coverage_snapshot=coverage_res.sanitized_summary(),
                 debt_summary=debt_summary,
@@ -1072,11 +1112,13 @@ class ProtectedExecutionGate:
             reason_code="ready",
             duration_ms=total_ms,
             observed_revision=status_res.revision,
+            observed_contract_set_id=status_res.contract_set_id,
             status_snapshot=status_res.sanitized_summary(),
             coverage_snapshot=coverage_res.sanitized_summary(),
             debt_summary=debt_summary,
         )
         state.observed_contract_revision = status_res.revision
+        state.observed_contract_set_id = status_res.contract_set_id
         self._apply_verdict(state, verdict, stage=stage, principal=resolved_principal)
         return verdict
 
@@ -1088,11 +1130,106 @@ class ProtectedExecutionGate:
         *,
         principal: PrincipalContext | None = None,
     ) -> CheckVerdict:
-        """Check status and coverage before calling the executor."""
+        """Check status and coverage, and that the plan is still for this contract set, before calling the executor.
+
+        Reads stay possible against an NCP server that reports no ``contract_set_id``, as long as the
+        saved plan and approval were not bound to one either.
+        """
         if not policy.is_protected:
             state.add_audit_event(stage="before_dispatch", outcome="advisory", reason_code="advisory_mode")
             return CheckVerdict(allowed=True, reason_code="advisory_mode")
-        return self._evaluate_reports(policy, state, task_id, stage="before_dispatch", principal=principal)
+        verdict = self._evaluate_reports(policy, state, task_id, stage="before_dispatch", principal=principal)
+        if not verdict.allowed:
+            return verdict
+        return self._refuse_other_contracts(
+            policy, state, verdict, stage="before_dispatch", principal=principal
+        ) or verdict
+
+    def _refuse_other_contracts(
+        self,
+        policy: ProtectedExecutionPolicy,
+        state: ProtectedTaskState,
+        verdict: CheckVerdict,
+        *,
+        stage: Literal["before_dispatch", "resume", "before_write"],
+        principal: PrincipalContext | None,
+    ) -> CheckVerdict | None:
+        """Refuse if the saved plan or approval is not provably for the contract set that is valid now.
+
+        Compares NCP's opaque ``contract_set_id``. The revision alone proves nothing: a contract that
+        replaces another starts at 1 again. ``None`` means that there is no objection. Policies with
+        ``require_approval_for_replan: false`` have opted out of both plan and approval binding.
+        """
+        if not policy.require_approval_for_replan:
+            return None
+        planned = state.planned_contract_revision is not None or state.planned_contract_set_id is not None
+        approved = (
+            state.approval_granted
+            or state.approval_revision is not None
+            or state.approval_contract_set_id is not None
+        )
+        if stage != "before_write" and not (planned or approved):
+            return None  # nothing has been decided yet that could be outdated
+
+        live_revision, live_identity = verdict.observed_revision, verdict.observed_contract_set_id
+        replan = "Create a fresh plan from current evidence and obtain approval for its contract_set_id."
+
+        def refuse(reason_code: str, next_step: str, *, clear: bool) -> CheckVerdict:
+            if clear:
+                state.clear_approval()
+            refused = replace(verdict, allowed=False, reason_code=reason_code, next_step=next_step)
+            self._apply_verdict(state, refused, stage=stage, principal=principal)
+            return refused
+
+        if state.planned_contract_revision is not None and live_revision != state.planned_contract_revision:
+            return refuse(
+                "replan_required",
+                f"Assumptions changed (planned revision {state.planned_contract_revision}, "
+                f"observed {live_revision}). {replan}",
+                clear=True,
+            )
+        if state.approval_revision is not None and live_revision != state.approval_revision:
+            return refuse(
+                "approval_revision_stale",
+                f"Approval is for revision {state.approval_revision}, but observed revision is {live_revision}. {replan}",
+                clear=True,
+            )
+        if live_identity is None:
+            bound = state.planned_contract_set_id is not None or state.approval_contract_set_id is not None
+            if stage == "before_dispatch" and not bound:
+                return None
+            # Kept, not cleared: nothing is known to have changed, but it cannot be verified here.
+            return refuse(
+                "contract_identity_unavailable",
+                "The NCP server does not report contract_set_id, so the saved plan and approval cannot be "
+                "verified. Upgrade NCP; do not approve by revision number alone.",
+                clear=False,
+            )
+        if (planned or stage == "before_write") and state.planned_contract_set_id is None:
+            return refuse(
+                "contract_identity_missing",
+                f"The saved plan does not say which contract set it was made for. {replan}",
+                clear=True,
+            )
+        if planned and state.planned_contract_set_id != live_identity:
+            return refuse(
+                "replan_required",
+                f"The task contracts were replaced or changed since the plan, also if the revision is equal. {replan}",
+                clear=True,
+            )
+        if approved and state.approval_contract_set_id is None:
+            return refuse(
+                "contract_identity_missing",
+                f"The saved approval does not say which contract set it was given for. {replan}",
+                clear=True,
+            )
+        if approved and state.approval_contract_set_id != live_identity:
+            return refuse(
+                "approval_identity_stale",
+                f"The approval was given for another contract set than the one that is valid now. {replan}",
+                clear=True,
+            )
+        return None
 
     def evaluate_on_resume(
         self,
@@ -1115,30 +1252,8 @@ class ProtectedExecutionGate:
                 self._clear_approval(state)
             return verdict
 
-        # If the task was planned against a different contract revision, require a new plan & approval.
-        if (
-            policy.require_approval_for_replan
-            and state.planned_contract_revision is not None
-            and verdict.observed_revision != state.planned_contract_revision
-        ):
-            self._clear_approval(state)
-            replan = CheckVerdict(
-                allowed=False,
-                reason_code="replan_required",
-                next_step=(
-                    f"Assumptions changed (planned revision {state.planned_contract_revision}, "
-                    f"observed {verdict.observed_revision}). Create a fresh plan and obtain approval."
-                ),
-                duration_ms=verdict.duration_ms,
-                observed_revision=verdict.observed_revision,
-                status_snapshot=verdict.status_snapshot,
-                coverage_snapshot=verdict.coverage_snapshot,
-                debt_summary=verdict.debt_summary,
-            )
-            self._apply_verdict(state, replan, stage="resume", principal=principal)
-            return replan
-
-        return verdict
+        # If the task was planned or approved for other contracts, require a new plan & approval.
+        return self._refuse_other_contracts(policy, state, verdict, stage="resume", principal=principal) or verdict
 
     def evaluate_before_write(
         self,
@@ -1225,38 +1340,9 @@ class ProtectedExecutionGate:
                 )
                 self._apply_verdict(state, denied, stage="before_write", principal=principal)
                 return denied
-            if (
-                state.planned_contract_revision is not None
-                and verdict.observed_revision != state.planned_contract_revision
-            ):
-                self._clear_approval(state)
-                denied = CheckVerdict(
-                    allowed=False,
-                    reason_code="replan_required",
-                    next_step=(
-                        f"Planned revision {state.planned_contract_revision} differs from "
-                        f"observed revision {verdict.observed_revision}; replan and re-approve."
-                    ),
-                    duration_ms=verdict.duration_ms,
-                    observed_revision=verdict.observed_revision,
-                )
-                self._apply_verdict(state, denied, stage="before_write", principal=principal)
-                return denied
-            if verdict.observed_revision != state.approval_revision:
-                old_rev = state.approval_revision
-                self._clear_approval(state)
-                denied = CheckVerdict(
-                    allowed=False,
-                    reason_code="approval_revision_stale",
-                    next_step=(
-                        f"Approval is for revision {old_rev}, "
-                        f"but observed revision is {verdict.observed_revision}; replan and re-approve."
-                    ),
-                    duration_ms=verdict.duration_ms,
-                    observed_revision=verdict.observed_revision,
-                )
-                self._apply_verdict(state, denied, stage="before_write", principal=principal)
-                return denied
+            refused = self._refuse_other_contracts(policy, state, verdict, stage="before_write", principal=principal)
+            if refused is not None:
+                return refused
 
         state.planned_target_revision = planned_target_revision
         if normalized_key and not state.pending_write_idempotency_key:

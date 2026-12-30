@@ -352,6 +352,7 @@ def _apply_approval_in_child(
                 context,
                 approved_by=str(approval.get("approved_by") or "service"),
                 contract_revision=raw_revision,
+                contract_set_id=approval.get("contract_set_id"),
                 approve=bool(approval["approved"]),
             )
         except ValueError as exc:

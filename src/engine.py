@@ -7,6 +7,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import datetime
 from enum import Enum
@@ -131,6 +132,7 @@ try:
         ProtectedExecutionPolicy,
         ProtectedTaskState,
         build_initial_state,
+        normalize_contract_set_id,
     )
 except ImportError:
     from ncp_adapter import (
@@ -151,6 +153,7 @@ except ImportError:
         ProtectedExecutionPolicy,
         ProtectedTaskState,
         build_initial_state,
+        normalize_contract_set_id,
     )
 
 
@@ -869,7 +872,15 @@ class Engine:
         ncp_router: bool = False,
         ncp_endpoint: str = "http://127.0.0.1:4242/mcp",
         protected_gate: ProtectedExecutionGate | None = None,
+        live_inputs_fn: Callable[[TaskContext], Mapping[str, int | str] | None] | None = None,
     ):
+        """``live_inputs_fn`` reads the current revisions of a protected task's inputs from their source.
+
+        It is called at every graph boundary and before each step that needs inputs. Raise or return
+        None if they cannot be read; then those steps wait for review. Values saved with a task never
+        take its place.
+        """
+        self.live_inputs_fn = live_inputs_fn
         self.policy_pack_path = policy_pack_path or "policy-pack"
         self.compiled_policy = compile_policy_pack(self.policy_pack_path)
         self.policy_pack = self._load_policy_pack()
@@ -1075,6 +1086,7 @@ class Engine:
                 ncp_artifact_adapter=ncp_art,
                 ncp_whisper_router=ncp_whi,
                 ncp_persistence_adapter=ncp_per,
+                live_inputs_fn=self.live_inputs_fn,
             ),
             Phase.VERIFY: VerifyHandler(self.policy_pack, self.dispatcher, command_runner=CommandRunner(sandbox=build_sandbox_executor(self.compiled_policy.get("execution") if isinstance(self.compiled_policy, dict) else None))),
             Phase.REVIEW: ReviewHandler(self.policy_pack, self.dispatcher),
@@ -1304,9 +1316,15 @@ class Engine:
         *,
         approved_by: str,
         contract_revision: int,
+        contract_set_id: str | None = None,
         approve: bool = True,
     ) -> TaskContext:
-        """Bind a human approval decision to a specific NCP contract revision."""
+        """Bind a human approval decision, and the plan it is about, to one set of NCP contracts.
+
+        ``contract_set_id`` is the identity the approver reviewed (``sarathi status TASK --protected``
+        shows it). It is required to approve and is never filled in here: whatever is valid at this
+        moment may not be what the approver has seen. Resume and every write compare it with the live one.
+        """
         policy, state = self._resolve_protected_execution(task)
         if state.ambiguous_write:
             raise ValueError(
@@ -1320,10 +1338,16 @@ class Engine:
                     f"Approval contract_revision {contract_revision} does not match "
                     f"policy expected_contract_revision {policy.expected_contract_revision}"
                 )
-            state.approval_granted = True
-            state.approved_by = approved_by
-            state.approval_revision = contract_revision
-            state.planned_contract_revision = contract_revision
+            if normalize_contract_set_id(contract_set_id) is None:
+                raise ValueError(
+                    "contract_set_id is required to approve: copy it from "
+                    f"'sarathi status {task.task_id} --protected' after reviewing the plan. "
+                    "A revision number does not identify a contract."
+                )
+            assert contract_set_id is not None
+            state.record_approval(
+                approved_by=approved_by, contract_revision=contract_revision, contract_set_id=contract_set_id
+            )
             state.pause_reason = None
             state.next_step = None
             state.last_check_status = "READY"
@@ -1335,9 +1359,8 @@ class Engine:
                 principal=approved_by,
             )
         else:
-            state.approval_granted = False
+            state.clear_approval()
             state.approved_by = approved_by
-            state.approval_revision = None
             state.last_check_status = "PAUSED"
             state.pause_reason = "approval_rejected"
             state.next_step = "Replan and request approval before resuming."
@@ -1387,8 +1410,15 @@ class Engine:
                 self._log_phase(task, Phase.ROUTE, "paused")
                 self.persistence.save_task(task)
                 return task
-            if pe_state.planned_contract_revision is None and verdict.observed_revision is not None:
-                pe_state.planned_contract_revision = verdict.observed_revision
+            if (
+                pe_state.planned_contract_revision is None
+                and pe_state.planned_contract_set_id is None
+                and verdict.observed_revision is not None
+            ):
+                pe_state.bind_plan(
+                    contract_revision=verdict.observed_revision,
+                    contract_set_id=verdict.observed_contract_set_id,
+                )
                 task.protected_state = pe_state.to_dict()
 
         if not task.preflight_validation:

@@ -13,6 +13,7 @@ import type {
   TaskStudioData,
 } from "../../api/types";
 import { useWorkspace } from "../../context/WorkspaceContext";
+import { ProtectedStatusPanel } from "./ProtectedStatusPanel";
 import "./TaskStudio.css";
 
 /** Fallback provider id list, mirrors the ids surfaced by GET /providers
@@ -586,13 +587,14 @@ function ScheduleReadyButton({ taskId, onChanged }: { taskId: string; onChanged:
 // ---------------------------------------------------------------------
 
 type GraphViewMode = "graph" | "list";
-type StudioTab = "evidence" | "review" | "history" | "handoff";
+type StudioTab = "evidence" | "review" | "history" | "handoff" | "protected";
 
 const TABS: { key: StudioTab; label: string }[] = [
   { key: "evidence", label: "Evidence" },
   { key: "review", label: "Review" },
   { key: "history", label: "History" },
   { key: "handoff", label: "Handoff" },
+  { key: "protected", label: "Protected" },
 ];
 
 export default function TaskStudio() {
@@ -623,6 +625,7 @@ export default function TaskStudio() {
     review: undefined,
     history: undefined,
     handoff: undefined,
+    protected: undefined,
   });
   const [tabLoading, setTabLoading] = useState(false);
   const [tabError, setTabError] = useState<string | null>(null);
@@ -773,6 +776,9 @@ export default function TaskStudio() {
       case "handoff":
         request = api.getTaskHandoff(id, controller.signal);
         break;
+      case "protected":
+        request = api.getTaskProtectedStatus(id, currentWorkspaceId ?? undefined, controller.signal);
+        break;
       case "history":
       default:
         request = api.getEvents({ taskId: id }, controller.signal);
@@ -794,7 +800,7 @@ export default function TaskStudio() {
       });
 
     return () => controller.abort();
-  }, [id, activeTab, tabData]);
+  }, [id, activeTab, tabData, currentWorkspaceId]);
 
   // -----------------------------------------------------------------
   // Derived data
@@ -1482,6 +1488,8 @@ function TabPanel({
       return <ReviewTab data={data} taskId={taskId} onChanged={onChanged} />;
     case "history":
       return <HistoryTab data={data} />;
+    case "protected":
+      return <ProtectedStatusPanel data={data} />;
     case "handoff":
     default:
       return <HandoffTab data={data} taskId={taskId} onChanged={onChanged} approvals={approvals} allComplete={allComplete} />;

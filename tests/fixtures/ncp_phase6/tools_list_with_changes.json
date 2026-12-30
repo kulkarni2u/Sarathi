@@ -1,0 +1,62 @@
+{
+  "http_status": 200,
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "tools": [
+        {
+          "name": "ncp_knowledge_status",
+          "description": "Read-only contract status for a protected task.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "pipeline_id": {"type": "string"},
+              "task_id": {"type": "string"}
+            },
+            "required": ["pipeline_id", "task_id"]
+          }
+        },
+        {
+          "name": "ncp_knowledge_coverage",
+          "description": "Read-only verified evidence coverage check.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "pipeline_id": {"type": "string"},
+              "requirements": {"type": "array"},
+              "checklist_id": {"type": "string"},
+              "checklist_version": {"type": "string"}
+            },
+            "required": ["pipeline_id", "requirements"]
+          }
+        },
+        {
+          "name": "ncp_knowledge_debt",
+          "description": "Optional diagnostic summary of knowledge debt.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "pipeline_id": {"type": "string"},
+              "limit": {"type": "integer"}
+            },
+            "required": ["pipeline_id"]
+          }
+        },
+        {
+          "name": "ncp_knowledge_changes",
+          "description": "Read-only pull feed of scoped knowledge change signals (v1).",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "pipeline_id": {"type": "string"},
+              "cursor": {"type": ["string", "null"]},
+              "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+            },
+            "required": ["pipeline_id"]
+          }
+        }
+      ]
+    }
+  }
+}

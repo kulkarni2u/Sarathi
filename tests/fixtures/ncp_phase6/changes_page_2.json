@@ -1,0 +1,20 @@
+{
+  "http_status": 200,
+  "request": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "c12",
+    "limit": 2
+  },
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"version\":1,\"pipeline_id\":\"demo-kafka\",\"events\":[{\"event_id\":\"ev13\",\"task_id\":\"size\",\"kind\":\"hold_changed\",\"signal\":\"recheck\",\"revision\":9,\"reason\":\"hold_changed\",\"observed_at\":\"2026-12-29T18:01:00Z\"}],\"next_cursor\":\"c13\",\"has_more\":false,\"resync_required\":false}"
+        }
+      ]
+    }
+  }
+}

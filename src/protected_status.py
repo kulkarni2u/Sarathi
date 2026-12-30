@@ -30,7 +30,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -340,11 +340,15 @@ class ProtectedStatusReport:
     live: LiveCheckObservation | None = None
     context_verification: ContextVerificationSummary | None = None
     notices: tuple[str, ...] = ()
+    selective_resume: dict[str, Any] | None = None
+    proactive_coverage: str | None = None
+    feature_flags: dict[str, bool] | None = None
+    advisory_notices: tuple[dict[str, Any], ...] = ()
     schema_version: str = SCHEMA_VERSION
     authorizes_write: Literal[False] = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "observed_at": self.observed_at,
             "exit_code": self.exit_code,
@@ -369,6 +373,16 @@ class ProtectedStatusReport:
             ),
             "notices": list(self.notices),
         }
+        # Additive Phase 6 fields: omitted when unset so strict v1 consumers see identical output.
+        if self.proactive_coverage is not None:
+            payload["proactive_coverage"] = self.proactive_coverage
+        if self.selective_resume is not None:
+            payload["selective_resume"] = dict(self.selective_resume)
+        if self.feature_flags is not None:
+            payload["feature_flags"] = dict(self.feature_flags)
+        if self.advisory_notices:
+            payload["advisory_notices"] = [dict(item) for item in self.advisory_notices]
+        return payload
 
     def to_json(self, *, indent: int | None = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent, sort_keys=False)
@@ -1940,6 +1954,37 @@ def format_protected_status_text(report: ProtectedStatusReport) -> str:
     if report.context_verification is not None and report.context_verification.requires_fresh_context:
         lines.append(f"Context: {report.context_verification.note}")
 
+    if report.proactive_coverage is not None:
+        lines.append(f"Proactive coverage: {report.proactive_coverage}")
+
+    if report.feature_flags is not None:
+        flag_parts = [f"{k}={'on' if v else 'off'}" for k, v in sorted(report.feature_flags.items())]
+        lines.append("Phase 6 flags: " + ", ".join(flag_parts))
+
+    if report.selective_resume is not None:
+        counts = report.selective_resume.get("counts")
+        if isinstance(counts, Mapping):
+            lines.append(
+                "Selective resume: "
+                f"REUSE={counts.get('REUSE', 0)}, "
+                f"RERUN={counts.get('RERUN', 0)}, "
+                f"REVIEW={counts.get('REVIEW', 0)}, "
+                f"RECONCILE={counts.get('RECONCILE', 0)}"
+            )
+        decisions = report.selective_resume.get("decisions")
+        if isinstance(decisions, list):
+            for item in decisions:
+                if isinstance(item, Mapping):
+                    lines.append(
+                        f"  - [{item.get('decision')}] {item.get('node_id')} "
+                        f"({item.get('reason_code')}): {item.get('explanation')}"
+                    )
+
+    if report.advisory_notices:
+        lines.append(f"Advisories (warning-only, zero forced pauses: {len(report.advisory_notices)}):")
+        for adv in report.advisory_notices:
+            lines.append(f"  - [{adv.get('kind')}] task={adv.get('task_id')} reason={adv.get('reason')}")
+
     if report.notices:
         lines.append("Notes:")
         for notice in report.notices:
@@ -1947,3 +1992,78 @@ def format_protected_status_text(report: ProtectedStatusReport) -> str:
 
     lines.append(f"Exit code: {report.exit_code}")
     return "\n".join(lines)
+
+
+def attach_phase6_diagnostics(
+    report: ProtectedStatusReport,
+    *,
+    selective_resume: Mapping[str, Any] | None = None,
+    proactive_coverage: str | None = None,
+    feature_flags: Mapping[str, bool] | None = None,
+    advisory_notices: Sequence[Mapping[str, Any]] = (),
+) -> ProtectedStatusReport:
+    """Attach redacted Phase 6 diagnostics to a report without altering denials.
+
+    Strictly read-only: never changes ``task_state``, ``first_action``,
+    ``exit_code``, or ``authorizes_write``. Denied reports are returned
+    unchanged so no existence or diagnostic metadata leaks.
+    """
+    if report.task_state == "denied":
+        return report
+    sanitized_resume: dict[str, Any] | None = None
+    if isinstance(selective_resume, Mapping):
+        counts = selective_resume.get("counts")
+        decisions_out: list[dict[str, Any]] = []
+        raw_decisions = selective_resume.get("decisions")
+        if isinstance(raw_decisions, Sequence) and not isinstance(raw_decisions, (str, bytes)):
+            for entry in raw_decisions:
+                if isinstance(entry, Mapping):
+                    decisions_out.append(
+                        {
+                            "node_id": str(entry.get("node_id") or ""),
+                            "title": str(entry.get("title") or ""),
+                            "decision": str(entry.get("decision") or ""),
+                            "reason_code": _sanitize_key_label(entry.get("reason_code") or "unknown"),
+                            "explanation": str(entry.get("explanation") or "")[:240],
+                            "recheck_required": bool(entry.get("recheck_required", True)),
+                            "approval_required": bool(entry.get("approval_required", False)),
+                        }
+                    )
+        sanitized_resume = {
+            "graph_revision": int(selective_resume.get("graph_revision", 0) or 0),
+            "incomplete_graph": bool(selective_resume.get("incomplete_graph", False)),
+            "requires_pause": bool(selective_resume.get("requires_pause", False)),
+            "authorizes_write": False,
+            "counts": dict(counts) if isinstance(counts, Mapping) else {},
+            "reuse_nodes": [str(x) for x in selective_resume.get("reuse_nodes", ())],
+            "rerun_nodes": [str(x) for x in selective_resume.get("rerun_nodes", ())],
+            "review_nodes": [str(x) for x in selective_resume.get("review_nodes", ())],
+            "reconcile_nodes": [str(x) for x in selective_resume.get("reconcile_nodes", ())],
+            "decisions": decisions_out,
+        }
+    sanitized_flags = (
+        {str(k): bool(v) for k, v in feature_flags.items()}
+        if isinstance(feature_flags, Mapping)
+        else report.feature_flags
+    )
+    sanitized_advisories = tuple(
+        {
+            "event_id": str(item.get("event_id") or ""),
+            "task_id": str(item.get("task_id") or ""),
+            "kind": _sanitize_key_label(item.get("kind") or "advisory"),
+            "reason": _sanitize_key_label(item.get("reason") or "warning"),
+            "observed_at": str(item.get("observed_at") or ""),
+            "advisory_only": True,
+            "forces_pause": False,
+        }
+        for item in advisory_notices
+        if isinstance(item, Mapping)
+    )
+    return replace(
+        report,
+        selective_resume=sanitized_resume if sanitized_resume is not None else report.selective_resume,
+        proactive_coverage=proactive_coverage if proactive_coverage is not None else report.proactive_coverage,
+        feature_flags=sanitized_flags,
+        advisory_notices=sanitized_advisories if advisory_notices else report.advisory_notices,
+    )
+

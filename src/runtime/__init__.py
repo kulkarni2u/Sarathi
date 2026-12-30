@@ -63,6 +63,23 @@ from .recovery import (
     RecoveryRunner,
     validate_recovery_classification_config,
 )
+from .phase6_runtime import (
+    Phase6Runtime,
+    build_phase6_runtime,
+    read_persisted_status_snapshot_readonly,
+    save_persisted_status_snapshot,
+)
+from .resume_planner import (
+    NodeResumeDecision,
+    ResumeDecision,
+    ResumePlan,
+    StaleResumePlanError,
+    apply_resume_plan,
+    build_node_provenance,
+    compare_selective_vs_full_rerun,
+    fingerprint_value,
+    plan_selective_resume,
+)
 from .review import ReviewFinding, ReviewRunner, ReviewVerdict
 from .role_router import RoleSubrole, RoleSubrolePolicy
 from .sandbox import (
@@ -145,6 +162,19 @@ __all__ = [
     "RecoveryClassificationPolicy",
     "RecoveryRunner",
     "validate_recovery_classification_config",
+    "NodeResumeDecision",
+    "Phase6Runtime",
+    "build_phase6_runtime",
+    "read_persisted_status_snapshot_readonly",
+    "save_persisted_status_snapshot",
+    "ResumeDecision",
+    "ResumePlan",
+    "StaleResumePlanError",
+    "apply_resume_plan",
+    "build_node_provenance",
+    "compare_selective_vs_full_rerun",
+    "fingerprint_value",
+    "plan_selective_resume",
     "ReviewFinding",
     "ReviewRunner",
     "ReviewVerdict",

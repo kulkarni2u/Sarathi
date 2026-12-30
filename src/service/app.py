@@ -1153,6 +1153,65 @@ class ServiceApp:
                 task_like = dict(task)
                 task_like["lifecycle_events"] = storage.list_events(task_id=task["id"])
                 return 200, {"body": build_pr_body(task_like)}
+            if resource == "protected-status":
+                from src.phase6_controls import Phase6FeatureFlags
+                from src.protected_status import (
+                    attach_phase6_diagnostics,
+                    inspect_protected_status,
+                )
+                from src.runtime.phase6_runtime import read_persisted_status_snapshot_readonly
+
+                expected_ws = _first_query(query, "workspace_id")
+                flags = Phase6FeatureFlags.from_env()
+                metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
+                task_payload = {
+                    "task_id": task["id"],
+                    "id": task["id"],
+                    "workspace_id": task.get("workspace_id"),
+                    "pipeline_id": metadata.get("pipeline_id"),
+                    "protected_state": metadata.get("protected_state"),
+                }
+                report = inspect_protected_status(
+                    task_id=task["id"],
+                    task_data=task_payload,
+                    expected_workspace_id=str(expected_ws) if expected_ws else None,
+                )
+                if report.task_state == "denied":
+                    raise ServiceError("access_denied", "Access denied.", 403)
+                workspace = storage.get_workspace(task["workspace_id"])
+                ws_root = workspace.get("root_path") if isinstance(workspace, Mapping) else None
+                persisted: dict[str, Any] | None = None
+                if isinstance(ws_root, str) and ws_root.strip():
+                    persisted = read_persisted_status_snapshot_readonly(
+                        Path(ws_root) / ".sarathi" / "phase6",
+                        task["id"],
+                        expected_workspace_id=task.get("workspace_id"),
+                    )
+                if persisted is not None:
+                    # Reuse the exact persisted runtime decision (CLI, Web, and Slack agree).
+                    return 200, persisted
+                saved_resume = metadata.get("last_resume_plan")
+                if not isinstance(saved_resume, Mapping):
+                    graph_meta = metadata.get("task_graph")
+                    if isinstance(graph_meta, Mapping) and isinstance(graph_meta.get("last_resume_plan"), Mapping):
+                        saved_resume = graph_meta["last_resume_plan"]
+                raw_coverage = metadata.get("proactive_coverage")
+                if isinstance(raw_coverage, str) and raw_coverage:
+                    proactive_coverage = raw_coverage
+                elif flags.subscriptions_enabled:
+                    proactive_coverage = "unavailable"
+                else:
+                    proactive_coverage = "disabled"
+                raw_advisories = metadata.get("advisory_notices")
+                advisories = raw_advisories if isinstance(raw_advisories, list) else ()
+                enriched = attach_phase6_diagnostics(
+                    report,
+                    selective_resume=saved_resume if isinstance(saved_resume, Mapping) else None,
+                    proactive_coverage=proactive_coverage,
+                    feature_flags=flags.to_dict(),
+                    advisory_notices=advisories,
+                )
+                return 200, enriched.to_dict()
 
         if (
             method == "GET"

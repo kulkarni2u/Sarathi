@@ -40,6 +40,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Checkout pinned NCP fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: kulkarni2u/neural-context-protocol
+          ref: 1bd19070900f16f0415320a44b5ed4cef0850f73
+          path: .ncp-fixtures
+          sparse-checkout: |
+            tests/fixtures/knowledge_changes_v1
+          sparse-checkout-cone-mode: true
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -48,7 +58,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@3aba6a0901d9396acc1387308c996358ce7c7bf1"
+          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@1bd19070900f16f0415320a44b5ed4cef0850f73"
           python -m pip install -e ".[tui]"
           python -c "import ncp.consistency, ncp.integration.service"
           python -m pip install pytest
@@ -57,6 +67,7 @@ jobs:
         env:
           SARATHI_NCP_PGVECTOR_DSN: postgresql://postgres:postgres@127.0.0.1:5432/ncp
           SARATHI_NCP_REDIS_URL: redis://127.0.0.1:6379/0
+          SARATHI_NCP_FIXTURES_DIR: ${{ github.workspace }}/.ncp-fixtures/tests/fixtures/knowledge_changes_v1
         run: pytest -q -rs --junitxml=tests.xml
 
       # A skip would leave the job green, so the four cases are required by name.
@@ -69,6 +80,32 @@ jobs:
           test = "test_joint_restored_sidecar_pauses_until_a_reviewer_reopens_it"
           wanted = {f"{test}[{store}-{how}]" for store in ("sqlite", "pgvector")
                     for how in ("copied_by_hand", "with_restore")}
+          passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
+                    if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}
+          for name in sorted(wanted):
+              print("passed " if name in passed else "MISSING", name)
+          sys.exit(bool(wanted - passed))
+          EOF
+
+      # Require all 8 pinned NCP PR #94 knowledge_changes_v1 fixture cases to run and pass.
+      - name: Require the NCP PR #94 contract fixture cases to have run
+        run: |
+          python - <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          test = "test_merged_ncp_pr94_contract_fixtures_accepted"
+          fixtures = (
+              "bootstrap.json",
+              "sample_page.json",
+              "duplicate_delivery.json",
+              "advisory_only.json",
+              "two_pages.json",
+              "restore_reset.json",
+              "denied_scope.json",
+              "unknown_version.json",
+          )
+          wanted = {f"{test}[{fixture}]" for fixture in fixtures}
           passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
                     if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}
           for name in sorted(wanted):

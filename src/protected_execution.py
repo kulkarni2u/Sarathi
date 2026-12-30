@@ -23,6 +23,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -331,9 +332,18 @@ class ProtectedTaskState:
     last_verification_version: str | None = None
     debt_summary: dict[str, Any] | None = None
     audit_events: list[dict[str, Any]] = field(default_factory=list)
+    # Optional Phase 6B selective-resume and notification state (omitted from
+    # to_dict() when None so legacy Phase 4B/5 snapshots stay unchanged).
+    live_input_revisions: dict[str, Any] | None = None
+    input_revisions: dict[str, Any] | None = None
+    node_approvals: dict[str, Any] | None = None
+    node_claims: dict[str, str] | None = None
+    slack_channel_id: str | None = None
+    slack_team_id: str | None = None
+    task_screen_base_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "mode": self.mode,
             "pipeline_id": self.pipeline_id,
             "task_id": self.task_id,
@@ -357,6 +367,21 @@ class ProtectedTaskState:
             "debt_summary": dict(self.debt_summary) if isinstance(self.debt_summary, dict) else None,
             "audit_events": [dict(e) for e in self.audit_events[-_MAX_AUDIT_EVENTS:]],
         }
+        if self.live_input_revisions is not None:
+            payload["live_input_revisions"] = deepcopy(self.live_input_revisions)
+        if self.input_revisions is not None:
+            payload["input_revisions"] = deepcopy(self.input_revisions)
+        if self.node_approvals is not None:
+            payload["node_approvals"] = deepcopy(self.node_approvals)
+        if self.node_claims is not None:
+            payload["node_claims"] = {str(k): str(v) for k, v in self.node_claims.items()}
+        if self.slack_channel_id is not None:
+            payload["slack_channel_id"] = self.slack_channel_id
+        if self.slack_team_id is not None:
+            payload["slack_team_id"] = self.slack_team_id
+        if self.task_screen_base_url is not None:
+            payload["task_screen_base_url"] = self.task_screen_base_url
+        return payload
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> ProtectedTaskState:
@@ -364,6 +389,13 @@ class ProtectedTaskState:
             return cls()
         raw_mode = str(raw.get("mode") or "advisory").lower()
         mode: Literal["advisory", "protected"] = "protected" if raw_mode == "protected" else "advisory"
+        raw_live_inputs = raw.get("live_input_revisions")
+        raw_inputs = raw.get("input_revisions")
+        raw_node_approvals = raw.get("node_approvals")
+        raw_node_claims = raw.get("node_claims")
+        raw_slack_channel = raw.get("slack_channel_id")
+        raw_slack_team = raw.get("slack_team_id")
+        raw_task_url = raw.get("task_screen_base_url")
         return cls(
             mode=mode,
             pipeline_id=raw.get("pipeline_id"),
@@ -387,6 +419,29 @@ class ProtectedTaskState:
             last_verification_version=raw.get("last_verification_version"),
             debt_summary=dict(raw["debt_summary"]) if isinstance(raw.get("debt_summary"), Mapping) else None,
             audit_events=list(raw.get("audit_events") or []),
+            live_input_revisions=(
+                deepcopy(dict(raw_live_inputs))
+                if isinstance(raw_live_inputs, Mapping)
+                else None
+            ),
+            input_revisions=(
+                deepcopy(dict(raw_inputs))
+                if isinstance(raw_inputs, Mapping)
+                else None
+            ),
+            node_approvals=(
+                deepcopy(dict(raw_node_approvals))
+                if isinstance(raw_node_approvals, Mapping)
+                else None
+            ),
+            node_claims=(
+                {str(k): str(v) for k, v in raw_node_claims.items()}
+                if isinstance(raw_node_claims, Mapping)
+                else None
+            ),
+            slack_channel_id=raw_slack_channel if isinstance(raw_slack_channel, str) else None,
+            slack_team_id=raw_slack_team if isinstance(raw_slack_team, str) else None,
+            task_screen_base_url=raw_task_url if isinstance(raw_task_url, str) else None,
         )
 
     def add_audit_event(

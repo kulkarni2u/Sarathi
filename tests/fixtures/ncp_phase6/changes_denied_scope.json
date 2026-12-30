@@ -1,0 +1,16 @@
+{
+  "http_status": 403,
+  "request": {
+    "pipeline_id": "demo-kafka",
+    "cursor": "foreign-c1",
+    "limit": 50
+  },
+  "body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "error": {
+      "code": -32003,
+      "message": "forbidden"
+    }
+  }
+}

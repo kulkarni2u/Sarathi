@@ -90,10 +90,19 @@ def build_node_provenance(
     """Build the provenance snapshot stored on a completed graph node."""
     raw_meta = node.get("pattern_config")
     node_meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
-    resolved_pure = bool(pure if pure is not None else node_meta.get("pure", True))
-    resolved_effect = effect_status or str(
-        node_meta.get("effect_status") or ("pure" if resolved_pure else "none")
-    )
+    raw_effect = effect_status if effect_status is not None else node_meta.get("effect_status")
+    raw_pure = pure if pure is not None else node_meta.get("pure")
+    normalized_effect = str(raw_effect).strip().lower() if raw_effect is not None else None
+    if normalized_effect in (_COMMITTED_EFFECT_STATUSES | _UNRESOLVED_EFFECT_STATUSES):
+        # Committed and unresolved writes can never be treated as pure, even if pure is omitted or True.
+        resolved_pure = False
+        resolved_effect = normalized_effect
+    elif normalized_effect is not None and normalized_effect != "pure":
+        resolved_pure = False if raw_pure is None else bool(raw_pure)
+        resolved_effect = normalized_effect
+    else:
+        resolved_pure = bool(raw_pure) if raw_pure is not None else True
+        resolved_effect = normalized_effect or ("pure" if resolved_pure else "none")
     resolved_approval_req = bool(
         approval_required if approval_required is not None else node_meta.get("approval_required", False)
     )
@@ -329,7 +338,7 @@ def plan_selective_resume(
             (prov_map.get("effect_status") if prov_map is not None else None)
             or node_cfg.get("effect_status")
             or ("pure" if node_cfg.get("pure", True) else "none")
-        )
+        ).strip().lower()
         approval_required = bool(
             (prov_map.get("approval_required") if prov_map is not None else None)
             if (prov_map is not None and "approval_required" in prov_map)
@@ -347,6 +356,19 @@ def plan_selective_resume(
         }
 
         claim_status = str((claim_status_by_node or {}).get(nid) or "").strip().lower()
+        is_unresolved = (
+            effect_status in _UNRESOLVED_EFFECT_STATUSES
+            or claim_status in _UNRESOLVED_EFFECT_STATUSES
+        )
+        is_committed = (
+            effect_status in _COMMITTED_EFFECT_STATUSES
+            or claim_status in _COMMITTED_EFFECT_STATUSES
+        )
+        effective_effect_status = (
+            claim_status
+            if claim_status in (_UNRESOLVED_EFFECT_STATUSES | _COMMITTED_EFFECT_STATUSES)
+            else effect_status
+        )
 
         def _record(
             decision: ResumeDecision,
@@ -362,7 +384,7 @@ def plan_selective_resume(
                 reason_code=reason_code,
                 explanation=explanation,
                 dependency_refs=deps,
-                effect_status=effect_status,
+                effect_status=effective_effect_status,
                 saved_input_revisions=saved_inputs,
                 live_input_revisions=matched_live_inputs,
                 recheck_required=recheck_required,
@@ -371,8 +393,8 @@ def plan_selective_resume(
             decisions_by_id[nid] = entry
             ordered_decisions.append(entry)
 
-        # 1. Unresolved write always takes highest precedence.
-        if effect_status in _UNRESOLVED_EFFECT_STATUSES or claim_status in _UNRESOLVED_EFFECT_STATUSES:
+        # 1. Unresolved write always takes highest precedence (completed or incomplete).
+        if is_unresolved:
             _record(
                 "RECONCILE",
                 "unresolved_write_reconciliation_required",
@@ -411,8 +433,15 @@ def plan_selective_resume(
             raw_rev = prov_map.get("approval_revision")
             approval_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
 
-        # 3. Non-completed nodes.
+        # 3. Non-completed nodes: a committed claim/effect MUST NEVER enter RERUN (e.g. crash before completion).
         if status != "completed":
+            if is_committed:
+                _record(
+                    "REVIEW",
+                    "committed_effect_incomplete_node",
+                    "Durable write claim or effect is already committed, but the node did not record completion. Pause for review; never re-execute.",
+                )
+                continue
             if approval_required and (
                 approval_valid is not True
                 or (
@@ -551,10 +580,16 @@ def plan_selective_resume(
                 )
                 continue
 
-        # 10. Committed effects must never be replayed as pure steps.
-        is_pure = bool(prov_map.get("pure", False))
-        if effect_status in _COMMITTED_EFFECT_STATUSES and not is_pure:
-            if changed_inputs or policy_changed or upstream_fp_changed or evidence_invalid or upstream_needs_review:
+        # 10. Committed effects (from provenance OR durable claim store) must never be replayed as pure steps.
+        if is_committed:
+            if (
+                changed_inputs
+                or policy_changed
+                or upstream_fp_changed
+                or evidence_invalid
+                or upstream_needs_review
+                or not bool(prov_map.get("artifact_verified", True))
+            ):
                 _record(
                     "REVIEW",
                     "committed_effect_inputs_changed",
@@ -639,6 +674,7 @@ def apply_resume_plan(
     *,
     expected_graph_revision: int,
     intervention_enabled: bool = False,
+    claim_status_by_node: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Apply a ``ResumePlan`` atomically against ``expected_graph_revision``.
 
@@ -647,8 +683,8 @@ def apply_resume_plan(
     - When ``intervention_enabled=False`` (default), operates in observation-
       only mode and returns an unchanged copy without mutating node statuses.
     - When ``intervention_enabled=True``, pauses affected work at safe
-      boundaries while keeping ``REUSE`` nodes untouched and never clearing or
-      replaying ``RECONCILE`` writes.
+      boundaries while keeping ``REUSE`` nodes untouched and never queuing or
+      replaying committed/unresolved writes.
     """
     actual_rev = int(graph.get("graph_revision", 0) or 0)
     if plan.graph_revision != expected_graph_revision or actual_rev != expected_graph_revision:
@@ -666,32 +702,60 @@ def apply_resume_plan(
         if dec is None:
             updated_nodes.append(node)
             continue
-        node["resume_decision"] = dec.decision
-        node["resume_reason_code"] = dec.reason_code
-        node["resume_explanation"] = dec.explanation
+
+        # Defense-in-depth: never place a committed or unresolved write into pending/ready_nodes.
+        prov = node.get("execution_provenance")
+        prov_effect = str(prov.get("effect_status") or "").strip().lower() if isinstance(prov, Mapping) else ""
+        cfg = node.get("pattern_config")
+        cfg_effect = str(cfg.get("effect_status") or "").strip().lower() if isinstance(cfg, Mapping) else ""
+        live_claim = str((claim_status_by_node or {}).get(nid) or "").strip().lower()
+        effective_statuses = {prov_effect, cfg_effect, live_claim, dec.effect_status.strip().lower()}
+        has_unresolved = bool(effective_statuses & _UNRESOLVED_EFFECT_STATUSES)
+        has_committed = bool(effective_statuses & _COMMITTED_EFFECT_STATUSES)
+
+        decision_to_apply = dec.decision
+        reason_to_apply = dec.reason_code
+        explanation_to_apply = dec.explanation
+        if has_unresolved:
+            decision_to_apply = "RECONCILE"
+            reason_to_apply = "unresolved_write_reconciliation_required"
+            explanation_to_apply = (
+                "Unresolved write detected. Inspect the target with the original key before any retry; "
+                "never replay as a pure step."
+            )
+        elif has_committed and decision_to_apply == "RERUN":
+            decision_to_apply = "REVIEW"
+            reason_to_apply = "committed_effect_requires_review"
+            explanation_to_apply = (
+                "Effect or durable claim is already committed; refused to re-queue as RERUN."
+            )
+
+        node["resume_decision"] = decision_to_apply
+        node["resume_reason_code"] = reason_to_apply
+        node["resume_explanation"] = explanation_to_apply
         status = str(node.get("status", "pending")).strip().lower()
 
-        if dec.decision == "REUSE":
+        if decision_to_apply == "REUSE":
             # Independent completed work stays intact.
             pass
-        elif dec.decision == "RERUN":
+        elif decision_to_apply == "RERUN":
             if status in ("running", "in_progress"):
                 node["pause_requested"] = True
-                node["block_reason"] = dec.reason_code
+                node["block_reason"] = reason_to_apply
             else:
                 node["status"] = "pending"
                 node["completed_at"] = None
-                node["block_reason"] = dec.reason_code
-        elif dec.decision == "REVIEW":
+                node["block_reason"] = reason_to_apply
+        elif decision_to_apply == "REVIEW":
             if status in ("running", "in_progress"):
                 node["pause_requested"] = True
-                node["block_reason"] = dec.reason_code
+                node["block_reason"] = reason_to_apply
             else:
                 node["status"] = "waiting_human"
-                node["block_reason"] = dec.reason_code
-        elif dec.decision == "RECONCILE":
+                node["block_reason"] = reason_to_apply
+        elif decision_to_apply == "RECONCILE":
             node["status"] = "blocked"
-            node["block_reason"] = dec.reason_code
+            node["block_reason"] = reason_to_apply
         updated_nodes.append(node)
 
     rebuilt = deepcopy(dict(graph))

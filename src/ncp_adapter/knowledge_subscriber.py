@@ -163,6 +163,16 @@ class PendingChangeCheck:
         )
 
 
+def advisory_delivery_key(scope: CursorScope, event_id: str) -> str:
+    """Return a stable, scoped deduplication key for retrying an advisory notice."""
+    raw = json.dumps(
+        {**scope.to_dict(), "event_id": event_id},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
 @dataclass(frozen=True)
 class AdvisoryNotice:
     """Warning-only notice emitted for advisory change events.
@@ -177,6 +187,7 @@ class AdvisoryNotice:
     revision: int | None
     observed_at: str
     pipeline_id: str
+    delivery_key: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -187,9 +198,84 @@ class AdvisoryNotice:
             "revision": self.revision,
             "observed_at": self.observed_at,
             "pipeline_id": self.pipeline_id,
+            "delivery_key": self.delivery_key,
             "advisory_only": True,
             "forces_pause": False,
         }
+
+
+@dataclass(frozen=True)
+class PendingAdvisoryNotice:
+    """Durable record of an advisory notice awaiting successful delivery."""
+
+    delivery_key: str
+    event_id: str
+    task_id: str
+    kind: str
+    reason: str
+    revision: int | None
+    observed_at: str
+    pipeline_id: str
+    enqueued_at: str
+    attempts: int = 0
+
+    def to_notice(self) -> AdvisoryNotice:
+        return AdvisoryNotice(
+            event_id=self.event_id,
+            task_id=self.task_id,
+            kind=self.kind,
+            reason=self.reason,
+            revision=self.revision,
+            observed_at=self.observed_at,
+            pipeline_id=self.pipeline_id,
+            delivery_key=self.delivery_key,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "delivery_key": self.delivery_key,
+            "event_id": self.event_id,
+            "task_id": self.task_id,
+            "kind": self.kind,
+            "reason": self.reason,
+            "revision": self.revision,
+            "observed_at": self.observed_at,
+            "pipeline_id": self.pipeline_id,
+            "enqueued_at": self.enqueued_at,
+            "attempts": self.attempts,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PendingAdvisoryNotice:
+        rev = data.get("revision")
+        parsed_rev = rev if isinstance(rev, int) and not isinstance(rev, bool) and rev >= 1 else None
+        return cls(
+            delivery_key=str(data["delivery_key"]),
+            event_id=str(data["event_id"]),
+            task_id=str(data["task_id"]),
+            kind=str(data["kind"]),
+            reason=str(data["reason"]),
+            revision=parsed_rev,
+            observed_at=str(data["observed_at"]),
+            pipeline_id=str(data["pipeline_id"]),
+            enqueued_at=str(data.get("enqueued_at") or _utc_now_iso()),
+            attempts=max(0, int(data.get("attempts", 0) or 0)),
+        )
+
+    @classmethod
+    def from_event(cls, scope: CursorScope, event: KnowledgeChangeEvent) -> PendingAdvisoryNotice:
+        return cls(
+            delivery_key=advisory_delivery_key(scope, event.event_id),
+            event_id=event.event_id,
+            task_id=event.task_id,
+            kind=event.kind,
+            reason=event.reason,
+            revision=event.revision,
+            observed_at=event.observed_at,
+            pipeline_id=scope.pipeline_id,
+            enqueued_at=_utc_now_iso(),
+            attempts=0,
+        )
 
 
 @dataclass(frozen=True)
@@ -272,6 +358,8 @@ class SubscriberState:
     pending_resync_cursor: str | None = None
     dedup_ids: list[str] = field(default_factory=list)
     pending_checks: list[PendingChangeCheck] = field(default_factory=list)
+    pending_advisories: list[PendingAdvisoryNotice] = field(default_factory=list)
+    delivered_advisory_keys: list[str] = field(default_factory=list)
     alert_dedup_ids: list[str] = field(default_factory=list)
     proactive_coverage: ProactiveCoverageStatus = "disabled"
     last_poll_at: str | None = None
@@ -288,6 +376,18 @@ class SubscriberState:
             self.dedup_ids.append(event_id)
             if len(self.dedup_ids) > _MAX_DEDUP_IDS:
                 self.dedup_ids = self.dedup_ids[-_MAX_DEDUP_IDS:]
+
+    def has_delivered_advisory(self, delivery_key: str) -> bool:
+        return delivery_key in self.delivered_advisory_keys
+
+    def has_pending_advisory(self, delivery_key: str) -> bool:
+        return any(item.delivery_key == delivery_key for item in self.pending_advisories)
+
+    def mark_advisory_delivered(self, delivery_key: str) -> None:
+        if delivery_key not in self.delivered_advisory_keys:
+            self.delivered_advisory_keys.append(delivery_key)
+            if len(self.delivered_advisory_keys) > _MAX_DEDUP_IDS:
+                self.delivered_advisory_keys = self.delivered_advisory_keys[-_MAX_DEDUP_IDS:]
 
     def has_sent_alert(self, alert_key: str) -> bool:
         return alert_key in self.alert_dedup_ids
@@ -306,6 +406,8 @@ class SubscriberState:
             "pending_resync_cursor": self.pending_resync_cursor,
             "dedup_ids": list(self.dedup_ids),
             "pending_checks": [item.to_dict() for item in self.pending_checks],
+            "pending_advisories": [item.to_dict() for item in self.pending_advisories],
+            "delivered_advisory_keys": list(self.delivered_advisory_keys),
             "alert_dedup_ids": list(self.alert_dedup_ids),
             "proactive_coverage": self.proactive_coverage,
             "last_poll_at": self.last_poll_at,
@@ -348,11 +450,19 @@ class AtomicSubscriberStore:
             raw_pending_cursor if isinstance(raw_pending_cursor, str) and raw_pending_cursor.strip() else None
         )
         dedup = [str(x) for x in raw.get("dedup_ids", []) if isinstance(x, str) and x]
+        delivered_advisories = [
+            str(x) for x in raw.get("delivered_advisory_keys", []) if isinstance(x, str) and x
+        ]
         alert_dedup = [str(x) for x in raw.get("alert_dedup_ids", []) if isinstance(x, str) and x]
         pending_checks = [
             PendingChangeCheck.from_dict(item)
             for item in raw.get("pending_checks", [])
             if isinstance(item, Mapping) and item.get("event_id") and item.get("task_id")
+        ]
+        pending_advisories = [
+            PendingAdvisoryNotice.from_dict(item)
+            for item in raw.get("pending_advisories", [])
+            if isinstance(item, Mapping) and item.get("delivery_key") and item.get("event_id")
         ]
         coverage = raw.get("proactive_coverage", "disabled")
         if coverage not in ("disabled", "available", "unavailable", "resync_required", "error"):
@@ -365,6 +475,8 @@ class AtomicSubscriberStore:
             pending_resync_cursor=pending_resync_cursor,
             dedup_ids=dedup[-_MAX_DEDUP_IDS:],
             pending_checks=pending_checks,
+            pending_advisories=pending_advisories,
+            delivered_advisory_keys=delivered_advisories[-_MAX_DEDUP_IDS:],
             alert_dedup_ids=alert_dedup[-_MAX_ALERT_DEDUP_IDS:],
             proactive_coverage=coverage,
             last_poll_at=raw.get("last_poll_at") if isinstance(raw.get("last_poll_at"), str) else None,
@@ -423,10 +535,11 @@ class PollCycleResult:
     resync_performed: bool = False
     reason_code: str = "ok"
     pending_checks_remaining: int = 0
+    pending_advisories_remaining: int = 0
 
 
 RecheckFn = Callable[[str, PendingChangeCheck | None], RecheckOutcome]
-AdvisoryFn = Callable[[AdvisoryNotice], None]
+AdvisoryFn = Callable[[AdvisoryNotice], bool | None]
 PauseFn = Callable[[str, RecheckOutcome], None]
 
 
@@ -655,6 +768,7 @@ class KnowledgeChangeSubscriber:
                 cursor_after=state.cursor,
                 reason_code="subscriptions_disabled",
                 pending_checks_remaining=len(state.pending_checks),
+                pending_advisories_remaining=len(state.pending_advisories),
             )
 
         state.last_poll_at = _utc_now_iso()
@@ -676,7 +790,16 @@ class KnowledgeChangeSubscriber:
                 principal=principal,
             )
 
-        # Step 1: recover unfinished pending checks before polling new pages.
+        # Step 1a: retry unfinished advisory deliveries BEFORE polling new pages.
+        # Advisory delivery failures never pause execution or invalidate approval.
+        if state.pending_advisories:
+            self._drain_pending_advisories(
+                state,
+                on_advisory=on_advisory,
+                advisories_out=advisories,
+            )
+
+        # Step 1b: recover unfinished pending checks before polling new pages.
         if state.pending_checks:
             recovered = self._drain_pending_checks(
                 state,
@@ -695,10 +818,12 @@ class KnowledgeChangeSubscriber:
                     proactive_coverage="error",
                     cursor_before=cursor_before,
                     cursor_after=state.cursor,
+                    advisories=tuple(advisories),
                     recheck_outcomes=tuple(outcomes),
                     paused_task_ids=tuple(dict.fromkeys(paused_ids)),
                     reason_code="pending_recheck_incomplete",
                     pending_checks_remaining=len(state.pending_checks),
+                    pending_advisories_remaining=len(state.pending_advisories),
                 )
 
         # Step 2: complete any interrupted resync before advancing or polling.
@@ -721,10 +846,12 @@ class KnowledgeChangeSubscriber:
                     proactive_coverage="resync_required",
                     cursor_before=cursor_before,
                     cursor_after=state.cursor,
+                    advisories=tuple(advisories),
                     recheck_outcomes=tuple(outcomes),
                     paused_task_ids=tuple(dict.fromkeys(paused_ids)),
                     reason_code="resync_check_incomplete",
                     pending_checks_remaining=len(state.pending_checks),
+                    pending_advisories_remaining=len(state.pending_advisories),
                 )
             state.cursor = state.pending_resync_cursor
             state.pending_resync_cursor = None
@@ -795,42 +922,39 @@ class KnowledgeChangeSubscriber:
                 self.store.save(state)
                 continue
 
-            # Normal page: deduplicate opaque event_ids and persist pending work
-            # BEFORE running rechecks so a crash never skips a task.
-            new_advisories: list[AdvisoryNotice] = []
+            # Normal page: persist pending checks AND pending advisories BEFORE delivery.
+            # Advisories are NOT marked delivered until the callback succeeds.
             for event in res.events:
                 state.metrics.events_received += 1
-                if state.has_seen_event(event.event_id):
-                    state.metrics.events_deduplicated += 1
-                    events_deduplicated += 1
-                    continue
                 if event.signal == "advisory":
-                    notice = AdvisoryNotice(
-                        event_id=event.event_id,
-                        task_id=event.task_id,
-                        kind=event.kind,
-                        reason=event.reason,
-                        revision=event.revision,
-                        observed_at=event.observed_at,
-                        pipeline_id=self.scope.pipeline_id,
-                    )
-                    new_advisories.append(notice)
+                    dkey = advisory_delivery_key(self.scope, event.event_id)
+                    if state.has_delivered_advisory(dkey) or state.has_pending_advisory(dkey):
+                        state.metrics.events_deduplicated += 1
+                        events_deduplicated += 1
+                        continue
+                    pending_adv = PendingAdvisoryNotice.from_event(self.scope, event)
+                    state.pending_advisories.append(pending_adv)
                     state.metrics.advisories_received += 1
-                    state.mark_event_seen(event.event_id)
                 else:
+                    if state.has_seen_event(event.event_id):
+                        state.metrics.events_deduplicated += 1
+                        events_deduplicated += 1
+                        continue
                     pending = PendingChangeCheck.from_event(event)
                     state.pending_checks.append(pending)
                     state.metrics.rechecks_scheduled += 1
                     state.mark_event_seen(event.event_id)
                 events_processed += 1
 
-            # Atomically checkpoint pending_checks + dedup_ids before advancing cursor.
+            # Atomically checkpoint pending_checks + pending_advisories + dedup_ids before delivery.
             self.store.save(state)
 
-            for notice in new_advisories:
-                advisories.append(notice)
-                if on_advisory is not None:
-                    on_advisory(notice)
+            if state.pending_advisories:
+                self._drain_pending_advisories(
+                    state,
+                    on_advisory=on_advisory,
+                    advisories_out=advisories,
+                )
 
             if state.pending_checks:
                 page_ok = self._drain_pending_checks(
@@ -873,4 +997,66 @@ class KnowledgeChangeSubscriber:
             resync_performed=resync_performed,
             reason_code=final_reason,
             pending_checks_remaining=len(state.pending_checks),
+            pending_advisories_remaining=len(state.pending_advisories),
         )
+
+    def _drain_pending_advisories(
+        self,
+        state: SubscriberState,
+        *,
+        on_advisory: AdvisoryFn | None,
+        advisories_out: list[AdvisoryNotice],
+    ) -> None:
+        """Deliver pending advisory notices and acknowledge each only after success.
+
+        Never pauses execution or invalidates approvals when delivery fails.
+        """
+        if on_advisory is None:
+            # Surface notices to caller without acknowledging them until a sink succeeds.
+            seen_out = {n.delivery_key for n in advisories_out if n.delivery_key}
+            for pending in state.pending_advisories:
+                if state.has_delivered_advisory(pending.delivery_key):
+                    continue
+                if pending.delivery_key not in seen_out:
+                    advisories_out.append(pending.to_notice())
+                    seen_out.add(pending.delivery_key)
+            return
+
+        remaining: list[PendingAdvisoryNotice] = []
+        idx = 0
+        items = list(state.pending_advisories)
+        while idx < len(items):
+            pending = items[idx]
+            idx += 1
+            if state.has_delivered_advisory(pending.delivery_key):
+                continue
+            notice = pending.to_notice()
+            try:
+                result = on_advisory(notice)
+                delivered = result is not False
+            except Exception:
+                delivered = False
+            if delivered:
+                state.mark_advisory_delivered(pending.delivery_key)
+                advisories_out.append(notice)
+                # Persist each acknowledgment immediately so a crash mid-batch never drops later items.
+                state.pending_advisories = remaining + items[idx:]
+                self.store.save(state)
+            else:
+                state.metrics.errors += 1
+                remaining.append(
+                    PendingAdvisoryNotice(
+                        delivery_key=pending.delivery_key,
+                        event_id=pending.event_id,
+                        task_id=pending.task_id,
+                        kind=pending.kind,
+                        reason=pending.reason,
+                        revision=pending.revision,
+                        observed_at=pending.observed_at,
+                        pipeline_id=pending.pipeline_id,
+                        enqueued_at=pending.enqueued_at,
+                        attempts=pending.attempts + 1,
+                    )
+                )
+        state.pending_advisories = remaining
+        self.store.save(state)

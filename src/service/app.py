@@ -1159,6 +1159,7 @@ class ServiceApp:
                     attach_phase6_diagnostics,
                     inspect_protected_status,
                 )
+                from src.runtime.phase6_runtime import read_persisted_status_snapshot_readonly
 
                 expected_ws = _first_query(query, "workspace_id")
                 flags = Phase6FeatureFlags.from_env()
@@ -1177,6 +1178,18 @@ class ServiceApp:
                 )
                 if report.task_state == "denied":
                     raise ServiceError("access_denied", "Access denied.", 403)
+                workspace = storage.get_workspace(task["workspace_id"])
+                ws_root = workspace.get("root_path") if isinstance(workspace, Mapping) else None
+                persisted: dict[str, Any] | None = None
+                if isinstance(ws_root, str) and ws_root.strip():
+                    persisted = read_persisted_status_snapshot_readonly(
+                        Path(ws_root) / ".sarathi" / "phase6",
+                        task["id"],
+                        expected_workspace_id=task.get("workspace_id"),
+                    )
+                if persisted is not None:
+                    # Reuse the exact persisted runtime decision (CLI, Web, and Slack agree).
+                    return 200, persisted
                 saved_resume = metadata.get("last_resume_plan")
                 if not isinstance(saved_resume, Mapping):
                     graph_meta = metadata.get("task_graph")

@@ -711,3 +711,369 @@ def test_scenario_write_race_cas_reject_lost_ack_and_concurrent_resume(tmp_path:
 
     assert target["effects"] == 1
     assert any(o.committed and o.reconciled for o in outcomes)
+
+
+# ── Page 2 Review Acceptance Tests (driven through real runtime entry point) ─
+
+def _build_runtime_fake_feed(
+    *,
+    feed_supported: bool = True,
+    changes_pages: list[dict[str, Any]] | None = None,
+    status_rev: int = 8,
+    status_val: str = "STALE",
+    requires_reval: bool = True,
+    cov_status: str = "stale",
+    call_log: dict[str, int] | None = None,
+) -> NCPKnowledgeClient:
+    pages = list(changes_pages or [])
+    page_idx = {"i": 0}
+    tools_file = (
+        PHASE6_FIXTURES / "tools_list_with_changes.json"
+        if feed_supported
+        else Path(__file__).resolve().parent / "fixtures" / "ncp_phase4" / "tools_list.json"
+    )
+    tools_data = json.loads(tools_file.read_text(encoding="utf-8"))
+
+    def _post(url: str, **kw: Any) -> _Resp:
+        body = kw["json"]
+        if body.get("method") == "tools/list":
+            return _Resp(tools_data["http_status"], tools_data["body"])
+        name = (body.get("params") or {}).get("name")
+        if call_log is not None:
+            call_log[name] = call_log.get(name, 0) + 1
+        if name == "ncp_knowledge_changes":
+            if page_idx["i"] < len(pages):
+                payload = pages[page_idx["i"]]
+                page_idx["i"] += 1
+                return _tool_resp(payload)
+            return _tool_resp({
+                "version": 1,
+                "pipeline_id": "demo-kafka",
+                "events": [],
+                "next_cursor": f"c{10 + page_idx['i']}",
+                "has_more": False,
+                "resync_required": False,
+            })
+        if name == "ncp_knowledge_status":
+            return _tool_resp(
+                _status_payload(
+                    revision=status_rev,
+                    status=status_val,
+                    requires_revalidation=requires_reval,
+                )
+            )
+        if name == "ncp_knowledge_coverage":
+            return _tool_resp(_coverage_payload(item_status=cov_status))
+        raise AssertionError(f"Unexpected tool: {name}")
+
+    return NCPKnowledgeClient(
+        mode="mcp",
+        endpoint="http://127.0.0.1:4242/mcp",
+        principal=PrincipalContext("agent-a", "tok-a"),
+        max_retries=0,
+        http_post=_post,
+    )
+
+
+def test_runtime_flags_disabled_no_poll_and_observe_only_no_mutation(tmp_path: Path):
+    from src.runtime import Phase6Runtime
+
+    # 1. All flags disabled: zero polling, zero status mutation.
+    graph = _completed_kafka_graph()
+    calls_off: dict[str, int] = {}
+    client_off = _build_runtime_fake_feed(
+        changes_pages=[
+            {
+                "version": 1,
+                "pipeline_id": "demo-kafka",
+                "events": [
+                    {
+                        "event_id": "ev11",
+                        "task_id": "size",
+                        "kind": "source_changed",
+                        "signal": "recheck",
+                        "revision": 8,
+                        "reason": "revision_changed",
+                        "observed_at": "2026-12-29T18:00:00Z",
+                    }
+                ],
+                "next_cursor": "c11",
+                "has_more": False,
+                "resync_required": False,
+            }
+        ],
+        call_log=calls_off,
+    )
+    dispatched: list[str] = []
+
+    class _RecordingDispatcher:
+        def dispatch(self, request: Any) -> DispatchResponse:
+            dispatched.append(request.task_id)
+            return DispatchResponse(success=True, outputs={"ok": True}, evidence={"verified": True})
+
+    scope = CursorScope(workspace_id="ws-1", project_id="proj-1", principal_name="agent-a", pipeline_id="demo-kafka")
+    rt_off = Phase6Runtime(
+        client=client_off,
+        store=AtomicSubscriberStore(tmp_path / "off"),
+        scope=scope,
+        policy=_policy(),
+        flags=Phase6FeatureFlags(),
+        task_id="size",
+    )
+    res_off = TaskGraphExecutor(dispatcher=_RecordingDispatcher(), phase6_runtime=rt_off).execute_all(graph)
+    assert calls_off.get("ncp_knowledge_changes", 0) == 0
+    assert dispatched == []
+    assert all(n["status"] == "completed" for n in res_off.graph_state["nodes"])
+
+    # 2. Observe-only (subscriptions=True, intervention=False): persists decision without modifying node statuses.
+    calls_obs: dict[str, int] = {}
+    client_obs = _build_runtime_fake_feed(
+        changes_pages=[
+            {
+                "version": 1,
+                "pipeline_id": "demo-kafka",
+                "events": [
+                    {
+                        "event_id": "ev11",
+                        "task_id": "size",
+                        "kind": "source_changed",
+                        "signal": "recheck",
+                        "revision": 8,
+                        "reason": "revision_changed",
+                        "observed_at": "2026-12-29T18:00:00Z",
+                    }
+                ],
+                "next_cursor": "c11",
+                "has_more": False,
+                "resync_required": False,
+            }
+        ],
+        call_log=calls_obs,
+    )
+    rt_obs = Phase6Runtime(
+        client=client_obs,
+        store=AtomicSubscriberStore(tmp_path / "obs"),
+        scope=scope,
+        policy=_policy(),
+        flags=Phase6FeatureFlags(subscriptions_enabled=True, intervention_enabled=False, notifications_enabled=False),
+        task_id="size",
+        poll_interval_seconds=60.0,
+        live_inputs_fn=lambda: {"schema_rev": 1, "size_rev": 8, "partition_count": 500},
+        live_contract_revision_fn=lambda: 8,
+    )
+    res_obs = TaskGraphExecutor(dispatcher=_RecordingDispatcher(), phase6_runtime=rt_obs).execute_all(graph)
+    assert calls_obs.get("ncp_knowledge_changes", 0) >= 1
+    assert dispatched == []
+    assert all(n["status"] == "completed" for n in res_obs.graph_state["nodes"])
+    assert res_obs.graph_state["last_resume_plan"]["counts"] == {
+        "REUSE": 1,
+        "RERUN": 2,
+        "REVIEW": 1,
+        "RECONCILE": 0,
+    }
+
+
+def test_runtime_kafka_250_to_500_end_to_end_and_shared_cli_http_slack(tmp_path: Path):
+    from src.runtime import Phase6Runtime, read_persisted_status_snapshot_readonly
+    from src.service.slack.socket_mode import SocketModeRunner
+    from src.storage import Storage, connect, run_migrations
+
+    graph = _completed_kafka_graph()
+    ws_dir = tmp_path / "ws"
+    phase6_dir = ws_dir / ".sarathi" / "phase6"
+    phase6_dir.mkdir(parents=True, exist_ok=True)
+    scope = CursorScope(workspace_id="ws-1", project_id="proj-1", principal_name="agent-a", pipeline_id="demo-kafka")
+    store = AtomicSubscriberStore(phase6_dir)
+    recorder = _SlackRecorder()
+
+    class _FakeSlackApp:
+        client = recorder
+
+    conn = connect(tmp_path / "slack.db")
+    run_migrations(conn)
+    slack_storage = Storage(conn)
+    slack_cfg = _slack_config()
+    notifier = SlackDiagnosticNotifier(
+        config=slack_cfg,
+        slack_client=recorder,
+        store=store,
+        scope=scope,
+        notifications_enabled=True,
+        task_screen_base_url="https://sarathi.internal",
+    )
+    runner = SocketModeRunner(
+        config=slack_cfg,
+        storage=slack_storage,
+        app_factory=lambda _c: _FakeSlackApp(),
+        diagnostic_notifier=notifier,
+    )
+
+    client = _build_runtime_fake_feed(
+        changes_pages=[
+            {
+                "version": 1,
+                "pipeline_id": "demo-kafka",
+                "events": [
+                    {
+                        "event_id": "ev11",
+                        "task_id": "size",
+                        "kind": "source_changed",
+                        "signal": "recheck",
+                        "revision": 8,
+                        "reason": "revision_changed",
+                        "observed_at": "2026-12-29T18:00:00Z",
+                    }
+                ],
+                "next_cursor": "c11",
+                "has_more": False,
+                "resync_required": False,
+            }
+        ],
+    )
+    dispatched: list[str] = []
+    target_writes = {"count": 0}
+
+    class _RuntimeDispatcher:
+        def dispatch(self, request: Any) -> DispatchResponse:
+            dispatched.append(request.task_id)
+            if request.task_id == "D":
+                target_writes["count"] += 1
+            return DispatchResponse(
+                success=True,
+                outputs={"brokers": 12} if request.task_id == "B" else {"validated": True},
+                evidence={"verified": True},
+                artifacts={
+                    "input_revisions": {"size_rev": 8, "partition_count": 500}
+                    if request.task_id == "B"
+                    else {"size_rev": 8}
+                },
+            )
+
+    runtime = Phase6Runtime(
+        client=client,
+        store=store,
+        scope=scope,
+        policy=_policy(),
+        flags=Phase6FeatureFlags(
+            subscriptions_enabled=True,
+            intervention_enabled=True,
+            notifications_enabled=True,
+        ),
+        task_id="size",
+        poll_interval_seconds=60.0,
+        live_inputs_fn=lambda: {"schema_rev": 1, "size_rev": 8, "partition_count": 500},
+        live_contract_revision_fn=lambda: 8,
+        deliver_diagnostic_fn=lambda report, ev_id: runner.deliver_diagnostic_alert(
+            report,
+            workspace_id="ws-1",
+            team_id="T123",
+            channel_id="C_ALLOWED",
+            event_id=ev_id,
+        ),
+    )
+
+    result = TaskGraphExecutor(dispatcher=_RuntimeDispatcher(), phase6_runtime=runtime).execute_all(graph)
+    assert not runtime.is_running
+    # A reused (not dispatched), B and C rerun in order, D held for fresh approval (zero target writes!).
+    assert dispatched == ["B", "C"]
+    assert target_writes["count"] == 0
+    statuses = {n["id"]: n["status"] for n in result.graph_state["nodes"]}
+    assert statuses == {"A": "completed", "B": "completed", "C": "completed", "D": "waiting_human"}
+
+    # Slack alert delivered via SocketModeRunner with ZERO action blocks.
+    assert len(recorder.messages) == 1
+    assert "REUSE=1, RERUN=2, REVIEW=1, RECONCILE=0" in recorder.messages[0]["text"]
+    assert not any(b.get("type") == "actions" for b in recorder.messages[0]["blocks"])
+
+    # Persisted snapshot agrees across CLI, HTTP/Web, and Slack.
+    persisted = read_persisted_status_snapshot_readonly(phase6_dir, "size", expected_workspace_id="ws-1")
+    assert persisted is not None
+    assert persisted["selective_resume"]["counts"] == {
+        "REUSE": 1,
+        "RERUN": 2,
+        "REVIEW": 1,
+        "RECONCILE": 0,
+    }
+    assert "REUSE=1, RERUN=2, REVIEW=1, RECONCILE=0" in format_protected_status_text(runtime.last_report)  # type: ignore[arg-type]
+
+    # Unauthorized Slack channel receives nothing.
+    denied_delivery = runner.deliver_diagnostic_alert(
+        runtime.last_report,
+        workspace_id="ws-1",
+        team_id="T123",
+        channel_id="C_UNAUTHORIZED",
+        event_id="ev11",
+    )
+    assert denied_delivery.delivered is False
+    assert denied_delivery.reason_code == "channel_not_authorized"
+    assert len(recorder.messages) == 1
+
+    # HTTP GET /tasks/{id}/protected-status returns the exact persisted decision.
+    app = create_app(db_path=tmp_path / "svc.db", token="svc-tok")
+    _, ws_resp = app.handle("POST", "/workspaces", body={"name": "ws", "root_path": str(ws_dir)}, headers={"Authorization": "Bearer svc-tok"})
+    ws_id = ws_resp["data"]["workspace"]["id"]
+    _, task_resp = app.handle(
+        "POST",
+        f"/workspaces/{ws_id}/task-drafts",
+        body={"prompt": "size", "title": "Kafka size", "invoke_provider": False},
+        headers={"Authorization": "Bearer svc-tok"},
+    )
+    tid = task_resp["data"]["task"]["id"]
+    # Copy persisted snapshot under service-assigned task_id & workspace_id (simulating matching task IDs).
+    from src.runtime import save_persisted_status_snapshot
+    save_persisted_status_snapshot(phase6_dir, tid, runtime.last_report, workspace_id=ws_id)  # type: ignore[arg-type]
+    http_status, http_body = app.handle(
+        "GET",
+        f"/tasks/{tid}/protected-status?workspace_id={ws_id}",
+        headers={"Authorization": "Bearer svc-tok"},
+    )
+    assert http_status == 200
+    assert http_body["data"]["selective_resume"]["counts"] == persisted["selective_resume"]["counts"]
+
+
+def test_runtime_keeps_phase5_guard_active_when_feed_unavailable(tmp_path: Path):
+    from src.runtime import Phase6Runtime
+
+    graph = {
+        "task_id": "size",
+        "policy_version": "p-v1",
+        "scope": {"pipeline_id": "demo-kafka", "workspace_id": "ws-1"},
+        "graph_revision": 0,
+        "nodes": [
+            {
+                "id": "D",
+                "title": "Deploy",
+                "status": "pending",
+                "depends_on": [],
+                "pattern_config": {"pure": False, "effect_status": "none", "approval_required": True},
+            }
+        ],
+    }
+    dispatched: list[str] = []
+
+    class _NoDispatch:
+        def dispatch(self, request: Any) -> DispatchResponse:
+            dispatched.append(request.task_id)
+            return DispatchResponse(success=True, outputs={}, evidence={})
+
+    client = _build_runtime_fake_feed(
+        feed_supported=False,
+        status_rev=7,
+        status_val="EXPIRED",
+        requires_reval=True,
+    )
+    runtime = Phase6Runtime(
+        client=client,
+        store=AtomicSubscriberStore(tmp_path),
+        scope=CursorScope(workspace_id="ws-1", project_id="proj-1", principal_name="agent-a", pipeline_id="demo-kafka"),
+        policy=_policy(),
+        flags=Phase6FeatureFlags(subscriptions_enabled=True, intervention_enabled=True, notifications_enabled=False),
+        task_id="size",
+        poll_interval_seconds=60.0,
+        approvals_fn=lambda: {"D": {"valid": True, "revision": 7}},
+    )
+    result = TaskGraphExecutor(dispatcher=_NoDispatch(), phase6_runtime=runtime).execute_all(graph)
+    assert dispatched == []
+    assert result.events[0].action == "paused"
+    assert result.events[0].provider_result["error"] == "contract_expired"
+

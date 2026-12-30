@@ -63,6 +63,11 @@ from .recovery import (
     RecoveryRunner,
     validate_recovery_classification_config,
 )
+from .phase6_runtime import (
+    Phase6Runtime,
+    read_persisted_status_snapshot_readonly,
+    save_persisted_status_snapshot,
+)
 from .resume_planner import (
     NodeResumeDecision,
     ResumeDecision,
@@ -157,6 +162,9 @@ __all__ = [
     "RecoveryRunner",
     "validate_recovery_classification_config",
     "NodeResumeDecision",
+    "Phase6Runtime",
+    "read_persisted_status_snapshot_readonly",
+    "save_persisted_status_snapshot",
     "ResumeDecision",
     "ResumePlan",
     "StaleResumePlanError",

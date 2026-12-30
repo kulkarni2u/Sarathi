@@ -26,11 +26,38 @@ class SocketModeRunner:
         config: SlackSocketConfig,
         storage: Storage,
         app_factory: Callable[[SlackSocketConfig], object],
+        diagnostic_notifier: Any = None,
     ) -> None:
         self.config = config
         self.storage = storage
         self.workflow = SlackWorkflow(storage=storage, config=config)
         self.app = app_factory(config)
+        self.diagnostic_notifier = diagnostic_notifier
+
+    def deliver_diagnostic_alert(
+        self,
+        report: Any,
+        *,
+        workspace_id: str,
+        team_id: str,
+        channel_id: str,
+        event_id: str | None = None,
+    ) -> Any:
+        """Deliver a redacted, action-free diagnostic alert through the Socket Mode adapter."""
+        if self.diagnostic_notifier is None:
+            from src.service.slack.diagnostics import DiagnosticDeliveryResult
+            return DiagnosticDeliveryResult(
+                delivered=False,
+                deduplicated=False,
+                reason_code="notifications_disabled",
+            )
+        return self.diagnostic_notifier.send_diagnostic(
+            report,
+            workspace_id=workspace_id,
+            team_id=team_id,
+            channel_id=channel_id,
+            event_id=event_id,
+        )
 
     def handle_envelope(
         self, payload: Mapping[str, Any], ack: Callable[[], None]
@@ -51,14 +78,24 @@ class SocketModeRunner:
         for row in self.storage.claim_slack_outbox(limit=limit):
             try:
                 payload = row["payload"]
+                if payload.get("diagnostic_only") is True and row["channel_id"] not in self.config.channel_ids:
+                    results.append(
+                        self.storage.fail_slack_outbox(row["operation_key"], error_code="channel-not-authorized")
+                    )
+                    continue
                 kwargs: dict[str, Any] = {
                     "channel": row["channel_id"],
                     "text": str(payload.get("text") or ""),
                 }
                 if row.get("thread_ts"):
                     kwargs["thread_ts"] = row["thread_ts"]
-                if payload.get("selection_actions"):
+                if payload.get("selection_actions") and payload.get("diagnostic_only") is not True:
                     kwargs["blocks"] = _selection_blocks(payload["selection_actions"])
+                if payload.get("diagnostic_only") is True and isinstance(payload.get("blocks"), list):
+                    kwargs["blocks"] = [
+                        b for b in payload["blocks"]
+                        if isinstance(b, Mapping) and b.get("type") != "actions"
+                    ]
                 if row["operation"] == "update":
                     kwargs.pop("thread_ts", None)
                     kwargs["ts"] = payload["ts"]

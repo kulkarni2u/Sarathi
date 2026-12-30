@@ -495,3 +495,106 @@ def test_delay_backoff_jitter_and_zero_denominator_metrics(tmp_path: Path):
         "expiry_risk",
         "drift_risk",
     }
+
+
+def test_p1_advisory_persisted_until_delivery_succeeds_and_deduped_after_ack(tmp_path: Path):
+    fx = _load_p6("changes_advisory_only")
+    calls = {"feed": 0}
+
+    def _handler(name: str, args: dict[str, Any], _h: dict[str, str]) -> _FakeResp:
+        calls["feed"] += 1
+        return _FakeResp(fx["http_status"], fx["body"])
+
+    store = AtomicSubscriberStore(tmp_path)
+    scope = _scope()
+    sub = KnowledgeChangeSubscriber(
+        client=_make_client_from_handler(_handler),
+        store=store,
+        scope=scope,
+        subscriptions_enabled=True,
+    )
+    paused: list[str] = []
+    delivered_keys: list[str] = []
+
+    # First delivery attempt: first advisory succeeds, second raises -> partial ack preserved!
+    def _flaky_sink(notice: Any) -> bool:
+        if notice.event_id == "ev13":
+            raise RuntimeError("transient sink outage")
+        delivered_keys.append(notice.delivery_key)
+        return True
+
+    res1 = sub.poll_once(
+        ["size"],
+        on_advisory=_flaky_sink,
+        on_pause=lambda tid, _o: paused.append(tid),
+    )
+    assert paused == []
+    assert res1.pending_advisories_remaining == 1
+    persisted = store.load(scope)
+    assert len(persisted.delivered_advisory_keys) == 1
+    assert len(persisted.pending_advisories) == 1
+    assert persisted.pending_advisories[0].event_id == "ev13"
+    assert persisted.pending_advisories[0].attempts == 1
+
+    # Restart with a fresh subscriber instance: recovers pending ev13 BEFORE polling feed!
+    order: list[str] = []
+
+    def _handler2(name: str, args: dict[str, Any], _h: dict[str, str]) -> _FakeResp:
+        order.append("poll")
+        return _FakeResp(fx["http_status"], fx["body"])
+
+    sub2 = KnowledgeChangeSubscriber(
+        client=_make_client_from_handler(_handler2),
+        store=AtomicSubscriberStore(tmp_path),
+        scope=scope,
+        subscriptions_enabled=True,
+    )
+
+    def _healthy_sink(notice: Any) -> bool:
+        order.append(f"deliver:{notice.event_id}")
+        delivered_keys.append(notice.delivery_key)
+        return True
+
+    res2 = sub2.poll_once(
+        ["size"],
+        on_advisory=_healthy_sink,
+        on_pause=lambda tid, _o: paused.append(tid),
+    )
+    assert order == ["deliver:ev13", "poll"]
+    assert paused == []
+    assert res2.pending_advisories_remaining == 0
+    # Redelivery of the same page after acknowledgment produces NO second alert.
+    assert len(delivered_keys) == 2
+    assert len(set(delivered_keys)) == 2
+
+
+def test_p1_advisory_returning_false_retries_without_pausing(tmp_path: Path):
+    fx = _load_p6("changes_advisory_only")
+    store = AtomicSubscriberStore(tmp_path)
+    scope = _scope()
+    sub = KnowledgeChangeSubscriber(
+        client=_make_client_from_handler(lambda *_: _FakeResp(fx["http_status"], fx["body"])),
+        store=store,
+        scope=scope,
+        subscriptions_enabled=True,
+    )
+    paused: list[str] = []
+    res1 = sub.poll_once(
+        ["size"],
+        on_advisory=lambda _n: False,
+        on_pause=lambda tid, _o: paused.append(tid),
+    )
+    assert paused == []
+    assert res1.pending_advisories_remaining == 2
+    assert len(store.load(scope).delivered_advisory_keys) == 0
+
+    delivered: list[str] = []
+    res2 = sub.poll_once(
+        ["size"],
+        on_advisory=lambda n: (delivered.append(n.event_id), True)[1],
+        on_pause=lambda tid, _o: paused.append(tid),
+    )
+    assert paused == []
+    assert res2.pending_advisories_remaining == 0
+    assert delivered == ["ev12", "ev13"]
+

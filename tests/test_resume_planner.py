@@ -360,3 +360,180 @@ def test_compare_selective_vs_full_rerun_metrics_and_no_fake_dollars():
     assert measured["false_pause_rate"] == 0.0
     assert measured["p50_event_to_decision_ms"] == 25.0
     assert measured["cost_comparison"]["successful_tasks_per_dollar"] == 4.0
+
+
+# ── P0 Regression tests: committed writes must never be re-queued ────────────
+
+@pytest.mark.parametrize(
+    ("saved_effect", "live_claim", "explicit_pure"),
+    [
+        ("committed", None, None),              # PDF repro case 1: omitted pure + committed effect
+        (None, "committed", None),              # PDF repro case 2: omitted pure + committed claim
+        ("committed", None, True),              # contradictory pure=True + committed effect
+        ("reconciled_committed", None, True),   # contradictory pure=True + reconciled_committed
+        (None, "reconciled_committed", True),   # contradictory pure=True + reconciled_committed claim
+    ],
+)
+def test_p0_committed_write_never_reruns_on_changed_inputs(
+    saved_effect: str | None,
+    live_claim: str | None,
+    explicit_pure: bool | None,
+):
+    prov_kwargs: dict[str, Any] = {
+        "node": {"id": "write", "depends_on": []},
+        "outputs": {"ok": True},
+        "upstream_output_fingerprints": {},
+        "input_revisions": {"source": 1},
+    }
+    if saved_effect is not None:
+        prov_kwargs["effect_status"] = saved_effect
+    if explicit_pure is not None:
+        prov_kwargs["pure"] = explicit_pure
+    prov = build_node_provenance(**prov_kwargs)
+    # Also simulate hand-crafted contradictory provenance dict bypassing build_node_provenance.
+    if explicit_pure is True:
+        prov["pure"] = True
+    node = {
+        "id": "write",
+        "title": "External write",
+        "status": "completed",
+        "depends_on": [],
+        "execution_provenance": prov,
+    }
+    graph = {"graph_revision": 1, "nodes": [node]}
+    claims = {"write": live_claim} if live_claim is not None else None
+    plan = plan_selective_resume(
+        graph,
+        live_input_revisions={"source": 2},
+        claim_status_by_node=claims,
+    )
+    dec = plan.node_decisions[0]
+    assert dec.decision == "REVIEW"
+    assert dec.reason_code == "committed_effect_inputs_changed"
+
+    # Applying with intervention enabled keeps the committed node out of ready_nodes -> zero second write.
+    updated = apply_resume_plan(
+        graph,
+        plan,
+        expected_graph_revision=1,
+        intervention_enabled=True,
+        claim_status_by_node=claims,
+    )
+    assert "write" not in updated["ready_nodes"]
+    assert updated["nodes"][0]["status"] == "waiting_human"
+
+    fake_target = {"writes": 0}
+    dispatcher = _StubDispatcher(outputs_by_node={"write": {"ok": True}})
+
+    class _CountingDispatcher:
+        def dispatch(self, request: Any) -> DispatchResponse:
+            fake_target["writes"] += 1
+            return dispatcher.dispatch(request)
+
+    TaskGraphExecutor(dispatcher=_CountingDispatcher()).execute_all(updated)
+    assert fake_target["writes"] == 0
+
+
+def test_p0_restart_after_external_commit_before_graph_completion_holds_for_review():
+    graph = {
+        "graph_revision": 2,
+        "nodes": [
+            {
+                "id": "write",
+                "title": "External write",
+                "status": "pending",
+                "depends_on": [],
+                "pattern_config": {"pure": True},
+            }
+        ],
+    }
+    plan = plan_selective_resume(
+        graph,
+        live_input_revisions={"source": 2},
+        claim_status_by_node={"write": "committed"},
+    )
+    assert plan.node_decisions[0].decision == "REVIEW"
+    assert plan.node_decisions[0].reason_code == "committed_effect_incomplete_node"
+    updated = apply_resume_plan(
+        graph,
+        plan,
+        expected_graph_revision=2,
+        intervention_enabled=True,
+        claim_status_by_node={"write": "committed"},
+    )
+    assert "write" not in updated["ready_nodes"]
+    assert updated["nodes"][0]["status"] == "waiting_human"
+
+
+def test_p0_apply_resume_plan_blocks_tampered_rerun_for_committed_node():
+    from src.runtime.resume_planner import NodeResumeDecision, ResumePlan
+
+    graph = {
+        "graph_revision": 1,
+        "nodes": [
+            {
+                "id": "write",
+                "title": "External write",
+                "status": "completed",
+                "depends_on": [],
+                "execution_provenance": build_node_provenance(
+                    node={"id": "write", "depends_on": []},
+                    outputs={"ok": True},
+                    upstream_output_fingerprints={},
+                    input_revisions={"source": 1},
+                    effect_status="committed",
+                ),
+            }
+        ],
+    }
+    tampered = ResumePlan(
+        graph_revision=1,
+        created_at="2026-12-29T18:00:00Z",
+        node_decisions=(
+            NodeResumeDecision(
+                node_id="write",
+                title="External write",
+                decision="RERUN",
+                reason_code="input_revision_changed",
+                explanation="tampered",
+                dependency_refs=(),
+                effect_status="pure",
+            ),
+        ),
+    )
+    updated = apply_resume_plan(
+        graph,
+        tampered,
+        expected_graph_revision=1,
+        intervention_enabled=True,
+    )
+    assert "write" not in updated["ready_nodes"]
+    assert updated["nodes"][0]["status"] == "waiting_human"
+    assert updated["nodes"][0]["resume_decision"] == "REVIEW"
+
+
+def test_p0_control_genuinely_pure_node_still_reruns_on_changed_inputs():
+    node = {
+        "id": "analyze",
+        "title": "Pure analysis",
+        "status": "completed",
+        "depends_on": [],
+        "execution_provenance": build_node_provenance(
+            node={"id": "analyze", "depends_on": []},
+            outputs={"result": 1},
+            upstream_output_fingerprints={},
+            input_revisions={"source": 1},
+        ),
+    }
+    graph = {"graph_revision": 1, "nodes": [node]}
+    plan = plan_selective_resume(graph, live_input_revisions={"source": 2})
+    assert plan.node_decisions[0].decision == "RERUN"
+    assert plan.node_decisions[0].reason_code == "input_revision_changed"
+    updated = apply_resume_plan(
+        graph,
+        plan,
+        expected_graph_revision=1,
+        intervention_enabled=True,
+    )
+    assert "analyze" in updated["ready_nodes"]
+

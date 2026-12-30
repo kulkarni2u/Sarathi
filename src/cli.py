@@ -3150,6 +3150,27 @@ def _handle_protected_status(args: argparse.Namespace) -> None:
             expected_workspace_id=expected_ws,
             timeout_seconds=raw_timeout,
         )
+        if report.task_state != "denied":
+            try:
+                from .protected_status import attach_phase6_diagnostics
+                from .runtime.phase6_runtime import read_persisted_status_snapshot_readonly
+            except ImportError:
+                from protected_status import attach_phase6_diagnostics  # type: ignore[no-redef]
+                from runtime.phase6_runtime import read_persisted_status_snapshot_readonly  # type: ignore[no-redef]
+            base_dir = Path(storage_override).parent if storage_override else Path(".sarathi")
+            persisted = read_persisted_status_snapshot_readonly(
+                base_dir / "phase6",
+                args.task_id,
+                expected_workspace_id=expected_ws,
+            )
+            if isinstance(persisted, dict):
+                report = attach_phase6_diagnostics(
+                    report,
+                    selective_resume=persisted.get("selective_resume"),
+                    proactive_coverage=persisted.get("proactive_coverage"),
+                    feature_flags=persisted.get("feature_flags"),
+                    advisory_notices=persisted.get("advisory_notices") or (),
+                )
 
     print(report.to_json() if as_json else format_protected_status_text(report))
     if report.exit_code != 0:

@@ -150,6 +150,7 @@ class TaskGraphExecutor:
         harness_config: Any = None,
         isolation_repo_root: str | Path | None = None,
         judge_scoring_policy: "JudgeScoringPolicy | None" = None,
+        phase6_runtime: Any = None,
     ):
         self.dispatcher = dispatcher
         self.dispatch_phase = dispatch_phase
@@ -168,6 +169,8 @@ class TaskGraphExecutor:
         # means the feature is off — JUDGE dispatch and post-execution
         # injection stay byte-for-byte what they were before this existed.
         self.judge_scoring_policy = judge_scoring_policy
+        # Optional Phase 6B runtime coordinator (flags independent and off by default).
+        self.phase6_runtime = phase6_runtime
         # The HarnessConfig (src/harness.py) compiled for the parent task,
         # if any. Every node this executor dispatches carries the harness_id
         # of this config on its DispatchRequest — the "declare before
@@ -439,8 +442,15 @@ class TaskGraphExecutor:
         # `current` from just {"nodes": ...} and drop top-level keys like
         # task_id -- see _mirror_node_started/_mirror_node_finished.
         task_id = self._isolation_task_id(effective_harness, graph)
+        runtime = self.phase6_runtime
+        started_runtime = False
+        if runtime is not None and not getattr(runtime, "is_running", False):
+            runtime.start()
+            started_runtime = True
         try:
             while not stop:
+                if runtime is not None:
+                    current = runtime.sync_at_boundary(current)
                 remaining = None if max_nodes is None else max_nodes - executed
                 if remaining is not None and remaining <= 0:
                     break
@@ -464,6 +474,8 @@ class TaskGraphExecutor:
                     if failed:
                         stop = True
         finally:
+            if started_runtime and runtime is not None:
+                runtime.stop()
             self._cleanup_isolated_task(effective_harness, current)
 
         return GraphExecutionResult(graph_state=current, events=events)
@@ -1225,6 +1237,24 @@ class TaskGraphExecutor:
         """Dispatch a ready node as a child work unit when a dispatcher is configured."""
         if self.dispatcher is None:
             return None
+
+        if self.phase6_runtime is not None and isinstance(graph, dict):
+            allowed, reason_code = self.phase6_runtime.revalidate_before_dispatch(
+                node,
+                graph,
+                expected_graph_revision=int(graph.get("graph_revision", 0) or 0),
+            )
+            if not allowed:
+                return {
+                    "dispatched": False,
+                    "success": False,
+                    "error": reason_code,
+                    "artifacts": {
+                        "stop_reason": "protected_execution_paused",
+                        "pause_execution": True,
+                        "reason_code": reason_code,
+                    },
+                }
 
         workspace_dir = node.get("_sarathi_workspace_dir")
         node_for_context = dict(node)

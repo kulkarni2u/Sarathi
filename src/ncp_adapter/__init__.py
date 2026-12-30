@@ -75,11 +75,13 @@ from .knowledge_subscriber import (
     AtomicSubscriberStore,
     CursorScope,
     KnowledgeChangeSubscriber,
+    PendingAdvisoryNotice,
     PendingChangeCheck,
     PollCycleResult,
     RecheckOutcome,
     SubscriberMetrics,
     SubscriberState,
+    advisory_delivery_key,
 )
 
 __all__ = [
@@ -106,8 +108,10 @@ __all__ = [
     "KnowledgeChangeEvent",
     "KnowledgeChangesResult",
     "CursorScope",
+    "PendingAdvisoryNotice",
     "PendingChangeCheck",
     "AdvisoryNotice",
+    "advisory_delivery_key",
     "RecheckOutcome",
     "SubscriberMetrics",
     "SubscriberState",

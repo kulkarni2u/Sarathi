@@ -54,7 +54,27 @@ except ImportError as e:
     ) from e
 
 from .improvement import NCPImprovementTracker
-from .outcome import NCPOutcomeLedger, NCPOutcomeReporter
+from .intelligence_v1 import (
+    INTELLIGENCE_SCHEMA_VERSION,
+    KIND_OUTCOME,
+    KIND_RETRIEVAL,
+    DedupResult,
+    EnvelopeDeduplicator,
+    EnvelopeScope,
+    IntelligenceContractError,
+    IntelligenceEnvelope,
+    OutcomeV1,
+    RetrievalItem,
+    RetrievalV1,
+    UsageBreakdown,
+    build_outcome_v1_envelope,
+    is_intelligence_envelope,
+    parse_envelope,
+    parse_outcome_v1,
+    parse_retrieval_v1,
+    redact_trace,
+)
+from .outcome import AttemptOutcomeLedger, NCPOutcomeLedger, NCPOutcomeReporter, derive_usage_breakdown
 from ._transport import NCPContextTracker
 from .knowledge_client import (
     ALLOWED_CHANGE_KINDS,
@@ -92,8 +112,28 @@ __all__ = [
     "NCPPersistenceAdapter",
     "NCPArtifactAdapter",
     "NCPWhisperRouter",
+    "AttemptOutcomeLedger",
     "NCPOutcomeLedger",
     "NCPOutcomeReporter",
+    "derive_usage_breakdown",
+    "INTELLIGENCE_SCHEMA_VERSION",
+    "KIND_RETRIEVAL",
+    "KIND_OUTCOME",
+    "DedupResult",
+    "EnvelopeDeduplicator",
+    "EnvelopeScope",
+    "IntelligenceContractError",
+    "IntelligenceEnvelope",
+    "RetrievalItem",
+    "RetrievalV1",
+    "UsageBreakdown",
+    "OutcomeV1",
+    "build_outcome_v1_envelope",
+    "is_intelligence_envelope",
+    "parse_envelope",
+    "parse_retrieval_v1",
+    "parse_outcome_v1",
+    "redact_trace",
     "NCPImprovementTracker",
     "NCPKnowledgeClient",
     "PrincipalContext",

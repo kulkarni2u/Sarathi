@@ -12,15 +12,28 @@ only from the measured ``HarnessOutcome`` and the recorded phase results.
 
 from __future__ import annotations
 
+import json
 import threading
-from typing import Any
+from pathlib import Path
+from typing import Any, Sequence
 
 from ._transport import NCPTransportMixin, parse_chunk_ids
+from .intelligence_v1 import (
+    DedupResult,
+    EnvelopeDeduplicator,
+    EnvelopeScope,
+    OutcomeV1,
+    UsageBreakdown,
+    build_outcome_v1_envelope,
+    redact_trace,
+)
 
 __all__ = [
+    "AttemptOutcomeLedger",
     "NCPOutcomeLedger",
     "NCPOutcomeReporter",
     "derive_ncp_outcome",
+    "derive_usage_breakdown",
     "parse_chunk_ids",
 ]
 
@@ -46,6 +59,8 @@ class NCPOutcomeLedger:
         self._task_id: str | None = None
         self._consumed: dict[str, None] = {}
         self._produced: dict[str, None] = {}
+        self._retrieval_ids: dict[str, None] = {}
+        self._verified: dict[str, None] = {}
 
     @property
     def task_id(self) -> str | None:
@@ -58,6 +73,8 @@ class NCPOutcomeLedger:
             if self._task_id != task_id:
                 self._consumed.clear()
                 self._produced.clear()
+                self._retrieval_ids.clear()
+                self._verified.clear()
             self._task_id = task_id
 
     def note_consumed(self, chunk_ids: list[str]) -> None:
@@ -70,6 +87,35 @@ class NCPOutcomeLedger:
         with self._lock:
             self._produced.pop(chunk_id, None)
             self._produced[chunk_id] = None
+
+    def note_retrieval(self, retrieval_id: str | None) -> None:
+        """Record a ``retrieval.v1`` ID associated with the active task."""
+        if not retrieval_id or not isinstance(retrieval_id, str):
+            return
+        clean = retrieval_id.strip()
+        if not clean:
+            return
+        with self._lock:
+            self._retrieval_ids.pop(clean, None)
+            self._retrieval_ids[clean] = None
+
+    def note_verified(self, item_ids: Sequence[str]) -> None:
+        """Record IDs independently verified during the active task/attempt."""
+        with self._lock:
+            for item_id in item_ids:
+                clean = str(item_id).strip()
+                if clean:
+                    self._verified.pop(clean, None)
+                    self._verified[clean] = None
+
+    def retrieval_snapshot(self) -> dict[str, list[str]]:
+        """Return retrieval, consumed (used), and verified IDs for ``outcome.v1``."""
+        with self._lock:
+            return {
+                "retrieval_ids": list(self._retrieval_ids),
+                "used_ids": list(self._consumed),
+                "verified_ids": list(self._verified),
+            }
 
     def snapshot(self) -> dict[str, list[str]]:
         with self._lock:
@@ -84,6 +130,8 @@ class NCPOutcomeLedger:
             }
             self._consumed.clear()
             self._produced.clear()
+            self._retrieval_ids.clear()
+            self._verified.clear()
             self._task_id = None
             return result
 
@@ -225,3 +273,272 @@ class NCPOutcomeReporter(NCPTransportMixin):
         if result.get("unsupported"):
             summary["error"] = str(result["unsupported"])
         return summary
+
+    def emit_attempt_outcome(
+        self,
+        *,
+        record_id: str,
+        scope: EnvelopeScope,
+        retrieval_ids: Sequence[str],
+        task_class: str,
+        variant: str,
+        attempt_id: str,
+        result: str,
+        used_ids: Sequence[str],
+        verified_ids: Sequence[str],
+        retries: int,
+        corrections: int,
+        elapsed_ms: float,
+        usage: UsageBreakdown,
+        deduplicator: EnvelopeDeduplicator | None = None,
+        replay_mode: bool = False,
+        occurred_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Build and register one ``outcome.v1`` record for a single attempt.
+
+        - Preserves existing one-per-task ``report()`` trust feedback (never calls it).
+        - Uses ``deduplicator`` (keyed by ``(scope, kind, record_id)``) so duplicate
+          acknowledgements produce one attempt and one usage charge, and conflicting
+          duplicates are quarantined.
+        - When ``replay_mode=True``, never writes to NCP trust/production memory.
+        """
+        outcome_v1: OutcomeV1 = build_outcome_v1_envelope(
+            record_id=record_id,
+            scope=scope,
+            retrieval_ids=retrieval_ids,
+            task_class=task_class,
+            variant=variant,
+            attempt_id=attempt_id,
+            result=result,
+            used_ids=used_ids,
+            verified_ids=verified_ids,
+            retries=retries,
+            corrections=corrections,
+            elapsed_ms=elapsed_ms,
+            usage=usage,
+            occurred_at=occurred_at,
+        )
+        dedup_result: DedupResult | None = None
+        if deduplicator is not None:
+            dedup_result = deduplicator.register(outcome_v1.envelope)
+            status = dedup_result.status
+        else:
+            status = "accepted"
+
+        summary: dict[str, Any] = {
+            "status": status,
+            "record_id": outcome_v1.envelope.record_id,
+            "attempt_id": outcome_v1.attempt_id,
+            "replay_mode": replay_mode,
+            "trust_mutated": False,
+            "usage_mode": usage.mode,
+            "envelope": redact_trace(outcome_v1.to_envelope_dict()),
+        }
+        if dedup_result is not None:
+            summary["digest"] = dedup_result.digest
+            if dedup_result.existing_digest is not None:
+                summary["existing_digest"] = dedup_result.existing_digest
+        return summary
+
+
+def derive_usage_breakdown(
+    phase_results: Sequence[Any],
+    *,
+    planning_phases: frozenset[str] = frozenset({"Route", "Brainstorm", "PlanningAdvisor", "Plan"}),
+    verification_phases: frozenset[str] = frozenset({"Verify", "Review", "RiskCheck"}),
+) -> UsageBreakdown:
+    """Summarize measured vs estimated vs unavailable token usage across phases.
+
+    Includes planning, verification, and retry usage in token totals while
+    never fabricating zeros when usage is missing.
+    """
+    has_measured = False
+    has_estimated = False
+    input_total = 0
+    output_total = 0
+    total = 0
+    planning_total = 0
+    verification_total = 0
+    retry_total = 0
+    estimate_method: str | None = None
+
+    def _accumulate(usage: Any, phase_label: str, is_retry: bool) -> None:
+        nonlocal has_measured, has_estimated, input_total, output_total, total
+        nonlocal planning_total, verification_total, retry_total, estimate_method
+        if not isinstance(usage, dict):
+            return
+        raw_in = usage.get("input_tokens")
+        raw_out = usage.get("output_tokens")
+        raw_tot = usage.get("total_tokens")
+        if raw_in is None and raw_out is None and raw_tot is None:
+            return
+        try:
+            inp = int(raw_in) if raw_in is not None else 0
+            out = int(raw_out) if raw_out is not None else 0
+            tot = int(raw_tot) if raw_tot is not None else inp + out
+        except (TypeError, ValueError):
+            return
+        if inp < 0 or out < 0 or tot < 0:
+            return
+        estimated_flag = bool(usage.get("estimated", False)) or str(
+            usage.get("usage_source") or ""
+        ).lower() in ("estimated", "heuristic")
+        if estimated_flag:
+            has_estimated = True
+            if estimate_method is None:
+                estimate_method = str(usage.get("estimate_method") or usage.get("usage_source") or "estimated")
+        else:
+            has_measured = True
+        input_total += inp
+        output_total += out
+        total += tot
+        if phase_label in planning_phases:
+            planning_total += tot
+        if phase_label in verification_phases:
+            verification_total += tot
+        if is_retry:
+            retry_total += tot
+
+    for pr in phase_results:
+        phase_label = _phase_name(pr)
+        artifacts = getattr(pr, "artifacts", {}) or {}
+        if not isinstance(artifacts, dict):
+            continue
+        is_retry = bool(artifacts.get("is_retry") or artifacts.get("retry_attempt", 0))
+        _accumulate(artifacts.get("dispatch_usage"), phase_label, is_retry)
+        retry_usages = artifacts.get("retry_usages")
+        if isinstance(retry_usages, list):
+            for entry in retry_usages:
+                _accumulate(entry, phase_label, True)
+        graph_exec = artifacts.get("task_graph_execution")
+        if isinstance(graph_exec, dict):
+            events = graph_exec.get("events", [])
+            if isinstance(events, list):
+                for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    pr_obj = event.get("provider_result")
+                    if isinstance(pr_obj, dict):
+                        _accumulate(
+                            pr_obj.get("usage"),
+                            phase_label,
+                            bool(event.get("is_retry") or event.get("attempt", 1) > 1),
+                        )
+
+    if not has_measured and not has_estimated:
+        return UsageBreakdown(mode="unavailable", source="no_usage_reported")
+    if has_measured and not has_estimated:
+        return UsageBreakdown(
+            mode="measured",
+            input_tokens=input_total,
+            output_tokens=output_total,
+            total_tokens=total,
+            planning_tokens=planning_total,
+            verification_tokens=verification_total,
+            retry_tokens=retry_total,
+            source="provider_reported",
+        )
+    return UsageBreakdown(
+        mode="estimated",
+        input_tokens=input_total,
+        output_tokens=output_total,
+        total_tokens=total,
+        planning_tokens=planning_total,
+        verification_tokens=verification_total,
+        retry_tokens=retry_total,
+        estimate_method=estimate_method or "mixed_measured_and_estimated",
+        source="mixed" if has_measured else "estimated",
+    )
+
+
+class AttemptOutcomeLedger:
+    """Restart-safe ledger mapping retrieval IDs to task/run/attempt state.
+
+    Persists redacted retrieval/attempt records to a JSON file so a worker
+    restarting between retrieval and completion retains its ``retrieval_ids``,
+    ``used_ids``, ``verified_ids``, and deduplication history.
+    """
+
+    def __init__(self, state_path: str | Path | None = None) -> None:
+        self._lock = threading.Lock()
+        self._state_path = Path(state_path) if state_path is not None else None
+        self._attempts: dict[str, dict[str, Any]] = {}
+        if self._state_path is not None and self._state_path.exists():
+            self._load()
+
+    @staticmethod
+    def _key(scope: EnvelopeScope, attempt_id: str) -> str:
+        return "|".join((*scope.as_tuple(), attempt_id))
+
+    def begin_attempt(
+        self,
+        *,
+        scope: EnvelopeScope,
+        attempt_id: str,
+        task_class: str,
+        variant: str,
+        retrieval_ids: Sequence[str] = (),
+    ) -> None:
+        key = self._key(scope, attempt_id)
+        with self._lock:
+            existing = self._attempts.get(key)
+            if existing is None:
+                self._attempts[key] = {
+                    "scope": scope.to_dict(),
+                    "attempt_id": attempt_id,
+                    "task_class": task_class,
+                    "variant": variant,
+                    "retrieval_ids": list(dict.fromkeys(retrieval_ids)),
+                    "used_ids": [],
+                    "verified_ids": [],
+                    "completed": False,
+                }
+            else:
+                merged = list(dict.fromkeys([*existing.get("retrieval_ids", []), *retrieval_ids]))
+                existing["retrieval_ids"] = merged
+            self._save()
+
+    def record_read(self, *, scope: EnvelopeScope, attempt_id: str, item_ids: Sequence[str]) -> None:
+        key = self._key(scope, attempt_id)
+        with self._lock:
+            entry = self._attempts[key]
+            entry["used_ids"] = list(dict.fromkeys([*entry["used_ids"], *item_ids]))
+            self._save()
+
+    def record_verified(self, *, scope: EnvelopeScope, attempt_id: str, item_ids: Sequence[str]) -> None:
+        key = self._key(scope, attempt_id)
+        with self._lock:
+            entry = self._attempts[key]
+            entry["verified_ids"] = list(dict.fromkeys([*entry["verified_ids"], *item_ids]))
+            self._save()
+
+    def get_attempt(self, *, scope: EnvelopeScope, attempt_id: str) -> dict[str, Any] | None:
+        key = self._key(scope, attempt_id)
+        with self._lock:
+            entry = self._attempts.get(key)
+            return dict(entry) if entry is not None else None
+
+    def mark_completed(self, *, scope: EnvelopeScope, attempt_id: str, record_id: str) -> None:
+        key = self._key(scope, attempt_id)
+        with self._lock:
+            entry = self._attempts[key]
+            entry["completed"] = True
+            entry["outcome_record_id"] = record_id
+            self._save()
+
+    def _save(self) -> None:
+        if self._state_path is None:
+            return
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._state_path.with_suffix(self._state_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(redact_trace(self._attempts), sort_keys=True, indent=2), encoding="utf-8")
+        tmp.replace(self._state_path)
+
+    def _load(self) -> None:
+        assert self._state_path is not None
+        try:
+            loaded = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if isinstance(loaded, dict):
+            self._attempts = {str(k): dict(v) for k, v in loaded.items() if isinstance(v, dict)}

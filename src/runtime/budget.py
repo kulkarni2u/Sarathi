@@ -1,8 +1,36 @@
 """Per-task token budget enforcement, sourced from the escalation policy."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+
+@dataclass(frozen=True)
+class RetrievalBudgetDecision:
+    """Decision returned when sizing a context retrieval against ``TaskBudget``."""
+
+    allowed: bool
+    mode: Literal["fixed", "adaptive"]
+    requested_tokens: int
+    effective_tokens: int
+    capped: bool = False
+    expanded: bool = False
+    expansion_reason: str | None = None
+    paused: bool = False
+    pause_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "mode": self.mode,
+            "requested_tokens": self.requested_tokens,
+            "effective_tokens": self.effective_tokens,
+            "capped": self.capped,
+            "expanded": self.expanded,
+            "expansion_reason": self.expansion_reason,
+            "paused": self.paused,
+            "pause_reason": self.pause_reason,
+        }
 
 
 @dataclass
@@ -19,6 +47,7 @@ class TaskBudget:
     on_exhausted: str = "pause"
     consumed_tokens: int = 0
     enabled: bool = False
+    _expansion_log: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
 
     @classmethod
     def from_escalation(cls, escalation: dict[str, Any] | None) -> "TaskBudget":
@@ -93,6 +122,106 @@ class TaskBudget:
                     provider_result = event.get("provider_result", {})
                     if isinstance(provider_result, dict):
                         self.add_usage(provider_result.get("usage"))
+
+    def remaining_tokens(self) -> int | None:
+        """Remaining token headroom when enforced, or ``None`` if unbounded."""
+        if not self.enabled or self.max_total_tokens is None:
+            return None
+        return max(0, self.max_total_tokens - self.consumed_tokens)
+
+    def expansion_events(self) -> list[dict[str, Any]]:
+        """Return logged optional-context expansion events."""
+        return [dict(entry) for entry in self._expansion_log]
+
+    def cap_retrieval_budget(
+        self,
+        requested_tokens: int,
+        *,
+        mode: Literal["fixed", "adaptive"] = "fixed",
+        fixed_budget: int | None = None,
+        expansion_reason: str | None = None,
+        mandatory_evidence_available: bool = True,
+    ) -> RetrievalBudgetDecision:
+        """Size a retrieval request against policy defaults and remaining budget.
+
+        - Mandatory evidence unavailability always pauses execution (never bypassed).
+        - ``mode == "fixed"`` (default) uses ``fixed_budget`` when given.
+        - Candidate requests never exceed ``remaining_tokens()`` when enabled.
+        - Optional-context expansion above ``fixed_budget`` requires a non-empty
+          ``expansion_reason`` and is logged for audit/eval.
+        """
+        normalized_req = max(0, int(requested_tokens))
+        normalized_mode: Literal["fixed", "adaptive"] = "adaptive" if mode == "adaptive" else "fixed"
+
+        if not mandatory_evidence_available:
+            return RetrievalBudgetDecision(
+                allowed=False,
+                mode=normalized_mode,
+                requested_tokens=normalized_req,
+                effective_tokens=0,
+                paused=True,
+                pause_reason="missing_mandatory_evidence",
+            )
+
+        remaining = self.remaining_tokens()
+        if remaining is not None and remaining <= 0 and self.on_exhausted == "pause":
+            return RetrievalBudgetDecision(
+                allowed=False,
+                mode=normalized_mode,
+                requested_tokens=normalized_req,
+                effective_tokens=0,
+                capped=True,
+                paused=True,
+                pause_reason="budget_exhausted",
+            )
+
+        if normalized_mode == "fixed":
+            target = max(0, int(fixed_budget)) if fixed_budget is not None else normalized_req
+            effective = min(target, remaining) if remaining is not None else target
+            return RetrievalBudgetDecision(
+                allowed=True,
+                mode="fixed",
+                requested_tokens=normalized_req,
+                effective_tokens=effective,
+                capped=remaining is not None and effective < target,
+            )
+
+        # Adaptive candidate path: allow expansion above fixed_budget only with a logged reason.
+        expanded = False
+        logged_reason: str | None = None
+        target = normalized_req
+        if fixed_budget is not None and normalized_req > max(0, int(fixed_budget)):
+            clean_reason = (expansion_reason or "").strip()
+            if clean_reason:
+                expanded = True
+                logged_reason = clean_reason
+            else:
+                target = max(0, int(fixed_budget))
+
+        effective = min(target, remaining) if remaining is not None else target
+        capped = remaining is not None and effective < target
+        if expanded and effective > (fixed_budget or 0):
+            self._expansion_log.append(
+                {
+                    "requested_tokens": normalized_req,
+                    "fixed_budget": int(fixed_budget or 0),
+                    "effective_tokens": effective,
+                    "reason": logged_reason,
+                }
+            )
+        else:
+            expanded = False
+            logged_reason = None
+
+        return RetrievalBudgetDecision(
+            allowed=True,
+            mode="adaptive",
+            requested_tokens=normalized_req,
+            effective_tokens=effective,
+            capped=capped or (fixed_budget is not None and target < normalized_req),
+            expanded=expanded,
+            expansion_reason=logged_reason,
+        )
 
     def state(self) -> str:
         """Return "disabled" | "ok" | "warning" | "exhausted"."""

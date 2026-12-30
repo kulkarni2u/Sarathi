@@ -1,0 +1,113 @@
+{
+  "scenario": "edge_cases",
+  "draft": true,
+  "additive_optional_field_retrieval": {
+    "kind": "retrieval",
+    "schema_version": 1,
+    "record_id": "q_additive",
+    "workspace_id": "ws_demo",
+    "project_id": "proj_demo",
+    "pipeline_id": "sarathi_t1",
+    "task_id": "t1",
+    "run_id": "r1",
+    "occurred_at": "2026-12-30T12:00:00Z",
+    "future_envelope_hint": "ignored",
+    "payload": {
+      "policy_version": "policy-v1",
+      "budget_tokens": 1200,
+      "estimate_method": "char_div_4",
+      "future_payload_hint": {"nested": true},
+      "items": [
+        {
+          "item_id": "p1",
+          "revision": "rev-1",
+          "required": true,
+          "reason": "required_policy",
+          "estimated_tokens": 300,
+          "future_item_note": "ignored"
+        }
+      ]
+    }
+  },
+  "unknown_major_version": {
+    "kind": "retrieval",
+    "schema_version": 2,
+    "record_id": "q_v2",
+    "workspace_id": "ws_demo",
+    "project_id": "proj_demo",
+    "pipeline_id": "sarathi_t1",
+    "task_id": "t1",
+    "run_id": "r1",
+    "occurred_at": "2026-12-30T12:00:00Z",
+    "payload": {
+      "policy_version": "policy-v2",
+      "budget_tokens": 1200,
+      "estimate_method": "char_div_4",
+      "items": []
+    }
+  },
+  "missing_usage_outcome": {
+    "kind": "outcome",
+    "schema_version": 1,
+    "record_id": "out_missing_usage",
+    "workspace_id": "ws_demo",
+    "project_id": "proj_demo",
+    "pipeline_id": "sarathi_t1",
+    "task_id": "t1",
+    "run_id": "r1",
+    "occurred_at": "2026-12-30T12:02:00Z",
+    "payload": {
+      "retrieval_ids": ["q_additive"],
+      "task_class": "codegen/patch",
+      "variant": "fixed",
+      "attempt_id": "a_missing",
+      "result": "success",
+      "used_ids": ["p1"],
+      "verified_ids": [],
+      "retries": 0,
+      "corrections": 0,
+      "elapsed_ms": 400.0,
+      "usage": {
+        "mode": "unavailable",
+        "input_tokens": null,
+        "output_tokens": null,
+        "total_tokens": null,
+        "source": "provider_omitted_usage"
+      }
+    }
+  },
+  "legacy_ncp_response": {
+    "context": "[NCP:BUDGET] ctx_used:0.10 steps:1/? elapsed:1s pressure:low\n\n[NCP:CONSCIOUS]\nid:s.pravaha role:build ncp_v:1.0\ntask:t1\n\n[NCP:SUBCONSCIOUS]\nchunk:sub_legacy layer:semantic src:tool_result trust:0.80\n  legacy memory line\n",
+    "retrieved_chunk_ids": ["sub_legacy"]
+  },
+  "conflicting_duplicate_outcome": {
+    "kind": "outcome",
+    "schema_version": 1,
+    "record_id": "out_r1_a1",
+    "workspace_id": "ws_demo",
+    "project_id": "proj_demo",
+    "pipeline_id": "sarathi_t1",
+    "task_id": "t1",
+    "run_id": "r1",
+    "occurred_at": "2026-12-30T12:01:00Z",
+    "payload": {
+      "retrieval_ids": ["q1"],
+      "task_class": "codegen/patch",
+      "variant": "fixed",
+      "attempt_id": "a1",
+      "result": "failure",
+      "used_ids": ["p1"],
+      "verified_ids": [],
+      "retries": 1,
+      "corrections": 0,
+      "elapsed_ms": 1500.0,
+      "usage": {
+        "mode": "measured",
+        "input_tokens": 999,
+        "output_tokens": 222,
+        "total_tokens": 1221,
+        "source": "provider_reported"
+      }
+    }
+  }
+}

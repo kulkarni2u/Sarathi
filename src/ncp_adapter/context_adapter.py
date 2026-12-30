@@ -8,6 +8,14 @@ from typing import Any, Iterable, Mapping
 
 from . import NCPNotAvailableError
 from ._transport import NCPTransportMixin, _mcp_tool_result, parse_chunk_ids
+from .intelligence_v1 import (
+    EnvelopeScope,
+    IntelligenceContractError,
+    RetrievalItem,
+    RetrievalV1,
+    is_intelligence_envelope,
+    parse_retrieval_v1,
+)
 
 
 class NCPContextAdapter(NCPTransportMixin):
@@ -369,4 +377,122 @@ class NCPContextAdapter(NCPTransportMixin):
             "source_artifacts": [],
             "compilation": compilation,
         }
+
+    # ------------------------------------------------------------------
+    # Phase 7B: retrieval.v1 parsing and bounded selection (opt-in)
+    # ------------------------------------------------------------------
+
+    def parse_retrieval_response(
+        self,
+        raw: Mapping[str, Any],
+        *,
+        expected_scope: EnvelopeScope | None = None,
+    ) -> tuple[RetrievalV1 | None, dict[str, Any]]:
+        """Parse an NCP retrieval response, supporting legacy responses safely.
+
+        - If ``raw`` carries ``schema_version``/``kind`` (versioned envelope):
+          strictly validates ``retrieval.v1`` (unknown major versions and scope
+          conflicts raise ``IntelligenceContractError``).
+        - If ``raw`` predates ``intelligence_v1`` (older NCP response): returns
+          ``(None, {"mode": "legacy_fallback", ...})`` so callers stay on the
+          fixed context path without losing safety checks.
+        """
+        if is_intelligence_envelope(raw):
+            parsed = parse_retrieval_v1(raw, expected_scope=expected_scope)
+            if self.outcome_ledger is not None and hasattr(self.outcome_ledger, "note_retrieval"):
+                self.outcome_ledger.note_retrieval(parsed.retrieval_id)
+            return parsed, {
+                "mode": "retrieval_v1",
+                "retrieval_id": parsed.retrieval_id,
+                "policy_version": parsed.policy_version,
+            }
+        # Older NCP response: preserve existing chunk tracking and fall back cleanly.
+        legacy_ids = raw.get("retrieved_chunk_ids")
+        if isinstance(legacy_ids, list):
+            self._note_consumed([str(item) for item in legacy_ids])
+        elif isinstance(raw.get("context"), str):
+            self._note_consumed(parse_chunk_ids(raw["context"]))
+        return None, {"mode": "legacy_fallback", "reason": "pre_v1_response"}
+
+    def select_retrieval_items(
+        self,
+        retrieval: RetrievalV1,
+        *,
+        task_budget: Any,
+        mode: str = "fixed",
+        fixed_budget: int | None = None,
+        available_item_ids: Iterable[str] | None = None,
+        expansion_reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Select items from ``retrieval.v1`` under ``TaskBudget`` limits.
+
+        - Required items are always checked first; if any required item is missing
+          from ``available_item_ids`` (when provided), execution pauses with
+          ``pause_reason="missing_mandatory_evidence"``.
+        - ``mode == "fixed"`` (default) uses ``fixed_budget`` (or
+          ``retrieval.budget_tokens``).
+        - ``mode == "adaptive"`` caps candidate requests by remaining task budget
+          and logs optional-context expansion only when ``expansion_reason`` is given.
+        """
+        available_set = set(available_item_ids) if available_item_ids is not None else None
+        missing_required = [
+            item.item_id
+            for item in retrieval.required_items()
+            if available_set is not None and item.item_id not in available_set
+        ]
+        mandatory_ok = not missing_required
+
+        requested = retrieval.total_estimated_tokens()
+        fallback_fixed = retrieval.budget_tokens if fixed_budget is None else fixed_budget
+        decision = task_budget.cap_retrieval_budget(
+            requested,
+            mode="adaptive" if mode == "adaptive" else "fixed",
+            fixed_budget=fallback_fixed,
+            expansion_reason=expansion_reason,
+            mandatory_evidence_available=mandatory_ok,
+        )
+
+        if decision.paused:
+            return {
+                "selected_items": [],
+                "dropped_optional_ids": [item.item_id for item in retrieval.optional_items()],
+                "missing_required_ids": missing_required,
+                "decision": decision.to_dict(),
+                "retrieval": retrieval.to_metadata(),
+                "paused": True,
+                "pause_reason": decision.pause_reason,
+            }
+
+        selected: list[RetrievalItem] = []
+        dropped_optional: list[str] = []
+        used_tokens = 0
+
+        # Always retain all available required items first.
+        for item in retrieval.required_items():
+            selected.append(item)
+            used_tokens += item.estimated_tokens
+
+        # Include optional items only within the effective budget ceiling.
+        for item in retrieval.optional_items():
+            if available_set is not None and item.item_id not in available_set:
+                dropped_optional.append(item.item_id)
+                continue
+            if used_tokens + item.estimated_tokens <= decision.effective_tokens:
+                selected.append(item)
+                used_tokens += item.estimated_tokens
+            else:
+                dropped_optional.append(item.item_id)
+
+        return {
+            "selected_items": [item.to_dict() for item in selected],
+            "selected_ids": [item.item_id for item in selected],
+            "dropped_optional_ids": dropped_optional,
+            "missing_required_ids": [],
+            "estimated_tokens_selected": used_tokens,
+            "decision": decision.to_dict(),
+            "retrieval": retrieval.to_metadata(),
+            "paused": False,
+            "pause_reason": None,
+        }
+
 

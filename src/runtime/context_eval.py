@@ -24,7 +24,7 @@ import json
 import math
 import statistics
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from src.ncp_adapter.intelligence_v1 import (
@@ -165,6 +165,11 @@ class FrozenTaskSpec:
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    def for_arm(self, variant: str) -> FrozenTaskSpec:
+        """The same frozen task under a run id of its own, for an arm that must not share one."""
+        run_id = f"{self.run_id}:{variant}"
+        return replace(self, run_id=run_id, scope=replace(self.scope, run_id=run_id))
+
 
 @dataclass(frozen=True)
 class ReplayRunResult:
@@ -184,6 +189,8 @@ class ReplayRunResult:
     served_variant: Literal["deployment", "fixed", "candidate"] | None = None
     policy_version: str | None = None
     retrieval_record: Any | None = None
+    provider: str | None = None
+    model: str | None = None
 
     def resolved_cache_state(self) -> CacheState:
         if self.cache_state is not None:
@@ -223,9 +230,12 @@ class PairedReplayRunner:
         *,
         deduplicator: EnvelopeDeduplicator | None = None,
         guard: ReplayIsolationGuard | None = None,
+        distinct_run_ids: bool = False,
     ) -> None:
+        """``distinct_run_ids``: give each arm ``spec.for_arm(variant)``. Pairs are still joined by the frozen task."""
         self.deduplicator = deduplicator or EnvelopeDeduplicator()
         self.guard = guard or ReplayIsolationGuard(replay_mode=True)
+        self.distinct_run_ids = distinct_run_ids
 
     @staticmethod
     def _resolve_observed_variant(
@@ -290,7 +300,8 @@ class PairedReplayRunner:
                 ("fixed", "candidate") if idx % 2 == 0 else ("candidate", "fixed")
             )
             for position, requested_variant in enumerate(order):
-                run_out = execute_fn(spec, requested_variant, self.guard)
+                arm_spec = spec.for_arm(requested_variant) if self.distinct_run_ids else spec
+                run_out = execute_fn(arm_spec, requested_variant, self.guard)
                 # Compare both callback and validated retrieval_record; NEVER substitute requested_variant.
                 (
                     observed_variant,
@@ -298,7 +309,7 @@ class PairedReplayRunner:
                     conflict_reason,
                     cb_variant,
                     rec_variant,
-                ) = self._resolve_observed_variant(run_out, spec)
+                ) = self._resolve_observed_variant(run_out, arm_spec)
                 policy_version = run_out.policy_version
                 if policy_version is None and run_out.retrieval_record is not None and not variant_conflict:
                     policy_version = getattr(run_out.retrieval_record, "policy_version", None)
@@ -307,7 +318,7 @@ class PairedReplayRunner:
                 record_id = f"eval_{spec.task_id}_{spec.run_id}_{requested_variant}_{idx}"
                 outcome = build_outcome_v1_envelope(
                     record_id=record_id,
-                    scope=spec.scope,
+                    scope=arm_spec.scope,
                     retrieval_ids=run_out.retrieval_ids,
                     task_class=spec.task_class,
                     variant=observed_variant,
@@ -319,6 +330,8 @@ class PairedReplayRunner:
                     corrections=run_out.corrections,
                     elapsed_ms=run_out.elapsed_ms,
                     usage=run_out.usage,
+                    provider=run_out.provider,
+                    model=run_out.model,
                     cache_state=cache_state,
                     evaluation=EvaluationMeta(case_id=spec.task_id, order=position + 1, split="holdout"),
                 )

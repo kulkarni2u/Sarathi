@@ -1,0 +1,328 @@
+{
+ "simulated": true,
+ "digests": {
+  "cases_sha256": "f25e4838c190fea09810a812203dfaa3e377377ae9701f3c19c990c6ea17b889",
+  "key_sha256": "cb23cd627dfb35ae27c36b4bdb6dec30cc8fcbbe6796a7bc4906c664eb90cfea",
+  "protocol_sha256": "692f01ea17dd1de7eedb89cbf312bb31bc9afa4fac2ca77157c141a75e8ecdc2"
+ },
+ "versions": {
+  "python": "3.12.3",
+  "platform": "Linux",
+  "ncp_version": "1.9.7",
+  "ncp_cases_from": {
+   "commit": "a1ada7971e180e0aba1b8af70d270595b0f4c6fe",
+   "changed_files": []
+  },
+  "ncp_imported_from": {
+   "commit": "a1ada7971e180e0aba1b8af70d270595b0f4c6fe",
+   "changed_files": []
+  },
+  "sarathi": {
+   "commit": "1390ecb9c6545347bb8d7c421c5c88a141676200",
+   "changed_files": []
+  }
+ },
+ "controls_passed": true,
+ "controls": {
+  "pairs_form_and_estimates_give_no_saving": {
+   "passed": true,
+   "matched": 30,
+   "served": {
+    "fixed": 30,
+    "candidate": 30,
+    "unknown": 0,
+    "other": 0
+   },
+   "decision": "exploratory: keep the fixed budget",
+   "candidate_first": 15,
+   "eligible_simulated": 30
+  },
+  "simulated_records_never_count_as_calibration": {
+   "passed": true,
+   "origin": "simulated",
+   "needed": 30,
+   "eligible": 30,
+   "ready": false,
+   "attempts": 30,
+   "not_successful": 0,
+   "use_unknown": 0,
+   "not_fixed": 0,
+   "context_not_recorded": 0,
+   "sources": [
+    "simulated/simulated"
+   ],
+   "quarantined": 0
+  },
+  "recommendation_is_recorded_and_never_above_the_allowance": {
+   "passed": true,
+   "candidates": 30,
+   "reduced": 30
+  },
+  "restart_repeats_nothing": {
+   "passed": true,
+   "calls": 0,
+   "ledger_records": 180,
+   "resent": "duplicate"
+  },
+  "fixed_fallback_is_no_candidate": {
+   "passed": true,
+   "served": {
+    "fixed": 60,
+    "candidate": 0,
+    "unknown": 0,
+    "other": 0
+   },
+   "matched": 0,
+   "downgrades": 30,
+   "decision": "exploratory: keep the fixed budget"
+  },
+  "both_arms_choose_from_the_same_items": {
+   "passed": true,
+   "cases": 4
+  },
+  "unproven_candidate_keeps_its_allowance": {
+   "passed": true,
+   "observed": [
+    [
+     613,
+     613
+    ],
+    [
+     614,
+     614
+    ],
+    [
+     614,
+     614
+    ],
+    [
+     611,
+     611
+    ]
+   ]
+  },
+  "use_some": {
+   "passed": true,
+   "missing_evidence": 0
+  },
+  "use_none": {
+   "passed": true,
+   "missing_evidence": 0
+  },
+  "use_unknown": {
+   "passed": true,
+   "missing_evidence": 8
+  },
+  "unknown_tokens_give_no_saving": {
+   "passed": true,
+   "incomplete": 30,
+   "decision": "exploratory: keep the fixed budget"
+  },
+  "no_dispatch_without_required_evidence": {
+   "passed": true,
+   "stopped": {
+    "required_unavailable": "required_unavailable",
+    "insufficient_budget": "insufficient_budget"
+   },
+   "calls": 0
+  },
+  "retry_is_logged_and_counted": {
+   "passed": true,
+   "attempts": 2,
+   "tokens": [
+    10000,
+    5000
+   ]
+  },
+  "verdict_saves_enough": {
+   "passed": true,
+   "decision": "meets the agreed limits: the owner decides",
+   "saving": 0.2,
+   "uncertainty_95": {
+    "saving": [
+     0.2,
+     0.2
+    ],
+    "success_drop": [
+     0.0,
+     0.0
+    ],
+    "draws": 4000
+   }
+  },
+  "verdict_saves_too_little": {
+   "passed": true,
+   "decision": "misses the agreed limits: keep the fixed budget",
+   "saving": 0.1,
+   "uncertainty_95": {
+    "saving": [
+     0.1,
+     0.1
+    ],
+    "success_drop": [
+     0.0,
+     0.0
+    ],
+    "draws": 4000
+   }
+  },
+  "verdict_loses_one_success": {
+   "passed": true,
+   "decision": "misses the agreed limits: keep the fixed budget",
+   "saving": 0.2759,
+   "uncertainty_95": {
+    "saving": [
+     0.2222,
+     0.3
+    ],
+    "success_drop": [
+     0.0,
+     0.1
+    ],
+    "draws": 4000
+   }
+  },
+  "stops_at_the_approved_sum": {
+   "passed": true,
+   "spent": 1.5,
+   "cap": 2.0
+  },
+  "crashed_call_is_not_repeated": {
+   "passed": true,
+   "calls_after_restart": 56,
+   "assumed_usd": 0.8,
+   "matched": 29
+  },
+  "rollback": {
+   "passed": true,
+   "served_before_and_after": [
+    "candidate",
+    "fixed"
+   ],
+   "trace_refused_when_off": true,
+   "untraced_context_unchanged": true,
+   "knowledge_unchanged": true
+  }
+ },
+ "calibration_readiness": {
+  "origin": "live",
+  "needed": 30,
+  "eligible": 0,
+  "ready": false,
+  "attempts": 0,
+  "not_successful": 0,
+  "use_unknown": 0,
+  "not_fixed": 0,
+  "context_not_recorded": 0,
+  "sources": [],
+  "quarantined": 0
+ },
+ "context_sizes": {
+  "840": {
+   "cases": 30,
+   "optional_tokens_mean": 638.1,
+   "optional_items_mean": 2.3,
+   "input_tokens_mean": 4023.5,
+   "input_tokens_max": 10561,
+   "largest_possible_saving": {
+    "500": 0.1411,
+    "1500": 0.1155,
+    "3000": 0.0909
+   },
+   "items_by_reason": {
+    "required": 30,
+    "retrieval": 40,
+    "trust_recency_fallback": 28
+   }
+  },
+  "2000": {
+   "cases": 30,
+   "optional_tokens_mean": 1259.0,
+   "optional_items_mean": 3.9,
+   "input_tokens_mean": 4639.7,
+   "input_tokens_max": 10561,
+   "largest_possible_saving": {
+    "500": 0.245,
+    "1500": 0.2051,
+    "3000": 0.1648
+   },
+   "items_by_reason": {
+    "required": 30,
+    "retrieval": 54,
+    "trust_recency_fallback": 62
+   }
+  },
+  "4000": {
+   "cases": 30,
+   "optional_tokens_mean": 1434.3,
+   "optional_items_mean": 4.4,
+   "input_tokens_mean": 4814.8,
+   "input_tokens_max": 10561,
+   "largest_possible_saving": {
+    "500": 0.2699,
+    "1500": 0.2271,
+    "3000": 0.1835
+   },
+   "items_by_reason": {
+    "required": 30,
+    "retrieval": 54,
+    "trust_recency_fallback": 78
+   }
+  }
+ },
+ "price": {
+  "input_tokens_per_call_assumed": 4024,
+  "evaluation_runs": 60,
+  "calibration_cases_available": 46,
+  "calibration_runs_for_90_percent_certainty_by_success_rate": {
+   "0.9": 36,
+   "0.8": 42,
+   "0.7": null,
+   "0.6": null
+  },
+  "calibration_with_all_cases_by_success_rate": {
+   "0.9": {
+    "expected_samples": 41.4,
+    "certainty_of_enough": 1.0,
+    "usd_for_missing": 0.0
+   },
+   "0.8": {
+    "expected_samples": 36.8,
+    "certainty_of_enough": 0.994,
+    "usd_for_missing": 0.0
+   },
+   "0.7": {
+    "expected_samples": 32.2,
+    "certainty_of_enough": 0.809,
+    "usd_for_missing": 0.0
+   },
+   "0.6": {
+    "expected_samples": 27.6,
+    "certainty_of_enough": 0.286,
+    "usd_for_missing": 0.32
+   },
+   "0.5": {
+    "expected_samples": 23.0,
+    "certainty_of_enough": 0.027,
+    "usd_for_missing": 1.12
+   }
+  },
+  "usd_per_call_by_output_tokens": {
+   "1000": 0.0401,
+   "3000": 0.0801,
+   "6000": 0.1401
+  },
+  "usd_evaluation_expected": 4.81,
+  "usd_calibration_expected": 3.69,
+  "usd_most_one_call": 0.373,
+  "usd_reserved_per_call": 0.8,
+  "usd_if_every_call_and_retry_used_its_reserve": 169.6
+ },
+ "limits_proposed": {
+  "min_pairs": 30,
+  "min_saving": 0.15,
+  "max_success_drop": 0.02,
+  "max_p95_ratio": 1.1,
+  "max_p95_ms": 90000
+ }
+}

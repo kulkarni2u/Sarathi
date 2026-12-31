@@ -6,6 +6,14 @@ All notable changes to Sarathi are documented here.
 
 ### Added
 
+- Added the Phase 7.5 pilot (`benchmarks/phase7_5`): a repeatable comparison of
+  NCP's fixed and candidate context budgets on 30 frozen small-PR reviews, with
+  offline controls, a spending cap and an approval file without which no model
+  is called. Not imported by Sarathi. `PairedReplayRunner` can give each arm a
+  run id of its own (`distinct_run_ids`, off by default) and records provider
+  and model. A second protocol (`protocol-4000.json`) allows calibration only,
+  with 4,000 tokens and up to 8 USD. Defects found on the way are described in
+  `benchmarks/phase7_5/issues`.
 - Added NCP improvement records for policy proposals (direct mode): each
   proposal LEARN generates is filed as an NCP improvement attempt under a
   problem named by its title, and accept / reject / rollback set its status.
@@ -44,6 +52,25 @@ All notable changes to Sarathi are documented here.
 
 ### Fixed
 
+- NCP context is asked for in words: the goal or title of the work goes along as
+  `query_text` (over MCP this needs an NCP that knows the argument; an older one
+  ignores it). Before, NCP searched for task and node ids, which match nothing,
+  and filled the context by trust and age. The Build phase, and graph nodes with
+  spaces in their review criteria, got no NCP context at all, because NCP
+  refuses whitespace in names. Build prompts now include that context.
+- Usage records of Claude count cached input, hold one call only when a session
+  is resumed, include subagents, and are `reported` instead of an estimate, so
+  a live run can have a measured `outcome.v1`. A call whose subagents are not
+  known (no `modelUsage`, or a session from another process) is `mixed` and never
+  measured, also if its cost is known. The cost of resumed calls is no
+  longer counted again with every phase. New: `cache_read_tokens` and
+  `cache_write_tokens` on usage records, and prices for them. Cache counts that
+  cannot be right give no discount on a budget and are flagged
+  (`cache_inconsistent`). **Upgrade note:**
+  `budget.max_total_tokens` now counts real tokens, less cache reads, and may
+  pause a task earlier than the old guess did; `token_cost` of Claude tasks
+  rises, which the learn-evolve loop reports as a change until its window of
+  20 values is new.
 - An approval could outlive the NCP contract it was given for. A contract that
   replaces another starts at revision 1 again, and Sarathi compared revision
   numbers, so an old approval passed resume and the write check. Plans and

@@ -55,6 +55,23 @@ class UsageRecord:
     # src/runtime/pricing.py); self-reported always wins. Optional and
     # defaulted so existing constructors/serialization keep working.
     cost_usd: float | None = None
+    # Parts of ``input_tokens``, when the provider reports them. Reading from
+    # the cache is far cheaper than other input. None means "not reported".
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    # The provider's cache counts cannot be right (see :func:`checked_cache_counts`).
+    # They are left out, so nothing is discounted, and the record is not measured.
+    cache_inconsistent: bool = False
+
+    @property
+    def budget_tokens(self) -> int:
+        """What this dispatch counts against a token budget (see :func:`budget_tokens`)."""
+        return budget_tokens(
+            input_tokens=self.input_tokens,
+            total_tokens=self.total_tokens,
+            cache_read=self.cache_read_tokens,
+            cache_write=self.cache_write_tokens,
+        )
 
     def to_artifact(self) -> dict[str, Any]:
         return {
@@ -70,6 +87,9 @@ class UsageRecord:
             "budget_state": self.budget_state,
             "usage_source": self.usage_source,
             "cost_usd": self.cost_usd,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "cache_inconsistent": self.cache_inconsistent,
         }
 
     @classmethod
@@ -81,19 +101,41 @@ class UsageRecord:
         dispatch_id = payload.get("dispatch_id")
         if not all(isinstance(value, str) and value for value in (provider_id, provider_family, dispatch_id)):
             return None
+        input_tokens = _int_value(payload.get("input_tokens"))
+        total_tokens = _int_value(payload.get("total_tokens"))
+        estimated = bool(payload.get("estimated", True))
+        budget_limit = _optional_int(payload.get("budget_limit"))
+        budget_remaining = _optional_int(payload.get("budget_remaining"))
+        budget_state = _budget_state(payload.get("budget_state"))
+        usage_source = _usage_source(payload.get("usage_source"))
+        cache_read, cache_write, consistent = checked_cache_counts(
+            input_tokens=input_tokens,
+            total_tokens=total_tokens,
+            cache_read=payload.get("cache_read_tokens"),
+            cache_write=payload.get("cache_write_tokens"),
+        )
+        if not consistent:
+            estimated = True
+            usage_source = "mixed" if usage_source == "reported" else usage_source
+            if budget_limit is not None:
+                # What was stored may rest on the impossible discount.
+                budget_remaining, budget_state = _budget_left(budget_limit, total_tokens)
         return cls(
             provider_id=provider_id,
             provider_family=provider_family,
             dispatch_id=dispatch_id,
-            input_tokens=_int_value(payload.get("input_tokens")),
+            input_tokens=input_tokens,
             output_tokens=_int_value(payload.get("output_tokens")),
-            total_tokens=_int_value(payload.get("total_tokens")),
-            estimated=bool(payload.get("estimated", True)),
-            budget_limit=_optional_int(payload.get("budget_limit")),
-            budget_remaining=_optional_int(payload.get("budget_remaining")),
-            budget_state=_budget_state(payload.get("budget_state")),
-            usage_source=_usage_source(payload.get("usage_source")),
+            total_tokens=total_tokens,
+            estimated=estimated,
+            budget_limit=budget_limit,
+            budget_remaining=budget_remaining,
+            budget_state=budget_state,
+            usage_source=usage_source,
             cost_usd=_optional_float(payload.get("cost_usd")),
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            cache_inconsistent=not consistent or payload.get("cache_inconsistent") is True,
         )
 
 
@@ -121,6 +163,61 @@ class GateResult:
     decision: Literal["pass", "retry", "escalate", "fail"] = "pass"
 
 
+def checked_cache_counts(
+    *, input_tokens: int | None, total_tokens: int, cache_read: Any, cache_write: Any
+) -> tuple[int | None, int | None, bool]:
+    """The cached parts of a normalized input, and whether they can be right.
+
+    Both are parts of ``input_tokens``, which is a part of ``total_tokens``. A
+    count that is no number or negative, or parts that are more than the whole,
+    make them all useless: the result is then ``(None, None, False)``. A count
+    that is absent is not wrong.
+    """
+    read, write = _cache_count(cache_read), _cache_count(cache_write)
+    if read is None and write is None and cache_read is None and cache_write is None:
+        return None, None, True
+    if (read is None and cache_read is not None) or (write is None and cache_write is not None):
+        return None, None, False
+    if (read or write) and not (read or 0) + (write or 0) <= (input_tokens or 0) <= total_tokens:
+        return None, None, False
+    return read, write, True
+
+
+def budget_tokens(
+    *, input_tokens: int | None, total_tokens: int, cache_read: Any = None, cache_write: Any = None
+) -> int:
+    """Tokens that count against a budget: all but those read from the cache.
+
+    An agent reads its whole conversation from the cache again on every turn.
+    Counted in full, that would use up a budget many times faster than the work
+    done or the money spent. Cache counts that cannot be right give no discount.
+    """
+    read, _, _ = checked_cache_counts(
+        input_tokens=input_tokens, total_tokens=total_tokens, cache_read=cache_read, cache_write=cache_write
+    )
+    return max(total_tokens - (read or 0), 0)
+
+
+def _cache_count(value: Any) -> int | None:
+    """A count of zero or more, or None."""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        return None
+    count = _optional_int(value)
+    return count if count is not None and count >= 0 else None
+
+
+def _budget_left(limit: int, counted: int) -> tuple[int, BudgetState]:
+    ratio = counted / limit if limit > 0 else 1.0
+    state: BudgetState = "ok"
+    if ratio >= 1.0:
+        state = "exhausted"
+    elif ratio >= 0.9:
+        state = "near_limit"
+    elif ratio >= 0.75:
+        state = "warning"
+    return max(limit - counted, 0), state
+
+
 def build_usage_record(
     *,
     provider_id: str,
@@ -139,6 +236,12 @@ def build_usage_record(
     It takes precedence over anything a pricing table would later compute
     (see src/runtime/pricing.py) — callers that don't have a self-reported
     cost should leave this as None and let cost resolution happen downstream.
+
+    ``input_tokens`` of the result is all input. Anthropic reports the cached
+    parts (``cache_read_input_tokens``, ``cache_creation_input_tokens``) beside
+    its ``input_tokens``, so they are added. A record is only an estimate if
+    input or output was not reported, if the payload says so itself, or if its
+    cache counts cannot be right (``cache_inconsistent``).
     """
     provider_family = provider_family or provider_id
     reported = reported_usage if isinstance(reported_usage, Mapping) else None
@@ -146,6 +249,17 @@ def build_usage_record(
     input_tokens = _optional_int(_usage_value(reported, "input_tokens", "prompt_tokens"))
     output_tokens = _optional_int(_usage_value(reported, "output_tokens", "completion_tokens"))
     total_tokens = _optional_int(_usage_value(reported, "total_tokens"))
+
+    cache_read = _usage_value(reported, "cache_read_input_tokens")
+    cache_write = _usage_value(reported, "cache_creation_input_tokens")
+    if input_tokens is not None:
+        input_tokens += (_cache_count(cache_read) or 0) + (_cache_count(cache_write) or 0)
+    if cache_read is None and cache_write is None:
+        # Already normalized: parts of input_tokens, not beside it.
+        cache_read = _usage_value(reported, "cache_read_tokens")
+        cache_write = _usage_value(reported, "cache_write_tokens")
+    if input_tokens is None:
+        cache_read = cache_write = None
 
     estimated_input = _estimate_token_count(prompt)
     estimated_output = _estimate_token_count(response_text)
@@ -166,32 +280,37 @@ def build_usage_record(
         used_reported = True
 
     if total_tokens is None:
-        total_tokens = max(input_tokens + output_tokens, estimated_input + estimated_output)
-        used_estimated = True
+        total_tokens = input_tokens + output_tokens
+        if used_estimated:
+            total_tokens = max(total_tokens, estimated_input + estimated_output)
     else:
         used_reported = True
 
+    cache_read, cache_write, consistent = checked_cache_counts(
+        input_tokens=input_tokens, total_tokens=total_tokens, cache_read=cache_read, cache_write=cache_write
+    )
+    if not consistent:
+        used_estimated = True
+
+    counted_tokens = total_tokens - (cache_read or 0)
     resolved_budget_limit = _optional_int(_usage_value(reported, "budget_limit", "budget"))
     if resolved_budget_limit is None:
         resolved_budget_limit = budget_limit
     resolved_budget_remaining = _optional_int(_usage_value(reported, "budget_remaining"))
     resolved_budget_state = _budget_state(_usage_value(reported, "budget_state"))
 
-    if resolved_budget_limit is not None and resolved_budget_remaining is None:
-        resolved_budget_remaining = max(resolved_budget_limit - total_tokens, 0)
+    if resolved_budget_limit is not None:
+        remaining, state = _budget_left(resolved_budget_limit, counted_tokens)
+        # What the payload says may rest on the impossible discount.
+        if resolved_budget_remaining is None or not consistent:
+            resolved_budget_remaining = remaining
+        if resolved_budget_state == "unknown" or not consistent:
+            resolved_budget_state = state
 
-    if resolved_budget_state == "unknown" and resolved_budget_limit is not None:
-        ratio = total_tokens / resolved_budget_limit if resolved_budget_limit > 0 else 1.0
-        if ratio >= 1.0:
-            resolved_budget_state = "exhausted"
-        elif ratio >= 0.9:
-            resolved_budget_state = "near_limit"
-        elif ratio >= 0.75:
-            resolved_budget_state = "warning"
-        else:
-            resolved_budget_state = "ok"
-
-    usage_source = _usage_source(_usage_value(reported, "usage_source"))
+    declared_source = _usage_value(reported, "usage_source")
+    usage_source = _usage_source(declared_source)
+    if declared_source in ("estimated", "mixed"):
+        used_estimated = True
     if usage_source == "estimated" and used_reported and used_estimated:
         usage_source = "mixed"
     elif usage_source == "estimated" and used_reported:
@@ -215,6 +334,9 @@ def build_usage_record(
         budget_state=resolved_budget_state,
         usage_source=usage_source,
         cost_usd=_optional_float(reported_cost_usd),
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        cache_inconsistent=not consistent or _usage_value(reported, "cache_inconsistent") is True,
     )
 
 
@@ -247,7 +369,7 @@ def _optional_int(value: Any) -> int | None:
         if value is None:
             return None
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

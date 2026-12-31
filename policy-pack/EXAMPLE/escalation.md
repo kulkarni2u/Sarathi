@@ -4,7 +4,8 @@ Retry budgets and auto-fix limits for Verify/Review quality loops.
 
 When a task's accumulated token usage reaches `max_total_tokens`, the engine
 pauses the task (resumable via `sarathi resume`) instead of letting it burn
-through the remaining phases unchecked.
+through the remaining phases unchecked. Input read from a provider's cache does
+not count: an agent reads its whole conversation again on every turn.
 
 ```yaml
 retry_budgets:

@@ -1,0 +1,53 @@
+{
+ "token_accounting": {
+  "provider_reported": {
+   "mode": "measured",
+   "input_tokens": 18012,
+   "output_tokens": 500,
+   "cache_read_tokens": 15000,
+   "cache_write_tokens": 3000,
+   "source": "provider_reported"
+  },
+  "sarathi_usage_record": {
+   "input_tokens": 12,
+   "output_tokens": 500,
+   "total_tokens": 13875,
+   "estimated": true,
+   "usage_source": "mixed",
+   "budget_state": "ok"
+  },
+  "sarathi_outcome_v1_mode": "estimated"
+ },
+ "retrieval": {
+  "task id and phase, as Sarathi's context adapter asks": {
+   "cases": 30,
+   "cases_with_a_match": 16,
+   "items_that_match": 31,
+   "items_by_trust_and_age_only": 161
+  },
+  "the same without the word Build": {
+   "cases": 30,
+   "cases_with_a_match": 0,
+   "items_that_match": 0,
+   "items_by_trust_and_age_only": 345
+  },
+  "the title, joined by underscores": {
+   "cases": 30,
+   "cases_with_a_match": 0,
+   "items_that_match": 0,
+   "items_by_trust_and_age_only": 345
+  },
+  "two names from the change, as the pilot asks": {
+   "cases": 30,
+   "cases_with_a_match": 23,
+   "items_that_match": 54,
+   "items_by_trust_and_age_only": 78
+  },
+  "the title as separate words, asked of the store itself": {
+   "cases": 30,
+   "cases_with_a_match": 28,
+   "items_that_match": 208
+  },
+  "the title as it is": "refused: Value error, task must not contain whitespace"
+ }
+}

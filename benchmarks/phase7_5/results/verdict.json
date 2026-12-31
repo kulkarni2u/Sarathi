@@ -1,0 +1,159 @@
+{
+ "versions": {
+  "python": "3.12.3",
+  "platform": "Linux",
+  "ncp_version": "1.9.7",
+  "ncp_cases_from": {
+   "commit": "a1ada7971e180e0aba1b8af70d270595b0f4c6fe",
+   "changed_files": []
+  },
+  "ncp_imported_from": {
+   "commit": "30400f92d83071ca14eab3a191beafd67c732e59",
+   "changed_files": []
+  },
+  "sarathi": {
+   "commit": "1dc5050faeb93de4649fa451e5b6dda33c45d9fe",
+   "note": "this commit and verdict.py, which came right after it"
+  }
+ },
+ "limit": 0.15,
+ "cases": 30,
+ "asked": {
+  "two names from the change, as frozen": {
+   "fixed_840": {
+    "input_tokens_mean": 4023.5,
+    "everything_optional_dropped": {
+     "input_tokens_dropped": 638.1,
+     "saving_at_most_by_output_tokens": {
+      "0": 0.1586,
+      "1000": 0.127,
+      "3000": 0.0909,
+      "6000": 0.0637
+     },
+     "limit_needs_output_tokens_below": 230,
+     "more_cases_it_must_solve_than_24_of_30": {
+      "1000": 1,
+      "3000": 2,
+      "6000": 3
+     }
+    },
+    "all_that_ncp_drops": {
+     "input_tokens_dropped": 413.7,
+     "saving_at_most_by_output_tokens": {
+      "0": 0.1028,
+      "1000": 0.0824,
+      "3000": 0.0589,
+      "6000": 0.0413
+     },
+     "limit_needs_output_tokens_below": null,
+     "more_cases_it_must_solve_than_24_of_30": {
+      "1000": 2,
+      "3000": 3,
+      "6000": 4
+     }
+    }
+   },
+   "fixed_4000": {
+    "input_tokens_mean": 4814.8,
+    "everything_optional_dropped": {
+     "input_tokens_dropped": 1434.3,
+     "saving_at_most_by_output_tokens": {
+      "0": 0.2979,
+      "1000": 0.2467,
+      "3000": 0.1835,
+      "6000": 0.1326
+     },
+     "limit_needs_output_tokens_below": 4747,
+     "more_cases_it_must_solve_than_24_of_30": {
+      "1000": 0,
+      "3000": 0,
+      "6000": 1
+     }
+    },
+    "all_that_ncp_drops": {
+     "input_tokens_dropped": 101.2,
+     "saving_at_most_by_output_tokens": {
+      "0": 0.021,
+      "1000": 0.0174,
+      "3000": 0.0129,
+      "6000": 0.0094
+     },
+     "limit_needs_output_tokens_below": null,
+     "more_cases_it_must_solve_than_24_of_30": {
+      "1000": 4,
+      "3000": 4,
+      "6000": 4
+     }
+    }
+   }
+  },
+  "task id, phase and title": {
+   "fixed_840": {
+    "input_tokens_mean": 4093.9,
+    "everything_optional_dropped": {
+     "input_tokens_dropped": 717.4,
+     "saving_at_most_by_output_tokens": {
+      "0": 0.1752,
+      "1000": 0.1408,
+      "3000": 0.1011,
+      "6000": 0.0711
+     },
+     "limit_needs_output_tokens_below": 689,
+     "more_cases_it_must_solve_than_24_of_30": {
+      "1000": 1,
+      "3000": 2,
+      "6000": 3
+     }
+    },
+    "all_that_ncp_drops": {
+     "input_tokens_dropped": 345.6,
+     "saving_at_most_by_output_tokens": {
+      "0": 0.0844,
+      "1000": 0.0678,
+      "3000": 0.0487,
+      "6000": 0.0342
+     },
+     "limit_needs_output_tokens_below": null,
+     "more_cases_it_must_solve_than_24_of_30": {
+      "1000": 3,
+      "3000": 3,
+      "6000": 4
+     }
+    }
+   },
+   "fixed_4000": {
+    "input_tokens_mean": 6367.2,
+    "everything_optional_dropped": {
+     "input_tokens_dropped": 2990.9,
+     "saving_at_most_by_output_tokens": {
+      "0": 0.4697,
+      "1000": 0.406,
+      "3000": 0.3193,
+      "6000": 0.2418
+     },
+     "limit_needs_output_tokens_below": 13572,
+     "more_cases_it_must_solve_than_24_of_30": {
+      "1000": 0,
+      "3000": 0,
+      "6000": 0
+     }
+    },
+    "all_that_ncp_drops": {
+     "input_tokens_dropped": 908.8,
+     "saving_at_most_by_output_tokens": {
+      "0": 0.1427,
+      "1000": 0.1234,
+      "3000": 0.097,
+      "6000": 0.0735
+     },
+     "limit_needs_output_tokens_below": null,
+     "more_cases_it_must_solve_than_24_of_30": {
+      "1000": 1,
+      "3000": 2,
+      "6000": 3
+     }
+    }
+   }
+  }
+ }
+}

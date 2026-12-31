@@ -33,6 +33,7 @@ try:
     from ..agent_roles import PHASE_AGENT_ROLE_KEYS
     from ...permissions import PermissionMode
     from ..workspace_evidence import attach_workspace_evidence, snapshot_workspace
+    from .claude_usage import ClaudeSessions
     from .registry import (
         NativeProviderSpec,
         SdkTransportSpec,
@@ -48,6 +49,7 @@ except ImportError:
     from runtime.agent_roles import PHASE_AGENT_ROLE_KEYS
     from permissions import PermissionMode
     from runtime.workspace_evidence import attach_workspace_evidence, snapshot_workspace
+    from runtime.providers.claude_usage import ClaudeSessions
     from runtime.providers.registry import (
         NativeProviderSpec,
         SdkTransportSpec,
@@ -300,8 +302,10 @@ def _run_claude(*, path: str, workspace_root: str, request: DispatchRequest) -> 
     if model:
         command.extend(["--model", model])
     session_id = request.constraints.get("claude_session_id")
-    if isinstance(session_id, str) and session_id:
+    resumed = isinstance(session_id, str) and bool(session_id)
+    if resumed:
         command.extend(["--resume", session_id])
+    session_before = _CLAUDE_SESSIONS.total(session_id) if resumed else None
     try:
         completed = _run_cli_process(
             command,
@@ -326,7 +330,12 @@ def _run_claude(*, path: str, workspace_root: str, request: DispatchRequest) -> 
     envelope_artifacts: dict[str, Any] = {}
     if envelope is not None:
         message = envelope["message"]
-        reported_usage = envelope.get("usage")
+        call = _CLAUDE_SESSIONS.finish(envelope, resumed=resumed, before=session_before)
+        reported_usage = call.usage
+        if resumed and envelope.get("total_cost_usd") is not None:
+            # The CLI's total covers the session. What this call cost is below.
+            envelope_artifacts["claude_session_cost_usd"] = envelope["total_cost_usd"]
+        envelope["total_cost_usd"] = call.cost_usd
         for env_key, artifact_key in (
             ("session_id", "claude_session_id"),
             ("total_cost_usd", "total_cost_usd"),
@@ -575,6 +584,9 @@ def _opencode_poll_reply(base_url: str, session_id: str, timeout: int = 30) -> s
     raise TimeoutError(f"No assistant reply within {timeout}s")
 
 
+_CLAUDE_SESSIONS = ClaudeSessions()
+
+
 def _parse_claude_envelope(raw_output: str) -> dict[str, Any] | None:
     """Parse a Claude Code --output-format json envelope into normalized fields.
 
@@ -598,6 +610,7 @@ def _parse_claude_envelope(raw_output: str) -> dict[str, Any] | None:
         "message": str(result).strip() if result is not None else "",
         "is_error": bool(envelope.get("is_error")),
         "usage": usage if isinstance(usage, dict) else None,
+        "model_usage": envelope.get("modelUsage"),
         "session_id": envelope.get("session_id"),
         "total_cost_usd": envelope.get("total_cost_usd"),
         "num_turns": envelope.get("num_turns"),
@@ -714,8 +727,9 @@ def _normalize_native_response(
             dispatch_id=request.task_id,
             prompt=request.prompt,
             response_text=message,
-            reported_usage=(
-                parsed.get("usage") if isinstance(parsed.get("usage"), dict) else reported_usage
+            # The provider's own count, if there is one, before one that is part of the message.
+            reported_usage=reported_usage or (
+                parsed.get("usage") if isinstance(parsed.get("usage"), dict) else None
             ),
         )
         return DispatchResponse(

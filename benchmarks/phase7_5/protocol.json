@@ -1,0 +1,22 @@
+{
+ "schema": 1,
+ "status": "proposed, not approved",
+ "pins": {
+  "neural-context-protocol": "a1ada7971e180e0aba1b8af70d270595b0f4c6fe",
+  "sarathi": "a2c51e96e5b287b01566264119273ad866ce2521"
+ },
+ "task_class": "pr_review.small",
+ "backend": "sqlite",
+ "cases": {"seed": 75, "held_out": 30, "held_out_clean": 6, "calibration_max": 60},
+ "context": {"max_tokens": 840, "k": 12, "min_samples": 30, "embedding": false},
+ "model": {
+  "provider": "claude-cli", "model": "claude-opus-5-6", "effort": "medium", "max_output_tokens": 16000,
+  "timeout_seconds": 300, "cli_budget_usd": 0.40, "max_usd_per_call": 0.80,
+  "usd_per_million": {"input": 4.0, "output": 20.0, "cache_write_factor": 1.25}
+ },
+ "retry_limit": 1,
+ "grading": {"line_tolerance": 3},
+ "limits": {
+  "min_pairs": 30, "min_saving": 0.15, "max_success_drop": 0.02, "max_p95_ratio": 1.10, "max_p95_ms": 90000
+ }
+}

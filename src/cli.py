@@ -578,8 +578,9 @@ def _usage_summary_line(task: TaskContext) -> str | None:
     budget_remaining = None
     budget_state = "unknown"
     if budget_limit is not None:
-        budget_remaining = max(budget_limit - total_tokens, 0)
-        ratio = total_tokens / budget_limit if budget_limit > 0 else 1.0
+        counted_tokens = sum(record.budget_tokens for record in records)
+        budget_remaining = max(budget_limit - counted_tokens, 0)
+        ratio = counted_tokens / budget_limit if budget_limit > 0 else 1.0
         if ratio >= 1.0:
             budget_state = "exhausted"
         elif ratio >= 0.9:

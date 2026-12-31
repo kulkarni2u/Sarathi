@@ -1670,6 +1670,17 @@ class Engine:
         attempt_id = str(attempt_meta["attempt_id"])
         record_id = f"out_{scope.run_id}_{attempt_id.replace(':', '_')}"
         served_items = set(attempt_meta.get("served_item_ids") or ())
+        def _filter_served(raw_ids: list[Any] | tuple[Any, ...]) -> tuple[str, ...]:
+            if not served_items:
+                return ()
+            return tuple(
+                dict.fromkeys(
+                    clean
+                    for item in raw_ids
+                    if (clean := str(item).strip()) and clean in served_items
+                )
+            )
+
         used_ids: tuple[str, ...] | None = None
         verified_ids: tuple[str, ...] | None = None
         if self.ncp_outcome_ledger is not None and hasattr(self.ncp_outcome_ledger, "attempt_attribution"):
@@ -1677,20 +1688,26 @@ class Engine:
             raw_used = attr.get("used_ids")
             raw_verified = attr.get("verified_ids")
             if raw_used is not None:
-                used_ids = tuple(i for i in raw_used if i in served_items) if served_items else ()
+                used_ids = _filter_served(raw_used)
             if raw_verified is not None:
-                verified_ids = tuple(i for i in raw_verified if i in served_items) if served_items else ()
-        # Also allow explicit item-level attribution on phase_result.artifacts without ever falling back to delivery.
+                verified_ids = _filter_served(raw_verified)
+        # Allow explicit item-level attribution on phase_result.artifacts (and nested Build
+        # dispatch_artifacts['used_ids']) without ever falling back to delivery or treating
+        # provider self-reports as independent verification.
         artifacts = getattr(phase_result, "artifacts", None)
         if isinstance(artifacts, Mapping):
             if used_ids is None and "used_ids" in artifacts and isinstance(artifacts["used_ids"], (list, tuple)):
-                used_ids = tuple(
-                    str(i) for i in artifacts["used_ids"] if str(i) in served_items
-                ) if served_items else ()
+                used_ids = _filter_served(artifacts["used_ids"])
+            if used_ids is None and getattr(phase_result, "phase", None) == Phase.BUILD:
+                dispatch_artifacts = artifacts.get("dispatch_artifacts")
+                if (
+                    isinstance(dispatch_artifacts, Mapping)
+                    and "used_ids" in dispatch_artifacts
+                    and isinstance(dispatch_artifacts["used_ids"], (list, tuple))
+                ):
+                    used_ids = _filter_served(dispatch_artifacts["used_ids"])
             if verified_ids is None and "verified_ids" in artifacts and isinstance(artifacts["verified_ids"], (list, tuple)):
-                verified_ids = tuple(
-                    str(i) for i in artifacts["verified_ids"] if str(i) in served_items
-                ) if served_items else ()
+                verified_ids = _filter_served(artifacts["verified_ids"])
 
         is_replay = bool(self.phase7_flags.replay_mode)
         summary = reporter.emit_attempt_outcome(

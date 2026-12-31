@@ -2261,3 +2261,218 @@ def test_round4_p12_contradictory_callback_vs_retrieval_record_excluded(tmp_path
     assert ok_sum["matched_pairs"] == 30
     assert ok_sum["variant_conflicts"] == 0
     assert ok_sum["recommendation"] == "eligible_for_checkpoint"
+
+
+def test_round5_build_dispatch_artifacts_used_ids_normal_engine_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Round 5 P1: Engine maps nested Build dispatch_artifacts['used_ids'] cleanly without carryover."""
+    import httpx
+
+    from src.dispatch import DispatchResponse
+    from src.engine import Complexity, Engine, PersistenceManager, Phase, TaskContext
+
+    _store, _cfg, handlers, _ledger_path = _setup_real_ncp_handlers(tmp_path)
+    handlers["ncp_write_memory"]({
+        "chunk_id": "p1",
+        "content": "Required policy: verify before merge.",
+        "layer": "semantic",
+        "src": "user_verified",
+        "written_by": "owner",
+        "pipeline_id": "pr-review",
+    })
+    handlers["ncp_write_memory"]({
+        "chunk_id": "optional_unused",
+        "content": "Optional background note about legacy retries and partitions.",
+        "layer": "semantic",
+        "src": "tool_result",
+        "written_by": "sarathi",
+        "pipeline_id": "pr-review",
+    })
+
+    pack_dir = tmp_path / "policy-pack"
+    pack_dir.mkdir(exist_ok=True)
+    (pack_dir / "escalation.md").write_text(
+        "```yaml\nbudget:\n  max_total_tokens: 5000\n```\n", encoding="utf-8"
+    )
+    paused_pack_dir = tmp_path / "policy-pack-paused"
+    paused_pack_dir.mkdir(exist_ok=True)
+    (paused_pack_dir / "escalation.md").write_text(
+        "```yaml\nbudget:\n  max_total_tokens: 5000\ngraph_execution:\n  step_limit: 1\n  pause_on_incomplete_graph: true\n```\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(Engine, "_probe_ncp", lambda _self: True)
+    monkeypatch.setattr(Engine, "_validate_ncp_available", lambda _self, *_a, **_k: None)
+
+    class _JsonResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    def _route_mcp(_url: str, **kw: Any) -> _JsonResp:
+        req = kw["json"]
+        params = req.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name not in handlers:
+            return _JsonResp({"jsonrpc": "2.0", "id": req.get("id", 1), "error": {"code": -32601, "message": name}})
+        res = handlers[name](args)
+        return _JsonResp({
+            "jsonrpc": "2.0",
+            "id": req.get("id", 1),
+            "result": {"content": [{"type": "text", "text": json.dumps(res)}], "isError": False},
+        })
+
+    monkeypatch.setattr(httpx, "post", _route_mcp)
+
+    captured_outcomes: list[dict[str, Any]] = []
+
+    def _capture_report(payload: dict[str, Any]) -> dict[str, Any]:
+        captured_outcomes.append(payload["record"])
+        return handlers["ncp_intelligence_report"](payload)
+
+    def _make_engine(tasks_subdir: str, dispatcher: Any, policy_dir: Path = pack_dir) -> Engine:
+        eng = Engine(
+            policy_pack_path=str(policy_dir),
+            dispatcher=dispatcher,
+            ncp_enabled=True,
+            ncp_mode="mcp",
+            phase7_flags=Phase7FeatureFlags(outcome_v1_enabled=True),
+            phase7_context_handler=handlers["ncp_get_context"],
+            phase7_report_fn=_capture_report,
+        )
+        eng.persistence = PersistenceManager(storage_path=str(tmp_path / tasks_subdir))
+        return eng
+
+    class _BuildArtifactDispatcher:
+        def __init__(self, build_artifacts_seq: list[dict[str, Any]], *, two_step_plan: bool = False) -> None:
+            self._build_artifacts_seq = list(build_artifacts_seq)
+            self._build_idx = 0
+            self._two_step_plan = two_step_plan
+
+        def dispatch(self, request: Any) -> DispatchResponse:
+            if request.phase == "Build":
+                artifacts = dict(self._build_artifacts_seq[min(self._build_idx, len(self._build_artifacts_seq) - 1)])
+                self._build_idx += 1
+                return DispatchResponse(
+                    success=True,
+                    outputs={"summary": "ok"},
+                    evidence={"ok": True},
+                    artifacts=artifacts,
+                )
+            if request.phase == "Plan" and self._two_step_plan:
+                return DispatchResponse(
+                    success=True,
+                    outputs={
+                        "implementation_plan": {"steps": ["step 1", "step 2"], "checkpoints": ["cp1", "cp2"]},
+                        "effort_estimate": 2,
+                    },
+                    evidence={"checkpoint_list": True, "dependency_map": True, "rollback_plan": True},
+                    artifacts={"changed_files": ["plan.md"]},
+                )
+            return DispatchResponse(
+                success=True,
+                outputs={"summary": "ok"},
+                evidence={"ok": True},
+                artifacts={"changed_files": ["other.py"]},
+            )
+
+    def _run_one(name: str, artifacts: dict[str, Any]) -> tuple[dict[str, Any], TaskContext]:
+        captured_outcomes.clear()
+        eng = _make_engine(f"tasks_{name}", _BuildArtifactDispatcher([artifacts]))
+        task = TaskContext(
+            task_id=f"t_{name}",
+            description=f"Round 5 {name}",
+            complexity=Complexity.LOW,
+            pipeline_id="pr-review",
+            workspace_id="w1",
+            project_id="demo",
+            phase7_state={"required_ids": ["p1"]},
+        )
+        eng.run_task(task)
+        assert len(captured_outcomes) == 1
+        return captured_outcomes[0]["payload"], task
+
+    # 1. Explicit list with duplicate + unserved ID + provider self-reported verified_ids:
+    #    retain only served used_ids ["p1"], exclude optional_unused & not_served, keep verified_ids null.
+    out_explicit, task_explicit = _run_one(
+        "r5_explicit",
+        {"changed_files": ["a.py"], "used_ids": ["p1", "not_served", "p1"], "verified_ids": ["p1"]},
+    )
+    build_res = next(pr for pr in task_explicit.phase_results if pr.phase == Phase.BUILD)
+    assert build_res.artifacts["dispatch_artifacts"]["used_ids"] == ["p1", "not_served", "p1"]
+    assert out_explicit["used_ids"] == ["p1"], f"expected ['p1'], got {out_explicit['used_ids']!r}"
+    assert "optional_unused" not in out_explicit["used_ids"]
+    assert out_explicit["verified_ids"] is None
+
+    # 2. Omitted used_ids -> null (never inferred from delivery).
+    out_omitted, _ = _run_one("r5_omitted", {"changed_files": ["a.py"]})
+    assert out_omitted["used_ids"] is None
+    assert out_omitted["verified_ids"] is None
+
+    # 3. Confirmed empty list [] -> stays [] (distinct from null).
+    out_empty, _ = _run_one("r5_empty", {"changed_files": ["a.py"], "used_ids": []})
+    assert out_empty["used_ids"] == []
+    assert out_empty["verified_ids"] is None
+
+    # 4. Second Build attempt on same task (via normal Engine run_task + resume_task):
+    #    attempt 1 reports ["p1"], attempt 2 omits used_ids -> attempt 2 must emit null (no carryover).
+    captured_outcomes.clear()
+    multi_disp = _BuildArtifactDispatcher(
+        [
+            {"changed_files": ["a.py"], "used_ids": ["p1"]},
+            {"changed_files": ["b.py"]},
+        ],
+        two_step_plan=True,
+    )
+    eng_multi = _make_engine("tasks_r5_multi", multi_disp, policy_dir=paused_pack_dir)
+    task_multi = TaskContext(
+        task_id="t_r5_multi",
+        description="Round 5 multi-attempt no carryover",
+        complexity=Complexity.HIGH,
+        pipeline_id="pr-review",
+        workspace_id="w1",
+        project_id="demo",
+        phase7_state={"required_ids": ["p1"]},
+    )
+    eng_multi.run_task(task_multi)
+    assert len(captured_outcomes) == 1, f"expected 1 outcome after paused Build:1, got {len(captured_outcomes)}"
+    reloaded = eng_multi.persistence.load_task("t_r5_multi")
+    assert reloaded is not None
+    assert reloaded.stop_reason == "paused_for_checkpoint" or reloaded.phase_results[-1].artifacts.get("pause_execution") is True
+    eng_multi.resume_task(reloaded)
+    assert len(captured_outcomes) == 2, f"expected 2 outcomes after resumed Build:2, got {len(captured_outcomes)}"
+    att1_out = captured_outcomes[0]["payload"]
+    att2_out = captured_outcomes[1]["payload"]
+    assert att1_out["attempt_id"] == "Build:1"
+    assert att1_out["used_ids"] == ["p1"]
+    assert att1_out["verified_ids"] is None
+    assert att2_out["attempt_id"] == "Build:2"
+    assert att2_out["used_ids"] is None
+    assert att2_out["verified_ids"] is None
+
+    # 5. Explicit attempt-level ledger empty list [] is preserved over nested Build report ["p1"].
+    captured_outcomes.clear()
+    eng_prec = _make_engine("tasks_r5_prec", _BuildArtifactDispatcher([{"used_ids": ["p1"]}]))
+    t_prec = TaskContext(
+        task_id="t_r5_prec",
+        description="Round 5 precedence check",
+        complexity=Complexity.LOW,
+        pipeline_id="pr-review",
+        workspace_id="w1",
+        project_id="demo",
+        phase7_state={"required_ids": ["p1"]},
+    )
+    assert eng_prec.ncp_outcome_ledger is not None
+    eng_prec.ncp_outcome_ledger.begin(t_prec.task_id)
+    eng_prec.ncp_outcome_ledger.record_attempt_used("Build:1", [])
+    eng_prec.run_task(t_prec)
+    assert len(captured_outcomes) == 1
+    assert captured_outcomes[0]["payload"]["used_ids"] == []
+    assert captured_outcomes[0]["payload"]["verified_ids"] is None

@@ -364,6 +364,8 @@ def build_phase7_comparison_stats(
             "missing_arms": entry.get("missing_arms", 0),
             "duplicate_arms": entry.get("duplicate_arms", 0),
             "mismatched_arms": entry.get("mismatched_arms", 0),
+            "variant_conflicts": entry.get("variant_conflicts", 0),
+            "unverified_variants": entry.get("unverified_variants", 0),
             "measured_coverage_complete": bool(entry.get("measured_coverage_complete", False)),
             "label": entry.get("label", "exploratory"),
             "fixed_tokens_per_success": fixed.get("tokens_per_success"),

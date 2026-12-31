@@ -1594,6 +1594,12 @@ class Engine:
         if served_variant is None and retrieval is not None:
             served_variant = retrieval.variant
         served_item_ids = [item.item_id for item in retrieval.items] if retrieval is not None else []
+        if (
+            self.ncp_outcome_ledger is not None
+            and hasattr(self.ncp_outcome_ledger, "note_delivered")
+            and served_item_ids
+        ):
+            self.ncp_outcome_ledger.note_delivered(attempt_id, served_item_ids)
         context_digest = hashlib.sha256((ctx_text or "").encode("utf-8")).hexdigest()
         attempt_meta: dict[str, Any] = {
             "attempt_id": attempt_id,
@@ -1664,13 +1670,27 @@ class Engine:
         attempt_id = str(attempt_meta["attempt_id"])
         record_id = f"out_{scope.run_id}_{attempt_id.replace(':', '_')}"
         served_items = set(attempt_meta.get("served_item_ids") or ())
-        if self.ncp_outcome_ledger is not None:
-            snap = self.ncp_outcome_ledger.retrieval_snapshot()
-            used_ids = tuple(i for i in snap["used_ids"] if i in served_items) if served_items else None
-            verified_ids = tuple(i for i in snap["verified_ids"] if i in served_items) if served_items else None
-        else:
-            used_ids = None
-            verified_ids = None
+        used_ids: tuple[str, ...] | None = None
+        verified_ids: tuple[str, ...] | None = None
+        if self.ncp_outcome_ledger is not None and hasattr(self.ncp_outcome_ledger, "attempt_attribution"):
+            attr = self.ncp_outcome_ledger.attempt_attribution(attempt_id)
+            raw_used = attr.get("used_ids")
+            raw_verified = attr.get("verified_ids")
+            if raw_used is not None:
+                used_ids = tuple(i for i in raw_used if i in served_items) if served_items else ()
+            if raw_verified is not None:
+                verified_ids = tuple(i for i in raw_verified if i in served_items) if served_items else ()
+        # Also allow explicit item-level attribution on phase_result.artifacts without ever falling back to delivery.
+        artifacts = getattr(phase_result, "artifacts", None)
+        if isinstance(artifacts, Mapping):
+            if used_ids is None and "used_ids" in artifacts and isinstance(artifacts["used_ids"], (list, tuple)):
+                used_ids = tuple(
+                    str(i) for i in artifacts["used_ids"] if str(i) in served_items
+                ) if served_items else ()
+            if verified_ids is None and "verified_ids" in artifacts and isinstance(artifacts["verified_ids"], (list, tuple)):
+                verified_ids = tuple(
+                    str(i) for i in artifacts["verified_ids"] if str(i) in served_items
+                ) if served_items else ()
 
         is_replay = bool(self.phase7_flags.replay_mode)
         summary = reporter.emit_attempt_outcome(

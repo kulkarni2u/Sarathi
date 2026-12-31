@@ -64,6 +64,10 @@ class NCPOutcomeLedger:
         self._produced: dict[str, None] = {}
         self._retrieval_ids: dict[str, None] = {}
         self._verified: dict[str, None] = {}
+        # Attempt-scoped outcome.v1 attribution (strictly separate from task-level _consumed).
+        self._delivered: dict[str, dict[str, None]] = {}
+        self._attempt_used: dict[str, list[str] | None] = {}
+        self._attempt_verified: dict[str, list[str] | None] = {}
 
     @property
     def task_id(self) -> str | None:
@@ -78,6 +82,9 @@ class NCPOutcomeLedger:
                 self._produced.clear()
                 self._retrieval_ids.clear()
                 self._verified.clear()
+                self._delivered.clear()
+                self._attempt_used.clear()
+                self._attempt_verified.clear()
             self._task_id = task_id
 
     def note_consumed(self, chunk_ids: list[str]) -> None:
@@ -103,13 +110,65 @@ class NCPOutcomeLedger:
             self._retrieval_ids[clean] = None
 
     def note_verified(self, item_ids: Sequence[str]) -> None:
-        """Record IDs independently verified during the active task/attempt."""
+        """Record IDs independently verified during the active task."""
         with self._lock:
             for item_id in item_ids:
                 clean = str(item_id).strip()
                 if clean:
                     self._verified.pop(clean, None)
                     self._verified[clean] = None
+
+    def note_delivered(self, attempt_id: str, item_ids: Sequence[str]) -> None:
+        """Record IDs delivered to ``attempt_id`` (NEVER treated as used or verified)."""
+        with self._lock:
+            bucket = self._delivered.setdefault(attempt_id, {})
+            for item_id in item_ids:
+                clean = str(item_id).strip()
+                if clean:
+                    bucket.pop(clean, None)
+                    bucket[clean] = None
+
+    def record_attempt_used(self, attempt_id: str, item_ids: Sequence[str] | None) -> None:
+        """Record confirmed reading/citation/use evidence for ``attempt_id``.
+
+        ``None`` marks usage unknown; ``[]`` records a confirmed empty set.
+        """
+        with self._lock:
+            if item_ids is None:
+                self._attempt_used[attempt_id] = None
+            else:
+                self._attempt_used[attempt_id] = list(
+                    dict.fromkeys(str(item).strip() for item in item_ids if str(item).strip())
+                )
+
+    def record_attempt_verified(self, attempt_id: str, item_ids: Sequence[str] | None) -> None:
+        """Record independent verification evidence for ``attempt_id``.
+
+        ``None`` marks verification unknown; ``[]`` records a confirmed empty set.
+        """
+        with self._lock:
+            if item_ids is None:
+                self._attempt_verified[attempt_id] = None
+            else:
+                self._attempt_verified[attempt_id] = list(
+                    dict.fromkeys(str(item).strip() for item in item_ids if str(item).strip())
+                )
+
+    def attempt_attribution(self, attempt_id: str) -> dict[str, list[str] | None]:
+        """Return attempt-specific ``delivered_ids``, ``used_ids``, and ``verified_ids``.
+
+        Never falls back to task-level ``_consumed`` (delivered) IDs: unobserved
+        usage and verification stay ``None``.
+        """
+        with self._lock:
+            delivered = list(self._delivered.get(attempt_id, {}))
+            used = self._attempt_used.get(attempt_id, None)
+            verified = self._attempt_verified.get(attempt_id, None)
+            return {
+                "delivered_ids": delivered,
+                "used_ids": list(used) if used is not None else None,
+                "verified_ids": list(verified) if verified is not None else None,
+            }
 
     def retrieval_snapshot(self) -> dict[str, list[str]]:
         """Return retrieval, consumed (used), and verified IDs for ``outcome.v1``."""
@@ -135,6 +194,9 @@ class NCPOutcomeLedger:
             self._produced.clear()
             self._retrieval_ids.clear()
             self._verified.clear()
+            self._delivered.clear()
+            self._attempt_used.clear()
+            self._attempt_verified.clear()
             self._task_id = None
             return result
 

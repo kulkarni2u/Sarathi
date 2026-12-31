@@ -1901,3 +1901,363 @@ def test_round3_p13_missing_served_variant_never_becomes_candidate_pair(tmp_path
     assert ok_sum["recommendation"] == "eligible_for_checkpoint"
 
 
+# ---------------------------------------------------------------------------
+# Round 4 regression tests (P1.1, P1.2)
+# ---------------------------------------------------------------------------
+
+
+def test_round4_p11_delivery_alone_never_credits_used_or_verified_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Round 4 P1.1: Delivery alone yields null used_ids/verified_ids; attempt attribution stays isolated."""
+    from src.dispatch import DispatchResponse
+    from src.engine import Complexity, Engine, PersistenceManager, TaskContext
+
+    _store, _cfg, handlers, _ledger_path = _setup_real_ncp_handlers(tmp_path)
+    handlers["ncp_write_memory"]({
+        "chunk_id": "p1",
+        "content": "Required policy: verify before merge.",
+        "layer": "semantic",
+        "src": "user_verified",
+        "written_by": "owner",
+        "pipeline_id": "pr-review",
+    })
+    handlers["ncp_write_memory"]({
+        "chunk_id": "optional_unused",
+        "content": "Optional background note about legacy retries and partitions.",
+        "layer": "semantic",
+        "src": "tool_result",
+        "written_by": "sarathi",
+        "pipeline_id": "pr-review",
+    })
+    pack_dir = tmp_path / "policy-pack"
+    pack_dir.mkdir(exist_ok=True)
+    (pack_dir / "escalation.md").write_text(
+        "```yaml\nbudget:\n  max_total_tokens: 5000\n```\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(Engine, "_probe_ncp", lambda _self: True)
+    monkeypatch.setattr(Engine, "_validate_ncp_available", lambda _self, *_a, **_k: None)
+
+    import httpx
+
+    class _JsonResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    def _route_mcp(_url: str, **kw: Any) -> _JsonResp:
+        req = kw["json"]
+        params = req.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name not in handlers:
+            return _JsonResp({"jsonrpc": "2.0", "id": req.get("id", 1), "error": {"code": -32601, "message": name}})
+        res = handlers[name](args)
+        return _JsonResp({
+            "jsonrpc": "2.0",
+            "id": req.get("id", 1),
+            "result": {"content": [{"type": "text", "text": json.dumps(res)}], "isError": False},
+        })
+
+    monkeypatch.setattr(httpx, "post", _route_mcp)
+
+    captured_outcomes: list[dict[str, Any]] = []
+
+    def _capture_report(payload: dict[str, Any]) -> dict[str, Any]:
+        captured_outcomes.append(payload["record"])
+        return handlers["ncp_intelligence_report"](payload)
+
+    def _make_engine(tasks_subdir: str, dispatcher: Any) -> Engine:
+        eng = Engine(
+            policy_pack_path=str(pack_dir),
+            dispatcher=dispatcher,
+            ncp_enabled=True,
+            ncp_mode="mcp",
+            phase7_flags=Phase7FeatureFlags(outcome_v1_enabled=True),
+            phase7_context_handler=handlers["ncp_get_context"],
+            phase7_report_fn=_capture_report,
+        )
+        eng.persistence = PersistenceManager(storage_path=str(tmp_path / tasks_subdir))
+        return eng
+
+    class _NoEvidenceDispatcher:
+        def dispatch(self, request: Any) -> DispatchResponse:
+            return DispatchResponse(
+                success=True,
+                outputs={"summary": "ok"},
+                evidence={"ok": True},
+                artifacts={"changed_files": ["a.py"]},
+            )
+
+    # 1. Delivery alone: p1 and optional_unused delivered, NO usage or verification report -> BOTH null!
+    eng1 = _make_engine("tasks_r4_delivery", _NoEvidenceDispatcher())
+    t1 = TaskContext(
+        task_id="t_r4_delivery",
+        description="Task with delivered optional_unused and no evidence",
+        complexity=Complexity.LOW,
+        pipeline_id="pr-review",
+        workspace_id="w1",
+        project_id="demo",
+        phase7_state={"required_ids": ["p1"]},
+    )
+    eng1.run_task(t1)
+    assert len(captured_outcomes) == 1
+    out1 = captured_outcomes[0]["payload"]
+    assert out1["used_ids"] is None, f"expected null used_ids on delivery alone, got {out1['used_ids']!r}"
+    assert out1["verified_ids"] is None, f"expected null verified_ids on delivery alone, got {out1['verified_ids']!r}"
+    # Existing task-level trust ledger still tracks delivered/consumed chunks.
+    assert eng1.ncp_outcome_ledger is not None
+
+    # 2. Attempt 1 confirms use of ["p1"] ONLY and separate independent verification of ["p1"].
+    from src.engine import Phase, PhaseResult
+    from src.protected_execution import ProtectedExecutionPolicy
+
+    eng2 = _make_engine("tasks_r4_attr", _NoEvidenceDispatcher())
+    t2 = TaskContext(
+        task_id="t_r4_attr",
+        description="Task with explicit per-attempt attribution",
+        complexity=Complexity.LOW,
+        pipeline_id="pr-review",
+        workspace_id="w1",
+        project_id="demo",
+        phase7_state={"required_ids": ["p1"]},
+    )
+    pe_policy = ProtectedExecutionPolicy()
+    assert eng2.ncp_outcome_ledger is not None
+    eng2.ncp_outcome_ledger.begin(t2.task_id)
+    # Seed retrieval with both p1 and optional_unused delivered.
+    _ctx, ret, _m = eng2.context_adapter.call_traced_context(
+        {"agent_id": "s.builder", "role": "build", "task": t2.task_id, "slot": "Build", "intent": f"build:{t2.task_id}", "pipeline_id": "pr-review", "k": 4, "max_tokens": 700},
+        trace={"task_id": t2.task_id, "run_id": "r_attr", "task_class": "codegen/patch", "variant": "fixed", "required_ids": ["p1"]},
+        expected_scope=ConnectionScope(workspace_id="w1", project_id="demo", pipeline_id="pr-review"),
+        handler=handlers["ncp_get_context"],
+    )
+    assert ret is not None
+    served_ids = [item.item_id for item in ret.items]
+    assert "p1" in served_ids and "optional_unused" in served_ids
+    # Task-level trust ledger STILL got consumed ids!
+    assert "p1" in eng2.ncp_outcome_ledger.snapshot()["consumed"]
+    assert "optional_unused" in eng2.ncp_outcome_ledger.snapshot()["consumed"]
+
+    t2.phase7_state = {"run_id": "r_attr", "attempt_seq": 1, "attempts": {}, "outcomes": {}, "required_ids": ["p1"]}
+    att1 = {
+        "attempt_id": "Build:1",
+        "retrieval_id": ret.retrieval_id,
+        "variant": "fixed",
+        "served_item_ids": served_ids,
+    }
+    # Record confirmed use of p1 only AND separate independent verification event for p1 only.
+    eng2.ncp_outcome_ledger.record_attempt_used("Build:1", ["p1"])
+    eng2.ncp_outcome_ledger.record_attempt_verified("Build:1", ["p1"])
+    captured_outcomes.clear()
+    eng2._phase7_record_attempt_outcome(t2, att1, PhaseResult(phase=Phase.BUILD, outcome="pass"), 50.0, pe_policy)
+    assert len(captured_outcomes) == 1
+    assert captured_outcomes[0]["payload"]["used_ids"] == ["p1"]
+    assert captured_outcomes[0]["payload"]["verified_ids"] == ["p1"]
+
+    # 3. Second attempt on the same task with NO usage/verification report must NOT inherit attempt 1!
+    att2 = {
+        "attempt_id": "Build:2",
+        "retrieval_id": ret.retrieval_id,
+        "variant": "fixed",
+        "served_item_ids": served_ids,
+    }
+    captured_outcomes.clear()
+    eng2._phase7_record_attempt_outcome(t2, att2, PhaseResult(phase=Phase.BUILD, outcome="pass"), 50.0, pe_policy)
+    assert len(captured_outcomes) == 1
+    assert captured_outcomes[0]["payload"]["used_ids"] is None
+    assert captured_outcomes[0]["payload"]["verified_ids"] is None
+
+    # 4. Explicit confirmed empty set [] stays [] (distinct from null unknown).
+    att3 = {
+        "attempt_id": "Build:3",
+        "retrieval_id": ret.retrieval_id,
+        "variant": "fixed",
+        "served_item_ids": served_ids,
+    }
+    eng2.ncp_outcome_ledger.record_attempt_used("Build:3", [])
+    eng2.ncp_outcome_ledger.record_attempt_verified("Build:3", [])
+    captured_outcomes.clear()
+    eng2._phase7_record_attempt_outcome(t2, att3, PhaseResult(phase=Phase.BUILD, outcome="pass"), 50.0, pe_policy)
+    assert len(captured_outcomes) == 1
+    assert captured_outcomes[0]["payload"]["used_ids"] == []
+    assert captured_outcomes[0]["payload"]["verified_ids"] == []
+
+
+def test_round4_p12_contradictory_callback_vs_retrieval_record_excluded(tmp_path: Path):
+    """Round 4 P1.2: Contradictory served_variant vs retrieval_record excludes pairs & withholds eligibility."""
+    _store, _cfg, handlers, _ledger_path = _setup_real_ncp_handlers(
+        tmp_path / "r4_p12_conflict", candidate_enabled=False
+    )
+    handlers["ncp_write_memory"]({
+        "chunk_id": "p1",
+        "content": "Required policy: verify before merge.",
+        "layer": "semantic",
+        "src": "user_verified",
+        "written_by": "owner",
+        "pipeline_id": "pr-review",
+    })
+    conn_scope = ConnectionScope(workspace_id="w1", project_id="demo", pipeline_id="pr-review")
+    adapter = NCPContextAdapter(mode="direct", default_pipeline_id="pr-review")
+    base_args = {
+        "agent_id": "s.pravaha", "role": "build", "task": "t1", "slot": "Review",
+        "intent": "review_pr", "pipeline_id": "pr-review", "k": 4, "max_tokens": 700,
+    }
+    specs = [
+        FrozenTaskSpec.create(
+            task_id=f"c4_{i}", run_id=f"c4r_{i}", observable_scope="src/app.py",
+            change_type="patch", replay_set_id="rset_r4_p12",
+            scope=EnvelopeScope(
+                workspace_id="w1", project_id="demo", pipeline_id="pr-review",
+                task_id=f"c4_{i}", run_id=f"c4r_{i}",
+            ),
+        )
+        for i in range(30)
+    ]
+
+    # Case 1: All 30 candidate arms lie (served_variant=req_variant="candidate", ret.variant="fixed").
+    def _conflicting_exec(spec: FrozenTaskSpec, req_variant: Any, _g: ReplayIsolationGuard) -> ReplayRunResult:
+        _ctx, ret, _meta = adapter.call_traced_context(
+            {**base_args, "task": spec.task_id},
+            trace={
+                "task_id": spec.task_id, "run_id": spec.run_id,
+                "task_class": spec.task_class, "variant": req_variant, "required_ids": ["p1"],
+            },
+            expected_scope=conn_scope, handler=handlers["ncp_get_context"],
+        )
+        assert ret is not None
+        assert ret.variant == "fixed"
+        return ReplayRunResult(
+            result="success",
+            retrieval_ids=(ret.retrieval_id,),
+            used_ids=("p1",),
+            verified_ids=("p1",),
+            retries=0,
+            corrections=0,
+            elapsed_ms=100.0 if req_variant == "fixed" else 90.0,
+            usage=UsageBreakdown(
+                mode="measured",
+                input_tokens=800 if req_variant == "fixed" else 600,
+                output_tokens=200,
+            ),
+            cache_state="cold",
+            served_variant=req_variant,
+            retrieval_record=ret,
+        )
+
+    conflict_records = PairedReplayRunner().run_pairs(specs, _conflicting_exec)
+    conflict_sum = summarize_paired_results(conflict_records, min_pairs=30)["codegen/patch"]
+    assert conflict_sum["matched_pairs"] == 0
+    assert conflict_sum["variant_conflicts"] == 30
+    assert "variant_conflict" in conflict_sum["reasons"]
+    assert conflict_sum["recommendation"] != "eligible_for_checkpoint"
+
+    # Case 2: 1 conflicting pair among 30 -> 29 valid pairs, NOT eligible!
+    from src.ncp_adapter.intelligence_v1 import parse_retrieval_v1
+
+    def _make_ret(spec: FrozenTaskSpec, rid: str, variant: str):
+        return parse_retrieval_v1({
+            "kind": "retrieval",
+            "schema_version": 1,
+            "record_id": rid,
+            "workspace_id": spec.scope.workspace_id,
+            "project_id": spec.scope.project_id,
+            "pipeline_id": spec.scope.pipeline_id,
+            "task_id": spec.scope.task_id,
+            "run_id": spec.scope.run_id,
+            "occurred_at": "2026-12-30T10:00:00Z",
+            "payload": {
+                "policy_version": "fixed/1",
+                "budget_tokens": 700,
+                "estimate_method": "chars_div4",
+                "variant": variant,
+                "items": [],
+            },
+        })
+
+    def _one_conflict_exec(spec: FrozenTaskSpec, req_variant: Any, _g: ReplayIsolationGuard) -> ReplayRunResult:
+        is_bad = spec.task_id == "c4_0" and req_variant == "candidate"
+        rid = f"r_{spec.task_id}_{req_variant}"
+        ret = _make_ret(spec, rid, "fixed" if is_bad else req_variant)
+        return ReplayRunResult(
+            result="success",
+            retrieval_ids=(rid,),
+            used_ids=("p1",),
+            verified_ids=("p1",),
+            retries=0,
+            corrections=0,
+            elapsed_ms=100.0 if req_variant == "fixed" else 90.0,
+            usage=UsageBreakdown(
+                mode="measured",
+                input_tokens=800 if req_variant == "fixed" else 600,
+                output_tokens=200,
+            ),
+            cache_state="cold",
+            served_variant=req_variant,
+            retrieval_record=ret,
+        )
+
+    one_bad_records = PairedReplayRunner().run_pairs(specs, _one_conflict_exec)
+    one_bad_sum = summarize_paired_results(one_bad_records, min_pairs=30)["codegen/patch"]
+    assert one_bad_sum["matched_pairs"] == 29
+    assert one_bad_sum["variant_conflicts"] == 1
+    assert "variant_conflict" in one_bad_sum["reasons"]
+    assert one_bad_sum["recommendation"] != "eligible_for_checkpoint"
+
+    # Case 3: retrieval_record from wrong retrieval_id / wrong scope is rejected as conflict.
+    def _wrong_scope_exec(spec: FrozenTaskSpec, req_variant: Any, _g: ReplayIsolationGuard) -> ReplayRunResult:
+        rid = f"r_ok_{spec.task_id}_{req_variant}"
+        wrong_ret = _make_ret(spec, "r_someone_else", req_variant)
+        return ReplayRunResult(
+            result="success",
+            retrieval_ids=(rid,),
+            used_ids=("p1",),
+            verified_ids=("p1",),
+            retries=0,
+            corrections=0,
+            elapsed_ms=100.0,
+            usage=UsageBreakdown(mode="measured", input_tokens=800, output_tokens=200),
+            cache_state="cold",
+            served_variant=req_variant,
+            retrieval_record=wrong_ret,
+        )
+
+    ws_records = PairedReplayRunner().run_pairs([specs[0]], _wrong_scope_exec)
+    ws_sum = summarize_paired_results(ws_records, min_pairs=1)["codegen/patch"]
+    assert ws_sum["matched_pairs"] == 0
+    assert ws_sum["variant_conflicts"] >= 1
+    assert "variant_conflict" in ws_sum["reasons"]
+    assert ws_sum["recommendation"] != "eligible_for_checkpoint"
+
+    # Case 4: Positive control — agreeing callback & valid retrieval_record yields 30 pairs & eligible.
+    def _valid_exec(spec: FrozenTaskSpec, req_variant: Any, _g: ReplayIsolationGuard) -> ReplayRunResult:
+        rid = f"r_good_{spec.task_id}_{req_variant}"
+        ret = _make_ret(spec, rid, req_variant)
+        return ReplayRunResult(
+            result="success",
+            retrieval_ids=(rid,),
+            used_ids=("p1",),
+            verified_ids=("p1",),
+            retries=0,
+            corrections=0,
+            elapsed_ms=100.0 if req_variant == "fixed" else 90.0,
+            usage=UsageBreakdown(
+                mode="measured",
+                input_tokens=800 if req_variant == "fixed" else 600,
+                output_tokens=200,
+            ),
+            cache_state="cold",
+            served_variant=req_variant,
+            retrieval_record=ret,
+        )
+
+    ok_records = PairedReplayRunner().run_pairs(specs, _valid_exec)
+    ok_sum = summarize_paired_results(ok_records, min_pairs=30)["codegen/patch"]
+    assert ok_sum["matched_pairs"] == 30
+    assert ok_sum["variant_conflicts"] == 0
+    assert ok_sum["recommendation"] == "eligible_for_checkpoint"

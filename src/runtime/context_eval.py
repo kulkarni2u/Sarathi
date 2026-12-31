@@ -209,6 +209,10 @@ class PairedReplayRecord:
     cache_state: CacheState = "cold"
     requested_variant: Literal["fixed", "candidate"] = "fixed"
     policy_version: str | None = None
+    variant_conflict: bool = False
+    variant_conflict_reason: str | None = None
+    callback_variant: str | None = None
+    retrieval_variant: str | None = None
 
 
 class PairedReplayRunner:
@@ -226,15 +230,53 @@ class PairedReplayRunner:
     @staticmethod
     def _resolve_observed_variant(
         run_out: ReplayRunResult,
-    ) -> Literal["deployment", "fixed", "candidate", "unknown"]:
-        if run_out.served_variant in ("deployment", "fixed", "candidate"):
-            return run_out.served_variant
+        spec: FrozenTaskSpec,
+    ) -> tuple[
+        Literal["deployment", "fixed", "candidate", "unknown"],
+        bool,
+        str | None,
+        str | None,
+        str | None,
+    ]:
+        """Compare callback ``served_variant`` against validated ``retrieval_record``.
+
+        Returns ``(observed_variant, conflict, reason, callback_variant, retrieval_variant)``.
+        Never substitutes ``requested_variant`` and never lets a callback override
+        a contradictory or mismatched retrieval record.
+        """
+        valid_variants = ("deployment", "fixed", "candidate")
+        cb_raw = run_out.served_variant
+        cb_variant: str | None = cb_raw if cb_raw in valid_variants else None
+
         ret = run_out.retrieval_record
+        rec_variant: str | None = None
         if ret is not None:
-            rec_variant = getattr(ret, "variant", None)
-            if rec_variant in ("deployment", "fixed", "candidate"):
-                return rec_variant
-        return "unknown"
+            ret_id = getattr(ret, "retrieval_id", None)
+            ret_scope = getattr(ret, "scope", None)
+            id_ok = isinstance(ret_id, str) and ret_id in run_out.retrieval_ids
+            scope_ok = ret_scope == spec.scope
+            if not id_ok or not scope_ok:
+                raw_rv = getattr(ret, "variant", None)
+                return (
+                    "unknown",
+                    True,
+                    "retrieval_record_mismatch",
+                    cb_variant,
+                    raw_rv if raw_rv in valid_variants else None,
+                )
+            raw_rv = getattr(ret, "variant", None)
+            if raw_rv in valid_variants:
+                rec_variant = raw_rv
+
+        if cb_variant is not None and rec_variant is not None:
+            if cb_variant != rec_variant:
+                return ("unknown", True, "callback_retrieval_conflict", cb_variant, rec_variant)
+            return (cb_variant, False, None, cb_variant, rec_variant)  # type: ignore[return-value]
+        if rec_variant is not None:
+            return (rec_variant, False, None, cb_variant, rec_variant)  # type: ignore[return-value]
+        if cb_variant is not None:
+            return (cb_variant, False, None, cb_variant, None)  # type: ignore[return-value]
+        return ("unknown", False, None, None, None)
 
     def run_pairs(
         self,
@@ -249,10 +291,16 @@ class PairedReplayRunner:
             )
             for position, requested_variant in enumerate(order):
                 run_out = execute_fn(spec, requested_variant, self.guard)
-                # NEVER substitute requested_variant when the observed variant is missing.
-                observed_variant = self._resolve_observed_variant(run_out)
+                # Compare both callback and validated retrieval_record; NEVER substitute requested_variant.
+                (
+                    observed_variant,
+                    variant_conflict,
+                    conflict_reason,
+                    cb_variant,
+                    rec_variant,
+                ) = self._resolve_observed_variant(run_out, spec)
                 policy_version = run_out.policy_version
-                if policy_version is None and run_out.retrieval_record is not None:
+                if policy_version is None and run_out.retrieval_record is not None and not variant_conflict:
                     policy_version = getattr(run_out.retrieval_record, "policy_version", None)
                 cache_state = run_out.resolved_cache_state()
                 attempt_id = f"{spec.run_id}:{requested_variant}:p{idx}"
@@ -291,6 +339,10 @@ class PairedReplayRunner:
                         outcome=outcome,
                         dedup_status=dedup.status,
                         cache_state=cache_state,
+                        variant_conflict=variant_conflict,
+                        variant_conflict_reason=conflict_reason,
+                        callback_variant=cb_variant,
+                        retrieval_variant=rec_variant,
                     )
                 )
         return records
@@ -413,12 +465,15 @@ def summarize_paired_results(
         served_variant_counts: dict[str, int] = {"fixed": 0, "candidate": 0, "unknown": 0, "other": 0}
         variant_downgrades = 0
         unverified_variants = 0
+        conflicted_pair_keys: set[tuple[str, str, int]] = set()
         for rec in class_records:
+            key = (rec.replay_set_id, rec.freeze_digest, rec.pair_index)
+            if rec.variant_conflict:
+                conflicted_pair_keys.add(key)
             if rec.variant == "unknown":
                 unverified_variants += 1
             elif rec.variant != rec.requested_variant:
                 variant_downgrades += 1
-            key = (rec.replay_set_id, rec.freeze_digest, rec.pair_index)
             bucket = groups.setdefault(key, {"fixed": [], "candidate": [], "other": []})
             if rec.variant in ("fixed", "candidate"):
                 bucket[rec.variant].append(rec)
@@ -434,11 +489,15 @@ def summarize_paired_results(
         missing_arms = 0
         duplicate_arms = 0
         mismatched_arms = 0
+        variant_conflicts = len(conflicted_pair_keys)
 
-        for _key, arms in sorted(groups.items()):
+        for key, arms in sorted(groups.items()):
             fixed_list = arms["fixed"]
             cand_list = arms["candidate"]
             other_list = arms["other"]
+            if key in conflicted_pair_keys:
+                mismatched_arms += max(1, len(other_list))
+                continue
             if other_list:
                 mismatched_arms += len(other_list)
                 continue
@@ -504,6 +563,9 @@ def summarize_paired_results(
 
         if supported_classes is not None and task_class not in supported_classes:
             reasons.append("unsupported_class")
+        if variant_conflicts > 0:
+            reasons.append("variant_conflict")
+            exploratory = True
         if unverified_variants > 0:
             reasons.append("unverified_variant")
             exploratory = True
@@ -571,6 +633,7 @@ def summarize_paired_results(
             "duplicate_arms": duplicate_arms,
             "mismatched_arms": mismatched_arms,
             "variant_downgrades": variant_downgrades,
+            "variant_conflicts": variant_conflicts,
             "unverified_variants": unverified_variants,
             "served_variant_counts": served_variant_counts,
             "fixed_policy_versions": sorted({r.policy_version for r in matched_fixed if r.policy_version}),

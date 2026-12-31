@@ -775,6 +775,7 @@ def _workspace_budget_summary(dispatches: list[dict[str, Any]]) -> dict[str, Any
         return None
 
     total_tokens = sum(record.total_tokens for record in records)
+    counted_tokens = sum(record.budget_tokens for record in records)
     budget_limits = [record.budget_limit for record in records if record.budget_limit is not None]
     budget_limit = sum(budget_limits) if budget_limits else None
 
@@ -785,11 +786,11 @@ def _workspace_budget_summary(dispatches: list[dict[str, Any]]) -> dict[str, Any
         if remaining_values and len(remaining_values) == len(records_with_limit):
             budget_remaining = sum(remaining_values)
         else:
-            budget_remaining = max(budget_limit - total_tokens, 0)
+            budget_remaining = max(budget_limit - counted_tokens, 0)
 
     budget_state = _worst_budget_state(records)
     if budget_state == "unknown" and budget_limit is not None:
-        ratio = total_tokens / budget_limit if budget_limit > 0 else 1.0
+        ratio = counted_tokens / budget_limit if budget_limit > 0 else 1.0
         if ratio >= 1.0:
             budget_state = "exhausted"
         elif ratio >= 0.9:

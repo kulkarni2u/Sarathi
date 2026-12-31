@@ -55,6 +55,15 @@ class UsageRecord:
     # src/runtime/pricing.py); self-reported always wins. Optional and
     # defaulted so existing constructors/serialization keep working.
     cost_usd: float | None = None
+    # Parts of ``input_tokens``, when the provider reports them. Reading from
+    # the cache is far cheaper than other input. None means "not reported".
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+
+    @property
+    def budget_tokens(self) -> int:
+        """What this dispatch counts against a token budget (see :func:`budget_tokens`)."""
+        return budget_tokens(self.total_tokens, self.cache_read_tokens)
 
     def to_artifact(self) -> dict[str, Any]:
         return {
@@ -70,6 +79,8 @@ class UsageRecord:
             "budget_state": self.budget_state,
             "usage_source": self.usage_source,
             "cost_usd": self.cost_usd,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
         }
 
     @classmethod
@@ -94,6 +105,8 @@ class UsageRecord:
             budget_state=_budget_state(payload.get("budget_state")),
             usage_source=_usage_source(payload.get("usage_source")),
             cost_usd=_optional_float(payload.get("cost_usd")),
+            cache_read_tokens=_optional_int(payload.get("cache_read_tokens")),
+            cache_write_tokens=_optional_int(payload.get("cache_write_tokens")),
         )
 
 
@@ -121,6 +134,16 @@ class GateResult:
     decision: Literal["pass", "retry", "escalate", "fail"] = "pass"
 
 
+def budget_tokens(total_tokens: int, cache_read_tokens: int | None) -> int:
+    """Tokens that count against a budget: all but those read from the cache.
+
+    An agent reads its whole conversation from the cache again on every turn.
+    Counted in full, that would use up a budget many times faster than the work
+    done or the money spent.
+    """
+    return max(total_tokens - (cache_read_tokens or 0), 0)
+
+
 def build_usage_record(
     *,
     provider_id: str,
@@ -139,6 +162,11 @@ def build_usage_record(
     It takes precedence over anything a pricing table would later compute
     (see src/runtime/pricing.py) — callers that don't have a self-reported
     cost should leave this as None and let cost resolution happen downstream.
+
+    ``input_tokens`` of the result is all input. Anthropic reports the cached
+    parts (``cache_read_input_tokens``, ``cache_creation_input_tokens``) beside
+    its ``input_tokens``, so they are added. A record is only an estimate if
+    input or output was not reported, or if the payload says so itself.
     """
     provider_family = provider_family or provider_id
     reported = reported_usage if isinstance(reported_usage, Mapping) else None
@@ -146,6 +174,17 @@ def build_usage_record(
     input_tokens = _optional_int(_usage_value(reported, "input_tokens", "prompt_tokens"))
     output_tokens = _optional_int(_usage_value(reported, "output_tokens", "completion_tokens"))
     total_tokens = _optional_int(_usage_value(reported, "total_tokens"))
+
+    cache_read = _optional_int(_usage_value(reported, "cache_read_input_tokens"))
+    cache_write = _optional_int(_usage_value(reported, "cache_creation_input_tokens"))
+    if input_tokens is not None:
+        input_tokens += (cache_read or 0) + (cache_write or 0)
+    if cache_read is None and cache_write is None:
+        # Already normalized: parts of input_tokens, not beside it.
+        cache_read = _optional_int(_usage_value(reported, "cache_read_tokens"))
+        cache_write = _optional_int(_usage_value(reported, "cache_write_tokens"))
+    if input_tokens is None:
+        cache_read = cache_write = None
 
     estimated_input = _estimate_token_count(prompt)
     estimated_output = _estimate_token_count(response_text)
@@ -166,11 +205,13 @@ def build_usage_record(
         used_reported = True
 
     if total_tokens is None:
-        total_tokens = max(input_tokens + output_tokens, estimated_input + estimated_output)
-        used_estimated = True
+        total_tokens = input_tokens + output_tokens
+        if used_estimated:
+            total_tokens = max(total_tokens, estimated_input + estimated_output)
     else:
         used_reported = True
 
+    counted_tokens = budget_tokens(total_tokens, cache_read)
     resolved_budget_limit = _optional_int(_usage_value(reported, "budget_limit", "budget"))
     if resolved_budget_limit is None:
         resolved_budget_limit = budget_limit
@@ -178,10 +219,10 @@ def build_usage_record(
     resolved_budget_state = _budget_state(_usage_value(reported, "budget_state"))
 
     if resolved_budget_limit is not None and resolved_budget_remaining is None:
-        resolved_budget_remaining = max(resolved_budget_limit - total_tokens, 0)
+        resolved_budget_remaining = max(resolved_budget_limit - counted_tokens, 0)
 
     if resolved_budget_state == "unknown" and resolved_budget_limit is not None:
-        ratio = total_tokens / resolved_budget_limit if resolved_budget_limit > 0 else 1.0
+        ratio = counted_tokens / resolved_budget_limit if resolved_budget_limit > 0 else 1.0
         if ratio >= 1.0:
             resolved_budget_state = "exhausted"
         elif ratio >= 0.9:
@@ -191,7 +232,10 @@ def build_usage_record(
         else:
             resolved_budget_state = "ok"
 
-    usage_source = _usage_source(_usage_value(reported, "usage_source"))
+    declared_source = _usage_value(reported, "usage_source")
+    usage_source = _usage_source(declared_source)
+    if declared_source in ("estimated", "mixed"):
+        used_estimated = True
     if usage_source == "estimated" and used_reported and used_estimated:
         usage_source = "mixed"
     elif usage_source == "estimated" and used_reported:
@@ -215,6 +259,8 @@ def build_usage_record(
         budget_state=resolved_budget_state,
         usage_source=usage_source,
         cost_usd=_optional_float(reported_cost_usd),
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
     )
 
 

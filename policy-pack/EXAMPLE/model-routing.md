@@ -62,7 +62,9 @@ at all. This `pricing:` mapping lets the runtime (`src/runtime/pricing.py`)
 compute a `cost_usd` for any provider from its token usage instead. It is
 looked up by `(provider, model)`, with each provider's `default` entry used
 when the exact model isn't listed; a provider/model with no entry here stays
-unpriced (`cost_usd: null`), it does not default to zero.
+unpriced (`cost_usd: null`), it does not default to zero. An entry can also
+have `cache_read_per_mtok` and `cache_write_per_mtok`; without them, cached
+input is priced like other input, which is too high for reads.
 
 **The numbers below are illustrative placeholders, not current prices** —
 provider pricing changes over time and varies by tier/region. Set your own

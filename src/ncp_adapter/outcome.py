@@ -508,6 +508,7 @@ def derive_usage_breakdown(
     input_total = 0
     output_total = 0
     total = 0
+    cache_totals: dict[str, int] = {}
     planning_total = 0
     verification_total = 0
     retry_total = 0
@@ -543,6 +544,10 @@ def derive_usage_breakdown(
         input_total += inp
         output_total += out
         total += tot
+        for name in ("cache_read_tokens", "cache_write_tokens"):
+            cached = usage.get(name)
+            if type(cached) is int and cached >= 0:
+                cache_totals[name] = cache_totals.get(name, 0) + cached
         if phase_label in planning_phases:
             planning_total += tot
         if phase_label in verification_phases:
@@ -584,6 +589,8 @@ def derive_usage_breakdown(
             input_tokens=input_total,
             output_tokens=output_total,
             total_tokens=total,
+            cache_read_tokens=cache_totals.get("cache_read_tokens"),
+            cache_write_tokens=cache_totals.get("cache_write_tokens"),
             planning_tokens=planning_total,
             verification_tokens=verification_total,
             retry_tokens=retry_total,
@@ -594,6 +601,8 @@ def derive_usage_breakdown(
         input_tokens=input_total,
         output_tokens=output_total,
         total_tokens=total,
+        cache_read_tokens=cache_totals.get("cache_read_tokens"),
+        cache_write_tokens=cache_totals.get("cache_write_tokens"),
         planning_tokens=planning_total,
         verification_tokens=verification_total,
         retry_tokens=retry_total,

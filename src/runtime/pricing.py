@@ -24,6 +24,10 @@ class ModelPrice:
 
     input_per_mtok: float
     output_per_mtok: float
+    # Cached input. Without a price of its own it costs as much as other input,
+    # which is too much for reads: an upper bound rather than a gap.
+    cache_read_per_mtok: float | None = None
+    cache_write_per_mtok: float | None = None
 
 
 class PricingTable:
@@ -90,7 +94,12 @@ def _parse_price(price_cfg: Any) -> ModelPrice | None:
     output_per_mtok = _non_negative_float(price_cfg.get("output_per_mtok"))
     if input_per_mtok is None or output_per_mtok is None:
         return None
-    return ModelPrice(input_per_mtok=input_per_mtok, output_per_mtok=output_per_mtok)
+    return ModelPrice(
+        input_per_mtok=input_per_mtok,
+        output_per_mtok=output_per_mtok,
+        cache_read_per_mtok=_non_negative_float(price_cfg.get("cache_read_per_mtok")),
+        cache_write_per_mtok=_non_negative_float(price_cfg.get("cache_write_per_mtok")),
+    )
 
 
 def _non_negative_float(value: Any) -> float | None:
@@ -121,6 +130,11 @@ def resolve_cost(
         return None
     input_tokens = usage.input_tokens or 0
     output_tokens = usage.output_tokens or 0
-    cost = (input_tokens / 1_000_000) * price.input_per_mtok
+    cache_read, cache_write = usage.cache_read_tokens or 0, usage.cache_write_tokens or 0
+    read_price = price.input_per_mtok if price.cache_read_per_mtok is None else price.cache_read_per_mtok
+    write_price = price.input_per_mtok if price.cache_write_per_mtok is None else price.cache_write_per_mtok
+    cost = (max(input_tokens - cache_read - cache_write, 0) / 1_000_000) * price.input_per_mtok
+    cost += (cache_read / 1_000_000) * read_price
+    cost += (cache_write / 1_000_000) * write_price
     cost += (output_tokens / 1_000_000) * price.output_per_mtok
     return cost

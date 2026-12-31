@@ -1,0 +1,123 @@
+{
+  "fixture_set": "sarathi_phase8_synthetic",
+  "version": 1,
+  "note": "Synthetic Phase 8B mock cases used until NCP Phase 8A publishes updated intelligence_v1 schemas and fixtures.",
+  "base_commits": {
+    "sarathi": "81c578b",
+    "ncp": "6963c3a"
+  },
+  "scope": {
+    "workspace_id": "w_synth",
+    "project_id": "proj_payments",
+    "pipeline_id": "pipe_partitions",
+    "task_id": "task_p8",
+    "run_id": "run_origin_1"
+  },
+  "f04_conflict_250_vs_500": {
+    "subject_key": "partition_count",
+    "finding_250": {
+      "kind": "finding",
+      "schema_version": 1,
+      "record_id": "fnd_part_250",
+      "workspace_id": "w_synth",
+      "project_id": "proj_payments",
+      "pipeline_id": "pipe_partitions",
+      "task_id": "task_p8",
+      "run_id": "run_origin_1",
+      "occurred_at": "2026-12-31T10:00:00Z",
+      "payload": {
+        "claim": "Payments table uses 250 partitions.",
+        "sources": [
+          {
+            "source_id": "src_schema_cfg",
+            "scope": "proj_payments",
+            "revision": "rev_10",
+            "authority": "team_db"
+          }
+        ],
+        "origin_run_id": "run_origin_1",
+        "effective_at": "2026-12-31T10:00:00Z",
+        "valid_until": "2027-01-31T00:00:00Z",
+        "verification_method": "local_check",
+        "status": "active",
+        "subject_key": "partition_count",
+        "value": 250,
+        "authority_proven": false,
+        "scope_proven": true,
+        "effective_time_proven": true,
+        "high_impact": true
+      }
+    },
+    "finding_500_unproven": {
+      "kind": "finding",
+      "schema_version": 1,
+      "record_id": "fnd_part_500_unproven",
+      "workspace_id": "w_synth",
+      "project_id": "proj_payments",
+      "pipeline_id": "pipe_partitions",
+      "task_id": "task_p8",
+      "run_id": "run_origin_2",
+      "occurred_at": "2026-12-31T11:00:00Z",
+      "payload": {
+        "claim": "Payments table uses 500 partitions.",
+        "sources": [
+          {
+            "source_id": "src_ops_note",
+            "scope": "proj_payments",
+            "revision": "rev_11"
+          }
+        ],
+        "origin_run_id": "run_origin_2",
+        "effective_at": "2026-12-31T11:00:00Z",
+        "valid_until": "2027-01-31T00:00:00Z",
+        "verification_method": "local_check",
+        "status": "active",
+        "subject_key": "partition_count",
+        "value": 500,
+        "authority_proven": false,
+        "scope_proven": true,
+        "effective_time_proven": true,
+        "high_impact": true
+      }
+    },
+    "finding_500_proven": {
+      "kind": "finding",
+      "schema_version": 1,
+      "record_id": "fnd_part_500_proven",
+      "workspace_id": "w_synth",
+      "project_id": "proj_payments",
+      "pipeline_id": "pipe_partitions",
+      "task_id": "task_p8",
+      "run_id": "run_origin_3",
+      "occurred_at": "2026-12-31T12:00:00Z",
+      "payload": {
+        "claim": "Payments table uses 500 partitions.",
+        "sources": [
+          {
+            "source_id": "src_prod_ddl",
+            "scope": "proj_payments",
+            "revision": "rev_12",
+            "authority": "dba_owner"
+          }
+        ],
+        "origin_run_id": "run_origin_3",
+        "effective_at": "2026-12-31T12:00:00Z",
+        "valid_until": "2027-01-31T00:00:00Z",
+        "verification_method": "local_check",
+        "status": "active",
+        "subject_key": "partition_count",
+        "value": 500,
+        "supersedes_finding_id": "fnd_part_250",
+        "authority_proven": true,
+        "scope_proven": true,
+        "effective_time_proven": true,
+        "high_impact": true
+      }
+    }
+  },
+  "f05_revocation_and_isolation": {
+    "other_workspace_id": "w_foreign",
+    "secret_claim_marker": "CONFIDENTIAL_DO_NOT_LEAK_4291",
+    "secret_source_marker": "PRIVATE_SOURCE_9981"
+  }
+}

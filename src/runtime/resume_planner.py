@@ -377,11 +377,15 @@ def plan_selective_resume(
     expected_dependency_map: Mapping[str, Sequence[str]] | None = None,
     current_output_fingerprints: Mapping[str, str] | None = None,
     current_graph_revision: int | None = None,
+    finding_status_by_node: Mapping[str, str | bool | None] | None = None,
+    finding_conflicts_by_node: Mapping[str, bool] | None = None,
 ) -> ResumePlan:
     """Compute a deterministic selective resume plan in dependency order.
 
     ``live_input_revisions`` must come from a read made now. Values restored with the task are what
     was true when it was saved; pass ``None`` if nothing newer could be read.
+    Verified findings never substitute for live input coverage, ``contract_set_id``,
+    human approvals, or durable claim checks.
     """
     started = time.monotonic()
     graph_rev = (
@@ -481,6 +485,15 @@ def plan_selective_resume(
                 "REVIEW",
                 "incomplete_graph",
                 "Graph dependencies are incomplete or cyclic. Pause and publish a fresh plan before executing.",
+            )
+            continue
+
+        # 2b. Phase 8B unresolved finding conflicts pause both completed and pending work.
+        if finding_conflicts_by_node and finding_conflicts_by_node.get(nid) is True:
+            _record(
+                "REVIEW",
+                "finding_conflict_unresolved",
+                "Conflicting findings remain unresolved; preserve both and pause for human review.",
             )
             continue
 
@@ -636,6 +649,19 @@ def plan_selective_resume(
             )
             continue
         evidence_invalid = raw_evidence is False or raw_evidence in ("stale", "expired", "invalid", "contested")
+
+        # 9b. Phase 8B finding status check (never substitutes for live inputs/approvals/claims).
+        if finding_status_by_node is not None and nid in finding_status_by_node:
+            f_status = finding_status_by_node[nid]
+            if f_status in ("revoked", "expired", "rejected", "disputed", "unresolved", "unavailable", False, None):
+                _record(
+                    "REVIEW",
+                    "finding_conflict_unresolved"
+                    if f_status == "disputed"
+                    else f"finding_{f_status if isinstance(f_status, str) else 'invalid'}",
+                    "Referenced finding is revoked, expired, disputed, or unresolved; pause for review.",
+                )
+                continue
 
         # 10. Approval check for approval-gated steps.
         if approval_required:

@@ -211,6 +211,11 @@ class Phase6Runtime:
         deliver_diagnostic_fn: DiagnosticDeliverFn | None = None,
         on_advisory: Callable[[AdvisoryNotice], bool | None] | None = None,
         on_graph_updated: Callable[[dict[str, Any]], None] | None = None,
+        finding_verifier_fn: Callable[[Mapping[str, Any]], tuple[str, str]] | None = None,
+        finding_conflicts_fn: Callable[[], Mapping[str, bool]] | None = None,
+        finding_status_fn: Callable[[], Mapping[str, str | bool | None]] | None = None,
+        alert_deduplicator: Any = None,
+        shared_reuse_enabled: bool = True,
     ) -> None:
         self.client = client
         self.store = store
@@ -226,6 +231,11 @@ class Phase6Runtime:
         self._approvals_fn = approvals_fn
         self._live_contract_revision_fn = live_contract_revision_fn
         self._planned_contract_set_id_fn = planned_contract_set_id_fn
+        self._finding_verifier_fn = finding_verifier_fn
+        self._finding_conflicts_fn = finding_conflicts_fn
+        self._finding_status_fn = finding_status_fn
+        self._alert_deduplicator = alert_deduplicator
+        self.shared_reuse_enabled = bool(shared_reuse_enabled)
         self._verified_inputs: dict[str, dict[str, int | str]] = {}
         # Steps restored as completed have not been checked by this process yet.
         self._restored_steps_checked = False
@@ -255,6 +265,7 @@ class Phase6Runtime:
             "disabled" if not self.flags.subscriptions_enabled else "unavailable"
         )
         self._last_recheck_outcome: RecheckOutcome | None = None
+        self._rollback_history: list[dict[str, Any]] = []
 
     @property
     def is_running(self) -> bool:
@@ -502,6 +513,8 @@ class Phase6Runtime:
         )
         live_rev = self._current_live_revision(outcome)
         live_identity = outcome.status_result.contract_set_id if outcome.status_result is not None else None
+        finding_conflicts = dict(self._finding_conflicts_fn()) if self._finding_conflicts_fn is not None else None
+        finding_statuses = dict(self._finding_status_fn()) if self._finding_status_fn is not None else None
 
         expected_rev = int(graph.get("graph_revision", 0) or 0)
         plan = plan_selective_resume(
@@ -517,6 +530,8 @@ class Phase6Runtime:
             approval_status_by_node=live_approvals or None,
             claim_status_by_node=live_claims or None,
             current_graph_revision=expected_rev,
+            finding_status_by_node=finding_statuses,
+            finding_conflicts_by_node=finding_conflicts,
         )
         with self._lock:
             self._last_plan = plan
@@ -558,6 +573,43 @@ class Phase6Runtime:
         if self._on_graph_updated is not None:
             self._on_graph_updated(updated)
         return updated
+
+    def suspend_shared_reuse(self, *, reason_code: str) -> dict[str, Any]:
+        """Rollback helper: disable shared reuse, keep audit history, leave protected work paused."""
+        with self._lock:
+            self.shared_reuse_enabled = False
+            self._pending_recheck_triggered = True
+            entry = {
+                "event": "shared_reuse_suspended",
+                "reason_code": reason_code,
+                "task_id": self.task_id,
+                "shared_reuse_enabled": False,
+                "protected_work_paused": True,
+            }
+            self._rollback_history.append(entry)
+            return dict(entry)
+
+    def emit_deduplicated_alert(
+        self,
+        *,
+        surface: str,
+        conflict_or_event_id: str,
+        reason_code: str,
+        preserved_finding_ids: Sequence[str] = (),
+        deliver_fn: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Emit a redacted, restart-deduplicated alert across CLI, web, or simulated Slack."""
+        if self._alert_deduplicator is None:
+            return None
+        return self._alert_deduplicator.emit(
+            workspace_id=self.scope.workspace_id,
+            surface=surface,
+            task_id=self.task_id,
+            conflict_or_event_id=conflict_or_event_id,
+            reason_code=reason_code,
+            preserved_finding_ids=preserved_finding_ids,
+            deliver_fn=deliver_fn,
+        )
 
     def revalidate_before_dispatch(
         self,
@@ -629,6 +681,18 @@ class Phase6Runtime:
             )
             if refusal is not None:
                 return False, refusal
+
+        # Phase 8B: recipient verification & rollback gate — never substitutes for the checks above.
+        if self._finding_conflicts_fn is not None:
+            conflicts = self._finding_conflicts_fn()
+            if conflicts.get(nid) is True:
+                return False, "finding_conflict_unresolved"
+        if self._finding_verifier_fn is not None and not self.shared_reuse_enabled:
+            return False, "shared_reuse_suspended"
+        if self._finding_verifier_fn is not None:
+            decision, reason = self._finding_verifier_fn(node)
+            if decision != "accepted":
+                return False, reason or f"finding_{decision}"
 
         return self._refresh_inputs(node, graph)
 

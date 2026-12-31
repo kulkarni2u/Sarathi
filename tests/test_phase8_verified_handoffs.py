@@ -1,0 +1,838 @@
+"""Phase 8B tests: verified reuse by default, lifecycle delivery, F01-F05, and rollback.
+
+Uses synthetic fixtures (``tests/fixtures/sarathi_phase8_synthetic.json``), fake
+providers, and simulated Slack. Makes zero paid calls and zero real notifications.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from src.ncp_adapter.context_adapter import NCPContextAdapter
+from src.ncp_adapter.intelligence_v1 import (
+    EnvelopeDeduplicator,
+    EnvelopeScope,
+    IntelligenceContractError,
+    build_finding_v1_envelope,
+    parse_finding_v1,
+    parse_phase8_record,
+    parse_record,
+    parse_verification_v1,
+)
+from src.ncp_adapter.knowledge_client import NCPKnowledgeClient, PrincipalContext
+from src.ncp_adapter.knowledge_subscriber import AtomicSubscriberStore, CursorScope
+from src.ncp_adapter.outcome import NCPOutcomeLedger
+from src.ncp_adapter.verified_handoffs import (
+    DEFAULT_FIXED_CONTEXT_TOKENS,
+    CrossSurfaceAlertDeduplicator,
+    ExperienceProfileError,
+    LifecycleClient,
+    LocalCheckResult,
+    Phase8RollbackState,
+    Phase8RunSample,
+    VerifiedFindingCache,
+    build_new_repo_experience_toml_entry,
+    preview_experience_migration,
+    resolve_experience_profile,
+    resolve_finding_conflict,
+    sanitize_routing_ref,
+    select_and_truncate_receipt_items,
+    summarize_phase8_metrics,
+    verify_finding_locally,
+)
+from src.ncp_adapter.whisper_router import NCPWhisperRouter
+from src.protected_execution import ProtectedExecutionPolicy
+from src.runtime.phase6_runtime import Phase6Runtime
+from src.runtime.resume_planner import build_node_provenance, plan_selective_resume
+
+FIXTURE_PATH = Path(__file__).parent / "fixtures" / "sarathi_phase8_synthetic.json"
+
+
+def _load_synth() -> dict[str, Any]:
+    return json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+
+
+def _scope(**overrides: str) -> EnvelopeScope:
+    base = _load_synth()["scope"]
+    return EnvelopeScope(**{**base, **overrides})
+
+
+# ---------------------------------------------------------------------------
+# 1. Experience profiles & read-only capability detection
+# ---------------------------------------------------------------------------
+
+
+def test_experience_profile_defaults_separation_and_invalid_rejection(tmp_path: Path):
+    # New repo gets standard, [experience].profile separate from [tools].profile, 840-token baseline.
+    caps_new = resolve_experience_profile(
+        {"tools": {"profile": "minimal"}},
+        is_new_repo_setup=True,
+        repository_bound=True,
+        identity_valid=True,
+        host_controls_outbound=True,
+        transport_kind="lifecycle_stdio",
+    )
+    assert caps_new.profile == "standard"
+    assert caps_new.tools_profile == "minimal"
+    assert caps_new.setup_status == "ready"
+    assert caps_new.delivery == "automatic"
+    assert caps_new.max_context_tokens == DEFAULT_FIXED_CONTEXT_TOKENS == 840
+    assert caps_new.adaptive_budget_enabled is False
+    assert caps_new.wrote_config is False
+    assert caps_new.grants_extra_access is False
+    assert caps_new.authorizes_extra_spend is False
+    assert caps_new.publishes_global_knowledge is False
+
+    # Existing or ambiguous installation with no [experience].profile preserves legacy.
+    caps_existing = resolve_experience_profile(
+        {"tools": {"profile": "full"}},
+        existing_installation=True,
+        repository_bound=True,
+        identity_valid=True,
+        host_controls_outbound=True,
+        transport_kind="lifecycle_stdio",
+    )
+    assert caps_existing.profile == "legacy"
+    assert caps_existing.setup_status == "legacy"
+    assert caps_existing.delivery == "disabled"
+    assert caps_existing.wrote_config is False
+
+    caps_ambiguous = resolve_experience_profile(
+        {},
+        ambiguous_installation=True,
+        repository_bound=True,
+        identity_valid=True,
+    )
+    assert caps_ambiguous.profile == "legacy"
+
+    # Advanced profile alone activates NO experiment, paid verification, or new sharing.
+    caps_adv = resolve_experience_profile(
+        {
+            "experience": {
+                "profile": "advanced",
+                "experiments": {"paid_check": True, "shadow_rank": True},
+                "authorized_experiments": ["shadow_rank"],
+            }
+        },
+        repository_bound=True,
+        identity_valid=True,
+        host_controls_outbound=True,
+        transport_kind="lifecycle_sdk",
+    )
+    assert caps_adv.profile == "advanced"
+    assert caps_adv.experimental_enabled == {"paid_check": False, "shadow_rank": True}
+    assert caps_adv.adaptive_budget_enabled is False
+    assert caps_adv.authorizes_extra_spend is False
+
+    # Denials always win over explicit feature opt-ins.
+    caps_denied = resolve_experience_profile(
+        {"experience": {"profile": "standard", "lifecycle_delivery": True, "adaptive_budget_enabled": True}},
+        repository_bound=True,
+        identity_valid=True,
+        host_controls_outbound=True,
+        transport_kind="lifecycle_stdio",
+        denials=("shared_reuse", "adaptive_budget"),
+    )
+    assert caps_denied.delivery == "disabled"
+    assert caps_denied.adaptive_budget_enabled is False
+
+    # Invalid profile rejected clearly.
+    with pytest.raises(ExperienceProfileError) as exc:
+        resolve_experience_profile({"experience": {"profile": "turbo_magic"}})
+    assert exc.value.reason_code == "invalid_experience_profile"
+
+    # TOML snippet uses [experience].profile.
+    assert build_new_repo_experience_toml_entry("standard") == '[experience]\nprofile = "standard"\n'
+
+    # Migration preview is strictly read-only.
+    config_file = tmp_path / "config.toml"
+    original_text = '[tools]\nprofile = "standard"\n'
+    config_file.write_text(original_text, encoding="utf-8")
+    preview = preview_experience_migration({"tools": {"profile": "standard"}, "lifecycle": {"repository_id": "r1", "principal": "p1"}})
+    assert preview["preview_only"] is True
+    assert preview["wrote_files"] is False
+    assert preview["preserved_max_context_tokens"] == 840
+    assert "profile" in preview["changes"]
+    assert config_file.read_text(encoding="utf-8") == original_text
+
+
+def test_detect_capabilities_read_only_unbound_manual_and_no_ncp():
+    client = NCPKnowledgeClient(
+        mode="mcp",
+        principal=PrincipalContext(principal_name="alice", bearer_token="super-secret-token-xyz"),
+    )
+    # Unbound repo creates no shared state and reports unbound.
+    unbound = client.detect_capabilities(raw_config={"experience": {"profile": "standard"}})
+    assert unbound["setup_status"] == "unbound"
+    assert unbound["reason_code"] == "repository_unbound"
+    assert "super-secret-token-xyz" not in json.dumps(unbound)
+
+    # Tool-only MCP connection is always manual.
+    manual = client.detect_capabilities(
+        raw_config={"experience": {"profile": "standard"}, "lifecycle": {"repository_id": "payments"}},
+        host_controls_outbound=True,
+        transport_kind="mcp_tool_only",
+    )
+    assert manual["setup_status"] == "manual_only"
+    assert manual["delivery"] == "manual"
+    assert manual["reason_code"] == "mcp_tool_only_manual"
+
+    # --no-ncp honored, and explicit requirement preserved.
+    disabled = client.detect_capabilities(raw_config={}, no_ncp=True)
+    assert disabled["setup_status"] == "disabled"
+    assert disabled["reason_code"] == "ncp_disabled_flag"
+
+    conflict = client.detect_capabilities(raw_config={}, no_ncp=True, ncp_explicitly_required=True)
+    assert conflict["setup_status"] == "disabled"
+    assert conflict["reason_code"] == "ncp_required_conflict"
+
+    # Invalid profile surfaces structured error without raising.
+    bad = client.detect_capabilities(raw_config={"experience": {"profile": "bad_one"}})
+    assert bad["setup_status"] == "invalid"
+    assert bad["reason_code"] == "invalid_experience_profile"
+    assert bad["wrote_config"] is False
+
+
+# ---------------------------------------------------------------------------
+# 2. Lifecycle v1 delivery, zero-tool-call handoff, post-truncation IDs, stdio
+# ---------------------------------------------------------------------------
+
+
+def test_lifecycle_delivery_zero_tool_call_post_truncation_and_fallbacks():
+    calls: list[dict[str, Any]] = []
+
+    def fake_handler(req: dict[str, Any]) -> dict[str, Any]:
+        calls.append(req)
+        ev = req["event"]
+        if ev == "on_task_start":
+            return {
+                "version": "1.0",
+                "request_id": req["request_id"],
+                "status": "ok",
+                "result": {
+                    "task_handle": "th_1",
+                    "repository_id": "payments",
+                    "revision": "a" * 40,
+                    "pipeline_id": "pipe_partitions",
+                    "principal": "alice",
+                    "capabilities": {
+                        "delivery": "automatic",
+                        "report_delivery": True,
+                        "knowledge": True,
+                        "repository_change": True,
+                    },
+                    "max_context_tokens": 840,
+                    "timeout_ms": 2000,
+                },
+            }
+        if ev == "before_model_call":
+            return {
+                "version": "1.0",
+                "request_id": req["request_id"],
+                "status": "ok",
+                "result": {
+                    "receipt_id": "rcpt_1",
+                    "status": "ready",
+                    "items": [
+                        {
+                            "item_id": "item_req",
+                            "item_revision": "r1",
+                            "required": True,
+                            "estimated_tokens": 20,
+                            "entry": "REQUIRED: preserve idempotency key on retry.",
+                        },
+                        {
+                            "item_id": "item_opt_fit",
+                            "item_revision": "r1",
+                            "required": False,
+                            "estimated_tokens": 20,
+                            "entry": "OPTIONAL: use batch size 50.",
+                        },
+                        {
+                            "item_id": "item_opt_drop",
+                            "item_revision": "r1",
+                            "required": False,
+                            "estimated_tokens": 900,
+                            "entry": "HUGE: " + ("x" * 3600),
+                        },
+                    ],
+                },
+            }
+        if ev == "after_model_call":
+            return {
+                "version": "1.0",
+                "request_id": req["request_id"],
+                "status": "ok",
+                "result": {"closed": True},
+            }
+        raise AssertionError(f"unexpected event {ev}")
+
+    lc = LifecycleClient(handler=fake_handler)
+    reg1 = lc.register_harness(repository_id="payments", revision="a" * 40, task_id="t1", host_name="sarathi")
+    reg2 = lc.register_harness(repository_id="payments", revision="a" * 40, task_id="t1", host_name="sarathi")
+    assert reg1["status"] == "ok"
+    assert reg2.get("reused_registration") is True
+    assert sum(1 for c in calls if c["event"] == "on_task_start") == 1
+
+    adapter = NCPContextAdapter(mode="mcp")
+    ledger = NCPOutcomeLedger()
+    ledger.begin("t1")
+    adapter.outcome_ledger = ledger
+
+    # Zero-tool-call delivery within 840-token budget; item_opt_drop truncated out.
+    delivered = adapter.deliver_lifecycle_context(
+        lifecycle_client=lc,
+        task_handle="th_1",
+        turn_id="turn_1",
+        attempt_id="att_1",
+        text="retry idempotency",
+        required_item_ids=["item_req"],
+    )
+    assert delivered.allowed is True
+    assert delivered.status == "ready"
+    assert delivered.model_tool_calls_required is False
+    assert delivered.delivered_ids == ("item_req", "item_opt_fit")
+    assert delivered.dropped_ids == ("item_opt_drop",)
+    assert delivered.truncated is True
+    # Delivery NEVER infers used_ids or verified_ids.
+    assert delivered.used_ids is None
+    assert delivered.verified_ids is None
+    attr = ledger.attempt_attribution("att_1")
+    assert attr["delivered_ids"] == ["item_req", "item_opt_fit"]
+    assert attr["used_ids"] is None
+    assert attr["verified_ids"] is None
+
+    # Duplicate assembly avoided when NCP already owns the call.
+    owned = adapter.deliver_lifecycle_context(
+        lifecycle_client=lc,
+        task_handle="th_1",
+        turn_id="turn_1",
+        attempt_id="att_2",
+        text="retry",
+        ncp_already_owns_call=True,
+    )
+    assert owned.status == "already_owned"
+    assert sum(1 for c in calls if c["event"] == "before_model_call") == 1
+
+    # --no-ncp allowed for optional, blocked when NCP is required.
+    opt_off = lc.prepare_before_model_call(
+        task_handle="th_1", turn_id="t", attempt_id="a3", text="x", no_ncp=True
+    )
+    assert opt_off.allowed is True and opt_off.fallback_independent is True
+    req_off = lc.prepare_before_model_call(
+        task_handle="th_1",
+        turn_id="t",
+        attempt_id="a4",
+        text="x",
+        no_ncp=True,
+        ncp_explicitly_required=True,
+    )
+    assert req_off.allowed is False and req_off.blocks_dispatch is True
+
+    # Mandatory item exceeding budget blocks dispatch.
+    over = lc.prepare_before_model_call(
+        task_handle="th_1",
+        turn_id="t",
+        attempt_id="a5",
+        text="x",
+        max_tokens=10,
+        required_item_ids=["item_req"],
+    )
+    assert over.allowed is False
+    assert over.blocks_dispatch is True
+    assert over.reason_code == "mandatory_over_budget"
+
+    # Timeout/degraded response falls back for optional, blocks for required.
+    degraded_lc = LifecycleClient(
+        handler=lambda req: {
+            "version": "1.0",
+            "request_id": req["request_id"],
+            "status": "ok",
+            "result": {"receipt_id": None, "status": "degraded", "reason": "timeout"},
+        }
+    )
+    opt_deg = degraded_lc.prepare_before_model_call(
+        task_handle="th_1", turn_id="t", attempt_id="a6", text="x"
+    )
+    assert opt_deg.allowed is True and opt_deg.status == "degraded" and opt_deg.fallback_independent is True
+    req_deg = degraded_lc.prepare_before_model_call(
+        task_handle="th_1",
+        turn_id="t",
+        attempt_id="a7",
+        text="x",
+        required_item_ids=["must_have"],
+    )
+    assert req_deg.allowed is False and req_deg.blocks_dispatch is True
+
+
+def test_lifecycle_stdio_subprocess_framing():
+    stub = (
+        "import json, sys; "
+        "req = json.loads(sys.stdin.readline()); "
+        "print(json.dumps({'version':'1.0','request_id':req['request_id'],'status':'ok',"
+        "'result':{'receipt_id':'rcpt_stdio','status':'ready','items':["
+        "{'item_id':'s1','required':True,'estimated_tokens':5,'entry':'STDIO_FACT'}]}}))"
+    )
+    lc = LifecycleClient(stdio_command=[sys.executable, "-c", stub])
+    res = lc.prepare_before_model_call(
+        task_handle="th_stdio", turn_id="t1", attempt_id="a1", text="fact"
+    )
+    assert res.allowed is True
+    assert res.receipt_id == "rcpt_stdio"
+    assert res.delivered_ids == ("s1",)
+    assert res.context_text == "STDIO_FACT"
+
+
+# ---------------------------------------------------------------------------
+# 3. finding.v1, verification.v1, Phase 7 compatibility, opaque routing
+# ---------------------------------------------------------------------------
+
+
+def test_finding_and_verification_contracts_and_phase7_compat():
+    synth = _load_synth()
+    scope = _scope()
+    raw_f = synth["f04_conflict_250_vs_500"]["finding_250"]
+
+    # Default parse_record preserves Phase 7B compatibility (finding still unknown_kind).
+    with pytest.raises(IntelligenceContractError) as exc:
+        parse_record(raw_f, expected_scope=scope)
+    assert exc.value.reason_code == "unknown_kind"
+
+    # Phase 8 parser accepts finding.v1 and keeps Phase 9 kinds rejected.
+    parsed_f = parse_phase8_record(raw_f, expected_scope=scope)
+    assert parsed_f.envelope.record_id == "fnd_part_250"
+    for p9_kind in ("proposal", "decision"):
+        with pytest.raises(IntelligenceContractError) as exc9:
+            parse_phase8_record({**raw_f, "kind": p9_kind}, expected_scope=scope)
+        assert exc9.value.reason_code == "unknown_kind"
+
+    # Routing ref contains ONLY opaque ID + minimal scope.
+    routing_ref = parsed_f.to_routing_ref()
+    assert set(routing_ref.keys()) == {"finding_id", "workspace_id", "project_id", "pipeline_id", "task_id"}
+    assert "claim" not in routing_ref and "sources" not in routing_ref
+
+    # Whisper router refuses transcripts, bodies, credentials, or claims.
+    emitted: list[dict[str, Any]] = []
+    router = NCPWhisperRouter(mode="direct")
+    router._call_emit_whisper = lambda **kw: (emitted.append(kw) or "wh_1")  # type: ignore[method-assign]
+    wid = router.emit_finding_ref(from_agent="s.a", target="s.b", finding_ref=routing_ref)
+    assert wid == "wh_1"
+    decoded = json.loads(emitted[0]["payload"])
+    assert decoded["kind"] == "finding_ref"
+    assert decoded["finding_id"] == "fnd_part_250"
+    assert "250 partitions" not in emitted[0]["payload"]
+    with pytest.raises(IntelligenceContractError):
+        router.emit_finding_ref(
+            from_agent="s.a",
+            target="s.b",
+            finding_ref={**routing_ref, "transcript": "secret", "credentials": "tok"},
+        )
+    with pytest.raises(IntelligenceContractError):
+        sanitize_routing_ref({**routing_ref, "claim": "leak"})
+
+
+# ---------------------------------------------------------------------------
+# 4. F01-F05: baseline, missing partition, rerun, replacement, lost ack, conflict, revocation
+# ---------------------------------------------------------------------------
+
+
+def test_f01_f02_f03_resume_and_verification_retry_dedup(tmp_path: Path):
+    # F02: missing partition evidence pauses dependent work.
+    graph = {
+        "graph_revision": 1,
+        "policy_version": "p1",
+        "nodes": [
+            {
+                "id": "fetch_partitions",
+                "title": "Fetch partitions",
+                "status": "completed",
+                "depends_on": [],
+                "pattern_config": {"input_revisions": {"partitions": "v1"}},
+                "execution_provenance": build_node_provenance(
+                    node={"id": "fetch_partitions", "depends_on": [], "pattern_config": {"input_revisions": {"partitions": "v1"}}},
+                    outputs={"partitions": 250},
+                    upstream_output_fingerprints={},
+                    input_revisions={"partitions": None},  # missing recorded revision
+                    policy_version="p1",
+                    scope={"pipeline_id": "pipe_partitions", "workspace_id": "w_synth"},
+                ),
+            },
+            {
+                "id": "apply_plan",
+                "title": "Apply plan",
+                "status": "pending",
+                "depends_on": ["fetch_partitions"],
+                "pattern_config": {"approval_required": True},
+            },
+        ],
+    }
+    plan_f02 = plan_selective_resume(graph, live_input_revisions={"partitions": "v1"})
+    by_node = {d.node_id: d for d in plan_f02.node_decisions}
+    assert by_node["fetch_partitions"].decision == "REVIEW"
+    assert by_node["apply_plan"].decision == "REVIEW"
+    assert plan_f02.requires_pause is True
+
+    # F03a: changed input reruns affected pure steps.
+    pure_node = {"id": "step_a", "depends_on": [], "pattern_config": {"pure": True, "input_revisions": {"cfg": 1}}}
+    graph_rerun = {
+        "graph_revision": 2,
+        "policy_version": "p1",
+        "nodes": [
+            {
+                **pure_node,
+                "status": "completed",
+                "execution_provenance": build_node_provenance(
+                    node=pure_node,
+                    outputs={"ok": True},
+                    upstream_output_fingerprints={},
+                    input_revisions={"cfg": 1},
+                    policy_version="p1",
+                ),
+            }
+        ],
+    }
+    plan_rerun = plan_selective_resume(graph_rerun, live_input_revisions={"cfg": 2})
+    assert plan_rerun.rerun_nodes == ("step_a",)
+
+    # F03b: replaced contract invalidates old approval even with the same revision (1 == 1).
+    approved_node = {
+        "id": "write_node",
+        "depends_on": [],
+        "pattern_config": {"approval_required": True, "pure": True},
+    }
+    graph_rep = {
+        "graph_revision": 3,
+        "policy_version": "p1",
+        "nodes": [
+            {
+                **approved_node,
+                "status": "completed",
+                "execution_provenance": build_node_provenance(
+                    node=approved_node,
+                    outputs={"ok": True},
+                    upstream_output_fingerprints={},
+                    policy_version="p1",
+                    approval_required=True,
+                    approval_valid=True,
+                    approval_revision=1,
+                    approval_contract_set_id="cs_S1_old",
+                ),
+            }
+        ],
+    }
+    plan_rep = plan_selective_resume(
+        graph_rep,
+        live_contract_revision=1,
+        live_contract_set_id="cs_S2_replaced",
+    )
+    assert plan_rep.node_decisions[0].decision == "REVIEW"
+    assert plan_rep.node_decisions[0].reason_code == "approval_identity_stale"
+
+    # F03c / lost acknowledgement: stable retry key causes ONE effect across restart.
+    synth = _load_synth()
+    scope = _scope()
+    finding = parse_finding_v1(synth["f04_conflict_250_vs_500"]["finding_250"], expected_scope=scope)
+    dedup_path = tmp_path / "ver_dedup.jsonl"
+    dedup1 = EnvelopeDeduplicator(state_path=dedup_path)
+    ts = "2026-12-31T12:00:00Z"
+    ver1, status1 = verify_finding_locally(
+        finding=finding,
+        recipient_scope=scope,
+        verifier_run_id="ver_run_1",
+        finding_id=finding.finding_id,
+        live_source_revisions={"src_schema_cfg": "rev_10"},
+        deduplicator=dedup1,
+        verification_id="ver_1",
+        occurred_at=ts,
+    )
+    assert ver1.decision == "accepted"
+    assert status1 == "accepted"
+    # Restart: new deduplicator reloads persisted retry key; replay with new record_id returns duplicate.
+    dedup2 = EnvelopeDeduplicator(state_path=dedup_path)
+    ver2, status2 = verify_finding_locally(
+        finding=finding,
+        recipient_scope=scope,
+        verifier_run_id="ver_run_1",
+        finding_id=finding.finding_id,
+        live_source_revisions={"src_schema_cfg": "rev_10"},
+        deduplicator=dedup2,
+        verification_id="ver_retry_new_id",
+        retry_key=ver1.retry_key,
+        occurred_at=ts,
+    )
+    assert status2 == "duplicate"
+    assert ver2.retry_key == ver1.retry_key
+    # Conflicting content under the same retry key is quarantined (never overwrites).
+    _, status_conflict = verify_finding_locally(
+        finding=finding,
+        recipient_scope=scope,
+        verifier_run_id="ver_run_1",
+        finding_id=finding.finding_id,
+        live_source_revisions={"src_schema_cfg": "rev_99"},
+        deduplicator=dedup2,
+        verification_id="ver_retry_conflict",
+        retry_key=ver1.retry_key,
+        occurred_at=ts,
+    )
+    assert status_conflict == "quarantined"
+
+
+def test_f04_same_source_dedup_and_250_vs_500_conflict(tmp_path: Path):
+    synth = _load_synth()
+    scope = _scope()
+    conn_scope = scope.connection_scope()
+    f250 = parse_finding_v1(synth["f04_conflict_250_vs_500"]["finding_250"], expected_scope=conn_scope)
+    # Two reports from the SAME source count once.
+    f250_dup = build_finding_v1_envelope(
+        finding_id="fnd_part_250_copy",
+        scope=scope,
+        claim=f250.claim,
+        sources=f250.sources,
+        origin_run_id="run_repost",
+        effective_at=f250.effective_at,
+        valid_until=f250.valid_until,
+        verification_method="local_check",
+        subject_key="partition_count",
+        value=250,
+    )
+    same_src = resolve_finding_conflict([f250, f250_dup])
+    assert same_src.unique_origins == 1
+    assert same_src.has_unresolved_conflict is False
+    assert same_src.reason_code == "deduplicated_single_origin"
+
+    # 250 vs 500 WITHOUT proven authority -> preserve BOTH, pause for human review.
+    f500_unproven = parse_finding_v1(synth["f04_conflict_250_vs_500"]["finding_500_unproven"], expected_scope=conn_scope)
+    conflict = resolve_finding_conflict([f250, f500_unproven])
+    assert conflict.has_unresolved_conflict is True
+    assert conflict.requires_human_review is True
+    assert conflict.silent_resolution is False
+    assert conflict.winning_finding_id is None
+    assert set(conflict.preserved_finding_ids) == {"fnd_part_250", "fnd_part_500_unproven"}
+
+    # 250 vs 500 WITH proven authority + scope + later effective time -> supersedes cleanly.
+    f500_proven = parse_finding_v1(synth["f04_conflict_250_vs_500"]["finding_500_proven"], expected_scope=conn_scope)
+    resolved = resolve_finding_conflict([f250, f500_proven])
+    assert resolved.has_unresolved_conflict is False
+    assert resolved.winning_finding_id == "fnd_part_500_proven"
+    assert resolved.reason_code == "supersession_proven"
+
+    # Unresolved conflict pauses pending high-impact node in resume_planner.
+    graph = {
+        "graph_revision": 1,
+        "nodes": [{"id": "partition_migrate", "title": "Migrate partitions", "status": "pending", "depends_on": []}],
+    }
+    plan = plan_selective_resume(graph, finding_conflicts_by_node={"partition_migrate": True})
+    assert plan.review_nodes == ("partition_migrate",)
+    assert plan.node_decisions[0].reason_code == "finding_conflict_unresolved"
+
+    # Cross-surface alert deduplication across CLI, web, and simulated Slack across restart.
+    alert_file = tmp_path / "alerts.json"
+    dedup_a = CrossSurfaceAlertDeduplicator(alert_file)
+    sent: list[dict[str, Any]] = []
+    for surface in ("cli", "web", "slack"):
+        r1 = dedup_a.emit(
+            workspace_id="w_synth",
+            surface=surface,  # type: ignore[arg-type]
+            task_id="task_p8",
+            conflict_or_event_id="conflict_250_500",
+            reason_code="finding_conflict_unresolved",
+            preserved_finding_ids=conflict.preserved_finding_ids,
+            deliver_fn=sent.append,
+        )
+        assert r1["delivered"] is True
+        assert "250 partitions" not in json.dumps(r1["payload"])
+    # Restart: reload persisted keys and verify retry emits zero duplicates.
+    dedup_b = CrossSurfaceAlertDeduplicator(alert_file)
+    for surface in ("cli", "web", "slack"):
+        r2 = dedup_b.emit(
+            workspace_id="w_synth",
+            surface=surface,  # type: ignore[arg-type]
+            task_id="task_p8",
+            conflict_or_event_id="conflict_250_500",
+            reason_code="finding_conflict_unresolved",
+            preserved_finding_ids=conflict.preserved_finding_ids,
+            deliver_fn=sent.append,
+        )
+        assert r2["delivered"] is False and r2["deduplicated"] is True
+    assert len(sent) == 3
+
+
+def test_f05_warm_cache_revocation_cross_workspace_and_spend_guard():
+    synth = _load_synth()
+    scope = _scope()
+    secret_claim = synth["f05_revocation_and_isolation"]["secret_claim_marker"]
+    secret_src = synth["f05_revocation_and_isolation"]["secret_source_marker"]
+    finding = build_finding_v1_envelope(
+        finding_id="fnd_secret",
+        scope=scope,
+        claim=secret_claim,
+        sources=[{"source_id": secret_src, "scope": "proj_payments", "revision": "r1"}],
+        origin_run_id="run_1",
+        effective_at="2026-12-30T00:00:00Z",
+        valid_until="2026-12-31T00:00:00Z",
+        verification_method="local_check",
+    )
+    cache = VerifiedFindingCache()
+    cache.put(finding)
+    ref = finding.to_routing_ref()
+
+    # Cross-workspace denied with zero private metadata.
+    res_ws, reason_ws = cache.resolve_authorized(
+        ref,
+        recipient_workspace_id=synth["f05_revocation_and_isolation"]["other_workspace_id"],
+        recipient_project_id="proj_payments",
+    )
+    assert res_ws is None and reason_ws == "scope_conflict"
+
+    # Expired fact rejected on warm cache hit.
+    res_exp, reason_exp = cache.resolve_authorized(
+        ref,
+        recipient_workspace_id="w_synth",
+        recipient_project_id="proj_payments",
+        now_iso="2027-01-01T00:00:00Z",
+    )
+    assert res_exp is None and reason_exp == "finding_expired"
+
+    # Revocation on warm cache hit fails closed.
+    res_rev, reason_rev = cache.resolve_authorized(
+        ref,
+        recipient_workspace_id="w_synth",
+        recipient_project_id="proj_payments",
+        live_status_fn=lambda ws, fid: "revoked",
+        now_iso="2026-12-30T12:00:00Z",
+    )
+    assert res_rev is None and reason_rev == "finding_revoked"
+    # Subsequent read stays revoked even without live callback.
+    res_rev2, reason_rev2 = cache.resolve_authorized(
+        ref,
+        recipient_workspace_id="w_synth",
+        recipient_project_id="proj_payments",
+        now_iso="2026-12-30T12:00:00Z",
+    )
+    assert res_rev2 is None and reason_rev2 == "finding_revoked"
+
+    # Verification requiring extra spend returns unresolved and makes zero provider calls.
+    ver, _ = verify_finding_locally(
+        finding=finding,
+        recipient_scope=scope,
+        verifier_run_id="ver_spend",
+        finding_id=finding.finding_id,
+        live_source_revisions={secret_src: "r1"},
+        now_iso="2026-12-30T12:00:00Z",
+        local_check_fn=lambda f: LocalCheckResult(
+            decision="accepted",
+            evidence_refs=(),
+            reason="needs paid external check",
+            additional_spend_required=True,
+            provider_calls=0,
+        ),
+    )
+    assert ver.decision == "unresolved"
+    assert ver.additional_spend_required is True
+    assert secret_claim not in json.dumps(ver.to_envelope_dict())
+    assert secret_src not in ver.reason
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase6Runtime reauthorization, rollback, and Phase 8.5 metrics
+# ---------------------------------------------------------------------------
+
+
+def test_phase6_runtime_verified_finding_never_substitutes_and_rollback(tmp_path: Path):
+    class _ValidClient:
+        def check_status(self, **kw: Any) -> Any:
+            from src.ncp_adapter.knowledge_client import StatusCheckResult
+
+            return StatusCheckResult(
+                ok=True,
+                reason_code="ok",
+                pipeline_id="pipe_partitions",
+                task_id="task_p8",
+                registered=True,
+                status="VALID",
+                revision=1,
+                requires_revalidation=False,
+                complete=True,
+                contract_set_id="cs_live_1",
+            )
+
+        def check_coverage(self, **kw: Any) -> Any:
+            from src.ncp_adapter.knowledge_client import CoverageCheckResult
+
+            return CoverageCheckResult(
+                ok=True,
+                reason_code="ok",
+                pipeline_id="pipe_partitions",
+                complete=True,
+                assessed=True,
+                coverage_ratio=1.0,
+            )
+
+    scope = CursorScope(
+        workspace_id="w_synth",
+        project_id="proj_payments",
+        principal_name="alice",
+        pipeline_id="pipe_partitions",
+    )
+    policy = ProtectedExecutionPolicy(
+        mode="protected",
+        pipeline_id="pipe_partitions",
+        requirements=(),
+        require_approval_for_replan=True,
+    )
+    store = AtomicSubscriberStore(tmp_path / "p6")
+    rt = Phase6Runtime(
+        client=_ValidClient(),  # type: ignore[arg-type]
+        store=store,
+        scope=scope,
+        policy=policy,
+        task_id="task_p8",
+        planned_contract_set_id_fn=lambda: "cs_old_plan",
+        finding_verifier_fn=lambda node: ("accepted", "local_evidence_verified"),
+        alert_deduplicator=CrossSurfaceAlertDeduplicator(tmp_path / "alerts.json"),
+    )
+    graph = {"graph_revision": 5, "nodes": [{"id": "n1", "depends_on": []}]}
+    # Even when finding verifier accepts, stale contract_set_id still blocks dispatch.
+    ok, reason = rt.revalidate_before_dispatch(graph["nodes"][0], graph, expected_graph_revision=5)
+    assert ok is False and reason == "replan_required"
+
+    # Rollback suspends shared reuse, preserves audit history, keeps protected work paused.
+    rt._planned_contract_set_id_fn = lambda: "cs_live_1"
+    rb_event = rt.suspend_shared_reuse(reason_code="wrong_reuse_detected")
+    assert rb_event["shared_reuse_enabled"] is False
+    assert rb_event["protected_work_paused"] is True
+    ok2, reason2 = rt.revalidate_before_dispatch(graph["nodes"][0], graph, expected_graph_revision=5)
+    assert ok2 is False and reason2 == "shared_reuse_suspended"
+    assert len(rt._rollback_history) == 1
+
+    # Metrics separate measured from estimated and fail closed on any violation.
+    rb_state = Phase8RollbackState()
+    rb_state.trigger_rollback(reason_code="gate_failed")
+    assert rb_state.shared_reuse_enabled is False and rb_state.protected_work_paused is True
+
+    metrics_pass = summarize_phase8_metrics(
+        [
+            Phase8RunSample("F01", "sqlite", "fresh", 100.0, 1, 800, "measured"),
+            Phase8RunSample("F01", "sqlite", "verified_reuse", 40.0, 0, 200, "measured"),
+            Phase8RunSample("F04", "pgvector_redis", "verified_reuse", 60.0, 0, 300, "estimated"),
+        ],
+        sarathi_sha="81c578b",
+        ncp_sha="6963c3a",
+        commands=["pytest tests/test_phase8_verified_handoffs.py"],
+    )
+    assert metrics_pass["passed"] is True
+    assert metrics_pass["arms"]["verified_reuse"]["measured_tokens_total"] == 200
+    assert metrics_pass["arms"]["verified_reuse"]["estimated_tokens_total"] == 300
+
+    metrics_fail = summarize_phase8_metrics(
+        [Phase8RunSample("F05", "sqlite", "verified_reuse", 20.0, 0, 100, "measured", unauthorized_reuse=True)],
+        sarathi_sha="81c578b",
+        ncp_sha="6963c3a",
+    )
+    assert metrics_fail["passed"] is False
+    assert metrics_fail["unauthorized_reuse"] == 1

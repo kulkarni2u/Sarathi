@@ -163,6 +163,32 @@ jobs:
           sys.exit(bool(wanted - passed))
           EOF
 
+      # Phase 8B: require synthetic F01-F05 & lifecycle handoff tests to run and pass.
+      # Once NCP Phase 8A merges, replace both a1ada79 pins above with the merged 8A SHA.
+      - name: Require the Phase 8B verified-handoff tests to have run
+        run: |
+          python - <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          wanted = {
+              "test_experience_profile_defaults_separation_and_invalid_rejection",
+              "test_detect_capabilities_read_only_unbound_manual_and_no_ncp",
+              "test_lifecycle_delivery_zero_tool_call_post_truncation_and_fallbacks",
+              "test_lifecycle_stdio_subprocess_framing",
+              "test_finding_and_verification_contracts_and_phase7_compat",
+              "test_f01_f02_f03_resume_and_verification_retry_dedup",
+              "test_f04_same_source_dedup_and_250_vs_500_conflict",
+              "test_f05_warm_cache_revocation_cross_workspace_and_spend_guard",
+              "test_phase6_runtime_verified_finding_never_substitutes_and_rollback",
+          }
+          passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
+                    if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}
+          for name in sorted(wanted):
+              print("passed " if name in passed else "MISSING", name)
+          sys.exit(bool(wanted - passed))
+          EOF
+
   web:
     runs-on: ubuntu-latest
     defaults:

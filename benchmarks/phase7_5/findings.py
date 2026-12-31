@@ -73,9 +73,15 @@ def retrieval(ncp: Path, folder: Path) -> dict[str, Any]:
     protocol = json.loads(PROTOCOL.read_text())
     cases: Sequence[Case] = [c for c in load(ncp) if c.split == "holdout"]
     asked: dict[str, Callable[[Case], dict[str, str]]] = {
-        "task id and phase, as Sarathi's context adapter asks": lambda c: {
+        "task id and phase, as Sarathi's context adapter asked": lambda c: {
             "task": c.case_id,
             "slot": "Build",
+        },
+        # An NCP without this argument ignores it.
+        "the same, with the title as query_text": lambda c: {
+            "task": c.case_id,
+            "slot": "Build",
+            "query_text": c.title,
         },
         "the same without the word Build": lambda c: {
             "task": c.case_id,

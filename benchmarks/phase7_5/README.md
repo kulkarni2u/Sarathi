@@ -42,7 +42,7 @@ python -m pytest -q tests/test_phase7_context_outcomes.py tests/test_phase7_5_be
 python -m benchmarks.phase7_5.cases check  --ncp $NCP              # rebuild all inputs from git, compare digests
 python -m benchmarks.phase7_5.cases verify --ncp $NCP              # run the tests behind every defect again
 python -m benchmarks.phase7_5 offline   --ncp $NCP --output DIR    # controls, readiness, tokens, price
-python -m benchmarks.phase7_5.findings  --ncp $NCP                 # the two defects in issues/
+python -m benchmarks.phase7_5.findings  --ncp $NCP                 # the defects in issues/
 
 python -m benchmarks.phase7_5 calibrate --ncp $NCP --state DIR --approval FILE    # paid
 python -m benchmarks.phase7_5 evaluate  --ncp $NCP --state DIR --approval FILE    # paid
@@ -97,9 +97,10 @@ budget leaves out. NCP serves the candidate's contexts for this in a copy, for n
 - **NCP's candidate cannot save 15 % here, at any budget that was tried** (840, 1,200, 2,000 and 4,000 tokens).
   See the table above. An earlier version of this page gave 9 to 27 % as the most that could be saved. That was
   the share of all optional context, and no candidate drops all of it.
-- **Sarathi's own usage record cannot serve as a measurement for Claude.** See `issues/sarathi-token-accounting.md`.
+- **Sarathi's own usage record could not serve as a measurement for Claude.** See
+  `issues/sarathi-token-accounting.md`, with a fix for review.
   The pilot reads the CLI's `modelUsage` instead.
-- **NCP cannot search for a described task.** See `issues/ncp-retrieval-query.md`. The pilot asks for the names of
+- **NCP could not search for a described task.** See `issues/ncp-retrieval-query.md`, with a fix for review. The pilot asks for the names of
   the two definitions that changed most.
 - **The CLI's `--max-budget-usd` is checked after a request, not before.** A simulated answer that was cut off
   cost 0.34 USD under a limit of 0.25. So the harness sets aside twice the limit for each call.

@@ -5,6 +5,8 @@
     python -m benchmarks.phase7_5 evaluate  --ncp PATH --state DIR --approval FILE   paid, stage "evaluation"
     python -m benchmarks.phase7_5 bundle    --ncp PATH --state DIR --output DIR      redacted evidence; free
 
+Each takes --protocol FILE. Without it, it is protocol.json: the baseline, NCP's default budget of 840 tokens.
+
 PATH is a checkout of neural-context-protocol with the frozen commits in its history. DIR for --state is new
 or was made by this benchmark; no other NCP is ever opened.
 """
@@ -16,12 +18,12 @@ import json
 import math
 import platform
 import re
-import subprocess
+import shutil
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from . import analyse, controls
 from .cases import CASES, KEY, PROTOCOL, Case, digest, git, load
@@ -36,11 +38,19 @@ _PRIVATE = re.compile(
 )
 
 
-def digests() -> dict[str, str]:
+def digests(protocol: Path = PROTOCOL) -> dict[str, str]:
     return {
         f"{name}_sha256": digest(path.read_text())
-        for name, path in (("cases", CASES), ("key", KEY), ("protocol", PROTOCOL))
+        for name, path in (("cases", CASES), ("key", KEY), ("protocol", protocol))
     }
+
+
+def budgets(protocol: Mapping[str, Any]) -> list[int]:
+    """The fixed budgets to compare with: the protocol's own, and that of its baseline if it has one."""
+    own = [protocol["context"]["max_tokens"]]
+    return own + (
+        [protocol["baseline"]["max_tokens"]] if "baseline" in protocol else []
+    )
 
 
 def versions(ncp: Path) -> dict[str, Any]:
@@ -74,133 +84,178 @@ def at_least(successes: int, tries: int, rate: float) -> float:
     )
 
 
+OUTPUTS = (1000, 3000, 6000)  # Tokens. Assumed: no review was measured yet.
+
+
 def price(
-    contexts: Sequence[tuple[Case, str, Any]],
+    training: Sequence[tuple[Case, str, Any]],
+    held_out: Sequence[tuple[Case, str, Any]],
     protocol: Mapping[str, Any],
-    calibration_cases: int,
 ) -> dict[str, Any]:
-    """What the runs will probably cost and what they can cost at most."""
+    """What the runs will probably cost and what they can cost at most, without retries unless it says so."""
     from .review import prompt
 
-    rate, model = protocol["model"]["usd_per_million"], protocol["model"]
-    sizes = [
-        len("".join(prompt(case, text, "x" * 30))) / analyse.CHARS_PER_TOKEN
-        for case, text, _ in contexts
-    ]
-    mean, largest = sum(sizes) / len(sizes), max(sizes)
+    model, needed = protocol["model"], protocol["context"]["min_samples"]
+    rate, count = model["usd_per_million"], len(training)
+    into = rate["input"] * rate["cache_write_factor"] / 1e6
+    out = rate["output"] / 1e6
 
-    def call(size: float, output: int) -> float:
-        return (
-            size * rate["input"] * rate["cache_write_factor"] + output * rate["output"]
-        ) / 1e6
+    def lengths(rows: Sequence[tuple[Case, str, Any]]) -> list[float]:
+        return [
+            len("".join(prompt(case, text, "x" * 30))) / analyse.CHARS_PER_TOKEN
+            for case, text, _ in rows
+        ]
 
-    runs, needed = 2 * protocol["cases"]["held_out"], protocol["context"]["min_samples"]
-    tries = {
-        str(p): next(
-            (
-                n
-                for n in range(needed, calibration_cases + 1)
-                if at_least(needed, n, p) >= 0.9
-            ),
-            None,
-        )
-        for p in (0.9, 0.8, 0.7, 0.6)
-    }
-    # If all cases are used up first, the missing samples need new cases, and those cost this much more.
-    short = {
-        str(p): {
-            "expected_samples": round(p * calibration_cases, 1),
-            "certainty_of_enough": round(at_least(needed, calibration_cases, p), 3),
+    size = sum(lengths(training)) / count
+    whole = sum(lengths(held_out)) / len(held_out)
+    largest = max(lengths(training) + lengths(held_out))
+
+    def runs_at(p: float) -> dict[str, Any]:
+        # Calibration stops at the last sample it needs. If the cases run out first, the rest needs new ones.
+        likely = min(count, needed / p)
+        return {
+            "expected_runs": round(likely, 1),
+            "expected_samples": round(min(needed, p * count), 1),
+            "certainty_of_enough": round(at_least(needed, count, p), 3),
+            "usd": round(likely * (size * into + 3000 * out), 2),
             "usd_for_missing": round(
-                max(0.0, needed - p * calibration_cases) / p * call(mean, 3000), 2
+                max(0.0, needed / p - count) * (size * into + 3000 * out), 2
             ),
         }
-        for p in (0.9, 0.8, 0.7, 0.6, 0.5)
-    }
-    return {
-        "input_tokens_per_call_assumed": round(mean),
-        "evaluation_runs": runs,
-        "calibration_cases_available": calibration_cases,
-        "calibration_runs_for_90_percent_certainty_by_success_rate": tries,
-        "calibration_with_all_cases_by_success_rate": short,
-        "usd_per_call_by_output_tokens": {
-            str(o): round(call(mean, o), 4) for o in (1000, 3000, 6000)
+
+    calibration = {
+        "cases_available": count,
+        "input_tokens_per_run": round(size),
+        "all_cases_by_output_tokens": {
+            str(o): {
+                "tokens": round(count * (size + o)),
+                "usd": round(count * (size * into + o * out), 2),
+            }
+            for o in OUTPUTS
         },
-        "usd_evaluation_expected": round(runs * call(mean, 3000), 2),
-        "usd_calibration_expected": round(calibration_cases * call(mean, 3000), 2),
-        "usd_most_one_call": round(call(largest, model["max_output_tokens"]), 3),
-        "usd_reserved_per_call": model["max_usd_per_call"],
-        "usd_if_every_call_and_retry_used_its_reserve": round(
-            (runs + calibration_cases)
-            * (protocol["retry_limit"] + 1)
-            * model["max_usd_per_call"],
-            2,
+        "by_success_rate_at_3000_output_tokens": {
+            str(p): runs_at(p) for p in (0.9, 0.8, 0.7, 0.6, 0.5)
+        },
+    }
+    if ceiling := protocol.get("authorizes", {}).get("max_spend_usd"):
+        # The last call is made only if what is set aside for it still fits.
+        room = (ceiling - model["max_usd_per_call"]) / count
+        calibration["usd_ceiling"] = ceiling
+        calibration["output_tokens_per_run_that_all_cases_can_afford"] = round(
+            (room - size * into) / out
+        )
+    return {
+        "calibration": calibration,
+        "evaluation": {
+            "allowed_by_this_protocol": "evaluation"
+            in protocol.get("authorizes", {}).get("stages", ("evaluation",)),
+            "runs": 2 * len(held_out),
+            "input_tokens_per_run_at_most": round(whole),
+            "usd_at_most_by_output_tokens": {
+                str(o): round(2 * len(held_out) * (whole * into + o * out), 2)
+                for o in OUTPUTS
+            },
+        },
+        "usd_most_one_call": round(
+            largest * into + model["max_output_tokens"] * out, 3
         ),
+        "usd_set_aside_per_call": model["max_usd_per_call"],
     }
 
 
 def contexts(
-    folder: Path, cases: Sequence[Case], protocol: Mapping[str, Any], tokens: int
+    environment: Environment,
+    cases: Sequence[Case],
+    variant: Literal["fixed", "candidate"] = "fixed",
 ) -> list[tuple[Case, str, Any]]:
-    changed = {**protocol, "context": {**protocol["context"], "max_tokens": tokens}}
-    environment = Environment(
-        folder, origin="simulated", protocol=changed, candidate=False
-    )
-    bench = Bench(
-        environment,
-        SimulatedDispatcher(lambda *_: ""),
-        {},
-        Journal(folder / "journal.jsonl", cap_usd=0),
-        cases,
-    )
+    """What NCP shows for each case. Asks nobody for a review."""
+    journal = Journal(environment.folder / "none.jsonl", cap_usd=0)
+    bench = Bench(environment, SimulatedDispatcher(lambda *_: ""), {}, journal, cases)
     found = []
     for case in cases:
-        text, record, meta = bench.context(
-            case, spec_of(case, changed, "size").for_arm("fixed"), "fixed"
-        )
-        if not meta["evidence"]:
-            raise RuntimeError(
-                f"{case.case_id}: the required evidence does not fit into {tokens} tokens"
-            )
+        spec = spec_of(case, environment.protocol, "size").for_arm(variant)
+        text, record, meta = bench.context(case, spec, variant)
+        if not meta["evidence"] or record.variant != variant:
+            raise RuntimeError(f"{case.case_id}: no usable {variant} context")
         found.append((case, text, record))
     return found
 
 
-def offline(ncp: Path, output: Path) -> int:
+def at_budget(folder: Path, protocol: Mapping[str, Any], tokens: int) -> Environment:
+    changed = {**protocol, "context": {**protocol["context"], "max_tokens": tokens}}
+    return Environment(folder, origin="simulated", protocol=changed, candidate=True)
+
+
+def least(
+    environment: Environment,
+    training: Sequence[Case],
+    held_out: Sequence[Case],
+    answers: Mapping[str, Mapping[str, Any]],
+) -> list[tuple[Case, str, Any]]:
+    """The smallest contexts a candidate gets: NCP is taught that no review ever used anything optional."""
+    script = SimulatedDispatcher(controls.scripted(answers, used="none"))
+    journal = Journal(environment.folder / "taught.jsonl", cap_usd=0)
+    needed = environment.protocol["context"]["min_samples"]
+    Bench(environment, script, answers, journal, training).calibrate(
+        training, enough=lambda: environment.readiness()["eligible"] >= needed
+    )
+    if environment.readiness()["eligible"] < needed:
+        raise RuntimeError("not enough cases to teach the candidate")
+    return contexts(environment, held_out, "candidate")
+
+
+def offline(ncp: Path, output: Path, chosen: Path) -> int:
     protocol, answers, cases = (
-        json.loads(PROTOCOL.read_text()),
+        json.loads(chosen.read_text()),
         json.loads(KEY.read_text())["answers"],
         load(ncp),
     )
     held_out = [c for c in cases if c.split == "holdout"]
+    training = [c for c in cases if c.split == "calibration"]
+    own = protocol["context"]["max_tokens"]
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
         found = controls.run_all(folder / "controls", cases, answers, protocol)
-        sizes = {}
-        for tokens in (840, 2000, 4000):
-            shown = contexts(folder / f"size-{tokens}", held_out, protocol, tokens)
+        sizes, fixed = {}, {}
+        for tokens in sorted({840, 1200, 2000, 4000, *budgets(protocol)}):
+            environment = at_budget(folder / f"size-{tokens}", protocol, tokens)
+            shown = contexts(environment, held_out)
+            smallest = least(environment, training, held_out, answers)
+            if tokens in budgets(protocol):
+                fixed[tokens] = shown
+            if tokens == own:
+                own_least = smallest
             reasons: dict[str, int] = {}
             for _, _, record in shown:
                 for item in record.items:
                     reasons[item.reason] = reasons.get(item.reason, 0) + 1
+            told = analyse.consumption({tokens: shown}, smallest, outputs=OUTPUTS)
             sizes[str(tokens)] = {
-                **analyse.shares(shown, (500, 1500, 3000)),
+                # If all that is optional were gone. No candidate does this; see the next one.
+                **analyse.shares(shown, OUTPUTS),
+                "largest_saving_of_a_candidate": {
+                    o: row["saving_at_most"][f"against_fixed_{tokens}"]
+                    for o, row in told["by_output_tokens"].items()
+                },
                 "items_by_reason": reasons,
             }
-            if tokens == protocol["context"]["max_tokens"]:
-                cost = price(shown, protocol, len(cases) - len(held_out))
+        shown = contexts(at_budget(folder / "training", protocol, own), training)
+        cost = price(shown, fixed[own], protocol)
+        used = analyse.consumption(fixed, own_least, outputs=OUTPUTS)
         ready = Environment(
             folder / "empty", origin="live", protocol=protocol, candidate=False
         ).readiness()
     passed = all(entry["passed"] for entry in found.values())
     report = {
         "simulated": True,
-        "digests": digests(),
+        "protocol": chosen.name,
+        "digests": digests(chosen),
         "versions": versions(ncp),
         "controls_passed": passed,
         "controls": found,
         "calibration_readiness": ready,
         "context_sizes": sizes,
+        "consumption": used,
         "price": cost,
         "limits_proposed": protocol["limits"],
     }
@@ -226,9 +281,10 @@ def offline(ncp: Path, output: Path) -> int:
                 "controls_passed": passed,
                 "failed": [n for n, e in found.items() if not e["passed"]],
                 "calibration": {k: ready[k] for k in ("eligible", "needed", "ready")},
-                "context_sizes": {
-                    k: v["largest_possible_saving"] for k, v in sizes.items()
+                "largest_saving_of_a_candidate": {
+                    k: v["largest_saving_of_a_candidate"] for k, v in sizes.items()
                 },
+                "consumption": used,
                 "price": cost,
             },
             indent=1,
@@ -249,10 +305,46 @@ def write(folder: Path, name: str, content: Any) -> None:
     (folder / name).write_text(text)
 
 
-def paid(stage: str, ncp: Path, state: Path, approval_path: Path | None) -> int:
-    protocol = json.loads(PROTOCOL.read_text())
+def projected(
+    cases: Sequence[Case], journal: Journal, environment: Environment
+) -> dict[str, Any] | None:
+    """The projection against each fixed budget, from contexts that NCP serves in copies, for nothing."""
+    protocol = environment.protocol
+    done = [e for i, e in journal.finished.items() if i.startswith("calibration:")]
+    ran = {e["case_id"] for e in done}
+    training = [c for c in cases if c.case_id in ran]
+    with tempfile.TemporaryDirectory() as name:
+        copy = Path(name) / "copy"
+        _copy(environment.folder, copy)
+        taught = Environment(
+            copy, origin="simulated", protocol=protocol, candidate=True
+        )
+        return analyse.projection(
+            done,
+            budget=budgets(protocol)[0],
+            candidate=contexts(taught, training, "candidate"),
+            other={
+                tokens: contexts(
+                    at_budget(Path(name) / str(tokens), protocol, tokens), training
+                )
+                for tokens in budgets(protocol)[1:]
+            },
+        )
+
+
+def _copy(state: Path, folder: Path) -> None:
+    """A copy to try things on. It is marked as simulated, so it can never be taken for the original."""
+    shutil.copytree(state, folder)
+    mark = folder / "phase7_5.json"
+    mark.write_text(json.dumps({**json.loads(mark.read_text()), "origin": "simulated"}))
+
+
+def paid(
+    stage: str, ncp: Path, state: Path, approval_path: Path | None, chosen: Path
+) -> int:
+    protocol = json.loads(chosen.read_text())
     approval = Approval.read(
-        approval_path, protocol=protocol, digests=digests(), stage=stage
+        approval_path, protocol=protocol, digests=digests(chosen), stage=stage
     )
     dispatcher = ClaudeCliDispatcher(approval)
     for name, path, commit in (
@@ -284,17 +376,12 @@ def paid(stage: str, ncp: Path, state: Path, approval_path: Path | None) -> int:
         if not (ready := environment.readiness())["ready"]:
             raise SystemExit(f"not calibrated: {ready['eligible']} of {needed}")
         bench.compare([c for c in cases if c.split == "holdout"], replay_set="pilot-1")
-    done = [
-        e
-        for e in bench.journal.finished.values()
-        if e["run_id"].startswith("calibration:")
-    ]
     print(
         json.dumps(
             {
                 "spent_usd": round(bench.journal.committed, 4),
                 "readiness": environment.readiness(),
-                "projection": analyse.projection(done, environment.needed()),
+                "projection": projected(cases, bench.journal, environment),
             },
             indent=1,
         )
@@ -302,9 +389,9 @@ def paid(stage: str, ncp: Path, state: Path, approval_path: Path | None) -> int:
     return 0
 
 
-def bundle(ncp: Path, state: Path, output: Path) -> int:
+def bundle(ncp: Path, state: Path, output: Path, chosen: Path) -> int:
     """The evidence for a reviewer: ids, numbers and verdicts. No prompt, no answer and no path."""
-    protocol, cases = json.loads(PROTOCOL.read_text()), load(ncp)
+    protocol, cases = json.loads(chosen.read_text()), load(ncp)
     environment = Environment(state, origin="live", protocol=protocol, candidate=True)
     journal = Journal(state / "journal.jsonl", cap_usd=0)
     held_out = [c for c in cases if c.split == "holdout"]
@@ -315,14 +402,11 @@ def bundle(ncp: Path, state: Path, output: Path) -> int:
     )
     report: dict[str, Any] = {
         "simulated": False,
-        "digests": digests(),
+        "digests": digests(chosen),
         "versions": versions(ncp),
         "protocol": protocol,
         "calibration_readiness": environment.readiness(),
-        "projection": analyse.projection(
-            [e for i, e in journal.finished.items() if i.startswith("calibration:")],
-            environment.needed(),
-        ),
+        "projection": projected(cases, journal, environment),
         "spent_usd": round(journal.committed, 4),
         "complete": complete,
     }
@@ -345,16 +429,9 @@ def bundle(ncp: Path, state: Path, output: Path) -> int:
     write(output, "arms.json", list(journal.finished.values()))
     with tempfile.TemporaryDirectory() as name:
         used = Path(name) / "copy"
-        subprocess.run(["cp", "-r", str(state), str(used)], check=True)
-        write(output, "rollback.json", _rollback_of_copy(used, held_out[0], protocol))
+        _copy(state, used)
+        write(output, "rollback.json", controls.rollback(used, held_out[0], protocol))
     return 0
-
-
-def _rollback_of_copy(
-    folder: Path, case: Case, protocol: Mapping[str, Any]
-) -> dict[str, Any]:
-    (folder / "phase7_5.json").write_text(json.dumps({"origin": "simulated"}))
-    return controls.rollback(folder, case, protocol)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -370,6 +447,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--state", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--approval", type=Path)
+    parser.add_argument("--protocol", type=Path, default=PROTOCOL)
     options = parser.parse_args(argv)
     needs = {
         "offline": ("output",),
@@ -381,14 +459,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if getattr(options, name) is None:
             parser.error(f"{options.action} needs --{name}")
     if options.action == "offline":
-        return offline(options.ncp, options.output)
+        return offline(options.ncp, options.output, options.protocol)
     if options.action == "bundle":
-        return bundle(options.ncp, options.state, options.output)
+        return bundle(options.ncp, options.state, options.output, options.protocol)
     return paid(
         {"calibrate": "calibration", "evaluate": "evaluation"}[options.action],
         options.ncp,
         options.state,
         options.approval,
+        options.protocol,
     )
 
 

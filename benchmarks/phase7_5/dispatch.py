@@ -97,7 +97,14 @@ class Approval:
         digests: Mapping[str, str],
         stage: str,
     ) -> Approval:
-        """``NotApproved`` unless the file names exactly the frozen files and the protocol that are here now."""
+        """``NotApproved`` unless the file names exactly the frozen files and the protocol that are here now.
+
+        A protocol may set limits of its own (``authorizes``). An approval cannot go past them: that takes
+        another protocol, and so another approval.
+        """
+        own = protocol.get("authorizes", {})
+        if stage not in own.get("stages", (stage,)):
+            raise NotApproved(f"this protocol has no stage {stage}")
         if path is None or not path.is_file():
             raise NotApproved("paid runs need the owner's approval file (--approval)")
         raw = json.loads(path.read_text())
@@ -115,6 +122,10 @@ class Approval:
             or not 0 < spend < 1000
         ):
             raise NotApproved("the approval has no usable max_spend_usd")
+        if spend > own.get("max_spend_usd", spend):
+            raise NotApproved(
+                f"this protocol allows {own['max_spend_usd']} USD at most"
+            )
         return cls(
             raw["approved_by"],
             tuple(raw["stages"]),

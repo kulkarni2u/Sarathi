@@ -22,8 +22,7 @@ from benchmarks.phase7_5.cases import (
     Chunk,
     seeded_text,
 )
-from benchmarks.phase7_5.analyse import projection
-from benchmarks.phase7_5.controls import measured, run_all, scripted
+from benchmarks.phase7_5.controls import run_all, scripted
 from benchmarks.phase7_5.dispatch import (
     Approval,
     ClaudeCliDispatcher,
@@ -38,6 +37,8 @@ from src.ncp_adapter.intelligence_v1 import EnvelopeScope, UsageBreakdown
 from src.runtime.context_eval import FrozenTaskSpec, PairedReplayRunner, ReplayRunResult
 
 PROTOCOL_NOW = json.loads(PROTOCOL.read_text())
+EXPERIMENT_FILE = PROTOCOL.with_name("protocol-4000.json")
+EXPERIMENT = json.loads(EXPERIMENT_FILE.read_text())
 
 
 def _case(number: int, split: str) -> Case:
@@ -51,7 +52,8 @@ def _case(number: int, split: str) -> Case:
         )
         chunks.append(
             Chunk(
-                f"{case_id}-k{n:02}", f"ncp/m{n}.py fn_{n}\ndef fn_{n}(value):\n{body}"
+                f"{case_id}-k{n:02}",
+                f"ncp/m{n}.py fn_{n}\n# See {name} .\ndef fn_{n}(value):\n{body}",
             )
         )
     return Case(
@@ -487,28 +489,132 @@ def test_calibration_and_comparison_refuse_each_others_cases(tmp_path: Path) -> 
         bench.compare(SYNTHETIC[-1:], replay_set="x")
 
 
-def test_projection_allows_no_more_than_ncp_then_gives(tmp_path: Path) -> None:
+def _calibrated(
+    folder: Path, protocol: dict[str, Any], used: str = "some"
+) -> tuple[Bench, list[Any]]:
     environment = Environment(
-        tmp_path / "e", origin="simulated", protocol=PROTOCOL_NOW, candidate=True
+        folder / "e", origin="simulated", protocol=protocol, candidate=True
     )
     bench = Bench(
         environment,
         SimulatedDispatcher(
-            scripted(ANSWERS), usage=measured({"fixed": 1, "candidate": 1})
+            scripted(ANSWERS, used=used),
+            # What a provider would count: three characters to a token.
+            usage=lambda system, user, _text: UsageBreakdown(
+                mode="measured",
+                input_tokens=len(system + user) // 3,
+                output_tokens=1000,
+            ),
         ),
         ANSWERS,
-        Journal(tmp_path / "j", cap_usd=0),
+        Journal(folder / "j", cap_usd=0),
         SYNTHETIC,
     )
-    assert projection([], []) is None
-    entries = bench.calibrate(SYNTHETIC[30:60], enough=lambda: False)
-    told = projection(entries, environment.needed())
-    _, arms = bench.compare(SYNTHETIC[:1], replay_set="x")
-    given = next(e["recommendation"] for e in arms if e["recommendation"])
-    assert told is not None and given["optional_tokens"] >= min(
-        told["allowance_tokens"], given["allowance_tokens"]
+    return bench, bench.calibrate(SYNTHETIC[30:60], enough=lambda: False)
+
+
+def test_projection_is_what_the_comparison_then_uses(tmp_path: Path) -> None:
+    bench, entries = _calibrated(tmp_path, PROTOCOL_NOW, used="none")
+    needed = bench.environment.needed()
+    told = cli.projected(SYNTHETIC, bench.journal, bench.environment)
+    assert told is not None and set(told["projected_saving"]) == {"against_fixed_840"}
+    assert told["runs"] == 30 and told["used_items_missing_in"] == {"candidate": 0}
+    # It was tried in a copy: nothing was added to the calibration.
+    assert bench.environment.needed() == needed
+    _, arms = bench.compare(SYNTHETIC[:30], replay_set="x")
+    tokens = {
+        arm: sum(
+            a["usage"]["input_tokens"] + a["usage"]["output_tokens"]
+            for e in arms
+            if e["served"] == arm
+            for a in e["attempts"]
+        )
+        for arm in ("fixed", "candidate")
+    }
+    saving = 1 - tokens["candidate"] / tokens["fixed"]
+    assert saving > 0.05
+    assert told["projected_saving"]["against_fixed_840"] == pytest.approx(
+        saving, abs=0.02
     )
-    assert told["runs"] == 30 and 0 <= told["projected_saving"] < 1
+
+
+@pytest.mark.parametrize("protocol", [PROTOCOL_NOW, EXPERIMENT], ids=["840", "4000"])
+def test_ncp_never_cuts_the_optional_room_below_half(
+    tmp_path: Path, protocol: dict[str, Any]
+) -> None:
+    """Why a large budget cannot save much. If this fails, NCP has changed and the projections are out of date."""
+    bench, _ = _calibrated(tmp_path, protocol, used="none")
+    assert max(bench.environment.needed()) < 50
+    _, arms = bench.compare(SYNTHETIC[:5], replay_set="x")
+    for told in (a["recommendation"] for a in arms if a["recommendation"]):
+        assert told["optional_tokens"] >= told["allowance_tokens"] // 2
+
+
+def test_projection_against_both_baselines(tmp_path: Path) -> None:
+    bench, entries = _calibrated(tmp_path, EXPERIMENT)
+    told = cli.projected(SYNTHETIC, bench.journal, bench.environment)
+    assert told is not None
+    tokens, saving = told["tokens_per_run"], told["projected_saving"]
+    assert tokens["fixed_4000"] == round(
+        sum(
+            a["usage"]["input_tokens"] + a["usage"]["output_tokens"]
+            for e in entries
+            for a in e["attempts"]
+        )
+        / len(entries)
+    )
+    assert tokens["fixed_840"] < tokens["fixed_4000"]
+    for name in ("fixed_840", "fixed_4000"):
+        assert saving[f"against_{name}"] == pytest.approx(
+            1 - tokens["candidate"] / tokens[name], abs=0.001
+        )
+    # The script cites items at random, so some of them are out of reach of the smaller budget.
+    assert 0 < told["used_items_missing_in"]["fixed_840"] <= 30
+    assert told["used_items_missing_in"]["candidate"] == 0
+
+
+# -- the experiment beside the baseline ---------------------------------------
+
+
+def test_experiment_differs_from_the_baseline_in_its_budget_only() -> None:
+    assert PROTOCOL_NOW["context"]["max_tokens"] == 840
+    assert EXPERIMENT["context"] == {**PROTOCOL_NOW["context"], "max_tokens": 4000}
+    own = {"name", "baseline", "authorizes", "context"}
+    assert {k: v for k, v in EXPERIMENT.items() if k not in own} == {
+        k: v for k, v in PROTOCOL_NOW.items() if k != "context"
+    }
+    assert EXPERIMENT["baseline"] == {
+        "protocol": PROTOCOL.name,
+        "sha256": cli.digests()["protocol_sha256"],
+        "max_tokens": 840,
+    }
+    assert cli.budgets(PROTOCOL_NOW) == [840]
+    assert cli.budgets(EXPERIMENT) == [4000, 840]
+
+
+@pytest.mark.parametrize(
+    ("stage", "changes", "why"),
+    [
+        ("evaluation", {"stages": ["calibration", "evaluation"]}, "no stage"),
+        ("calibration", {"max_spend_usd": 8.01}, "8.0 USD at most"),
+        ("calibration", cli.digests(), "another protocol"),
+    ],
+)
+def test_experiment_allows_calibration_up_to_its_ceiling_only(
+    tmp_path: Path, stage: str, changes: dict[str, Any], why: str
+) -> None:
+    here = cli.digests(EXPERIMENT_FILE)
+    fits = _approval(tmp_path, **{**here, "max_spend_usd": 8})
+    Approval.read(fits, protocol=EXPERIMENT, digests=here, stage="calibration")
+    other = _approval(tmp_path, **{**here, "max_spend_usd": 8, **changes})
+    with pytest.raises(NotApproved, match=why):
+        Approval.read(other, protocol=EXPERIMENT, digests=here, stage=stage)
+
+
+def test_folder_of_one_protocol_is_closed_to_the_other(tmp_path: Path) -> None:
+    Environment(tmp_path, origin="live", protocol=PROTOCOL_NOW, candidate=False)
+    with pytest.raises(ValueError, match="another protocol"):
+        Environment(tmp_path, origin="live", protocol=EXPERIMENT, candidate=False)
 
 
 def test_evidence_with_something_private_is_not_written(tmp_path: Path) -> None:

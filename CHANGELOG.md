@@ -11,7 +11,9 @@ All notable changes to Sarathi are documented here.
   offline controls, a spending cap and an approval file without which no model
   is called. Not imported by Sarathi. `PairedReplayRunner` can give each arm a
   run id of its own (`distinct_run_ids`, off by default) and records provider
-  and model.
+  and model. A second protocol (`protocol-4000.json`) allows calibration only,
+  with 4,000 tokens and up to 8 USD. Two defects found on the way are described
+  in `benchmarks/phase7_5/issues`; neither is fixed yet.
 - Added NCP improvement records for policy proposals (direct mode): each
   proposal LEARN generates is filed as an NCP improvement attempt under a
   problem named by its title, and accept / reject / rollback set its status.

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import random
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -141,14 +140,30 @@ def result(
     }
 
 
-def projection(
-    entries: Sequence[Mapping[str, Any]], needed: Sequence[int]
-) -> dict[str, Any] | None:
-    """What the candidate would have saved on the calibration itself, before anything is paid for the comparison.
+Contexts = Sequence[tuple[Case, str, Any]]
 
-    NCP never gives the candidate less than the 95th percentile of what was needed. This is that least, applied to the contexts that were served, items kept
-    in the order of their rank, so it leans to the hopeful side. Fitted to the data it is tried on and blind to lost successes, so it is a
-    reason to stop early and never a result.
+
+def prompt_chars(contexts: Contexts) -> dict[str, int]:
+    return {
+        case.case_id: len("".join(prompt(case, text, "x" * 30)))
+        for case, text, _ in contexts
+    }
+
+
+def projection(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    budget: int,
+    candidate: Contexts,
+    other: Mapping[int, Contexts],
+) -> dict[str, Any] | None:
+    """What the candidate would have used on the calibration itself, before anything is paid for a comparison.
+
+    ``candidate``: the contexts NCP serves a candidate for these cases now, with what it has learned.
+    ``other``: the contexts under another fixed budget. The tokens of both are projected from the length of
+    their prompts, the provider's own count per character and the output of the run that was paid for. It is
+    fitted to the data it is tried on and blind to lost successes: a reason to stop early and never a result.
+    ``used_items_missing_in`` counts the successful runs that used an item the other budget does not show.
     """
     done = [
         e
@@ -156,43 +171,80 @@ def projection(
         if e["attempts"]
         and all(a["usage"]["mode"] == "measured" for a in e["attempts"])
     ]
-    if not done or not needed:
+    if not done:
         return None
-    allowance = sorted(needed)[max(0, math.ceil(0.95 * len(needed)) - 1)]
-    cut, spent = 0.0, 0
+    spent = 0
+    changed = {"candidate": candidate, **{f"fixed_{b}": c for b, c in other.items()}}
+    lengths = {name: prompt_chars(rows) for name, rows in changed.items()}
+    totals = {name: 0.0 for name in changed}
+    shown = {
+        name: {c.case_id: {i.item_id for i in r.items} for c, _, r in rows}
+        for name, rows in changed.items()
+    }
+    missing = {name: 0 for name in changed}
     for entry in done:
-        told, first = (
-            entry["retrieval"]["payload"],
-            entry["attempts"][0]["usage"]["input_tokens"],
-        )
-        # Like NCP, count what is in the context beside the items as part of the allowance.
-        room = max(
-            0,
-            told["context_tokens"]
-            - told["fixed_tokens"]
-            - sum(i["estimated_tokens"] for i in told["items"]),
-        )
-        for item in told["items"]:
-            if not item["required"]:
-                room += item["estimated_tokens"]
-                if (
-                    room > allowance
-                ):  # NCP counts four characters to a token; the provider's own count is scaled in.
-                    cut += (
-                        item["estimated_tokens"]
-                        * 4
-                        * first
-                        / entry["prompt_chars"]
-                        * len(entry["attempts"])
-                    )
-        spent += sum(
-            a["usage"]["input_tokens"] + a["usage"]["output_tokens"]
-            for a in entry["attempts"]
-        )
+        into = sum(a["usage"]["input_tokens"] for a in entry["attempts"])
+        used = into + sum(a["usage"]["output_tokens"] for a in entry["attempts"])
+        spent += used
+        last, case_id = entry["attempts"][-1], entry["case_id"]
+        for name in changed:
+            chars = lengths[name][case_id] - entry["prompt_chars"]
+            totals[name] += used + chars * into / entry["prompt_chars"]
+            if last["result"] == "success":
+                missing[name] += not shown[name][case_id].issuperset(
+                    last["used_ids"] or ()
+                )
+    fixed = {
+        f"fixed_{budget}": spent,
+        **{n: v for n, v in totals.items() if n != "candidate"},
+    }
     return {
         "runs": len(done),
-        "allowance_tokens": allowance,
-        "projected_saving": round(cut / spent, 4),
+        "tokens_per_run": {
+            **{name: round(total / len(done)) for name, total in fixed.items()},
+            "candidate": round(totals["candidate"] / len(done)),
+        },
+        "projected_saving": {
+            f"against_{name}": round(1 - totals["candidate"] / total, 4)
+            for name, total in fixed.items()
+        },
+        "used_items_missing_in": missing,
+    }
+
+
+def consumption(
+    fixed: Mapping[int, Contexts],
+    least: Contexts,
+    *,
+    outputs: Sequence[int],
+) -> dict[str, Any]:
+    """Tokens per review under each fixed budget, and the least that a candidate can come to.
+
+    ``least``: the contexts NCP serves after a calibration in which nothing optional was ever used, so that it
+    cuts all it ever cuts. NCP scales the optional room by the difficulty of the task, from 0.5 up, so a large
+    budget stays large whatever is learned. At three characters to a token, with an assumed output length.
+    """
+
+    def mean(contexts: Contexts) -> float:
+        return sum(prompt_chars(contexts).values()) / CHARS_PER_TOKEN / len(contexts)
+
+    inputs = {f"fixed_{b}": mean(rows) for b, rows in fixed.items()}
+    candidate = mean(least)
+    return {
+        "cases": len(least),
+        "by_output_tokens": {
+            str(o): {
+                "tokens_per_run": {
+                    **{name: round(v + o) for name, v in inputs.items()},
+                    "candidate_at_least": round(candidate + o),
+                },
+                "saving_at_most": {
+                    f"against_{name}": round(1 - (candidate + o) / (v + o), 4)
+                    for name, v in inputs.items()
+                },
+            }
+            for o in outputs
+        },
     }
 
 

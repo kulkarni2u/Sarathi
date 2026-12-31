@@ -16,15 +16,16 @@ from ncp.mcp.server import make_handlers
 from ncp.stores.sqlite import SQLiteStore
 from ncp.types import SubconsciousChunk
 
-from .cases import Case
+from .cases import Case, digest
 
 WORKSPACE, PROJECT, PRINCIPAL = "phase7-5", "small-pr-review", "local"
 _MARK = "phase7_5.json"
 
 
 class Environment:
-    """``origin`` is written into the folder when it is made. A folder of another origin is refused, so what a
-    simulation left can never be taken for calibration, and no NCP that somebody uses can be opened here.
+    """``origin`` and the protocol are written into the folder when it is made. A folder of another origin or
+    protocol is refused, so what a simulation or another budget left can never be taken for calibration, and
+    no NCP that somebody uses can be opened here.
     """
 
     def __init__(
@@ -37,15 +38,20 @@ class Environment:
         enabled: bool = True,
     ) -> None:
         self.folder, self.origin, self.protocol = folder, origin, protocol
-        mark = folder / _MARK
+        mark, mine = folder / _MARK, digest(dict(protocol))
         if folder.exists() and any(folder.iterdir()):
             if not mark.is_file():
                 raise ValueError(f"{folder} is not a folder of this benchmark")
-            if (found := json.loads(mark.read_text())["origin"]) != origin:
-                raise ValueError(f"{folder} holds {found} records, not {origin}")
+            found = json.loads(mark.read_text())
+            if found["origin"] != origin:
+                raise ValueError(
+                    f"{folder} holds {found['origin']} records, not {origin}"
+                )
+            if found["protocol"] != mine:
+                raise ValueError(f"{folder} belongs to another protocol")
         else:
             folder.mkdir(parents=True, exist_ok=True)
-            mark.write_text(json.dumps({"origin": origin}))
+            mark.write_text(json.dumps({"origin": origin, "protocol": mine}))
         self.open(candidate=candidate, enabled=enabled)
 
     def open(self, *, candidate: bool, enabled: bool = True) -> None:

@@ -2,7 +2,28 @@
 
 A repeatable comparison of NCP's fixed context budget with the `candidate` budget that NCP learns from
 calibration, on 30 held-out reviews of small pull requests, with SQLite. **No paid call has been made.**
-`protocol.json` is a proposal until its owner approves it.
+Both protocols are proposals until their owner approves them.
+
+| Protocol | Budget | Stages | Ceiling | Offline evidence |
+|---|---|---|---|---|
+| `protocol.json`, the baseline | 840 tokens, NCP's default | both, with an approval | as approved | `results/offline.json` |
+| `protocol-4000.json`, an experiment | 4,000 tokens | calibration only | 8 USD | `results/experiment-4000/offline.json` |
+
+The experiment differs from the baseline in its budget and nothing else, names the baseline by its digest, and
+has limits of its own that no approval can go past. Its state folder cannot be used with the other protocol.
+
+**Read this first: neither budget can reach the proposed saving of 15 %.** NCP 1.9.7 never cuts the room for
+optional context below about half, whatever the calibration finds. On the held-out cases, a candidate that needs
+nothing optional at all comes to this many tokens per review:
+
+| Output (assumed) | Fixed 840 | Fixed 4,000 | Candidate of 4,000, at least | against 4,000 | against 840 |
+|---|---|---|---|---|---|
+| 1,000 | 5,024 | 5,815 | 5,714 | saves 1.7 % | costs 13.7 % more |
+| 3,000 | 7,024 | 7,815 | 7,714 | saves 1.3 % | costs 9.8 % more |
+| 6,000 | 10,024 | 10,815 | 10,714 | saves 0.9 % | costs 6.9 % more |
+
+A candidate of 840 tokens saves at most 4 to 8 % against the fixed 840. Input is estimated at three characters
+to a token; the contexts are the ones NCP serves. Only more solved cases could make up the rest.
 
 Nothing here is imported by Sarathi, and no NCP that somebody uses is ever opened. The one change to `src/` is
 opt-in and in an evaluation-only module: `PairedReplayRunner(distinct_run_ids=True)`, and provider and model
@@ -20,14 +41,16 @@ python -m pytest -q tests/test_phase7_context_outcomes.py tests/test_phase7_5_be
 
 python -m benchmarks.phase7_5.cases check  --ncp $NCP              # rebuild all inputs from git, compare digests
 python -m benchmarks.phase7_5.cases verify --ncp $NCP              # run the tests behind every defect again
-python -m benchmarks.phase7_5 offline   --ncp $NCP --output DIR    # controls, readiness, price
+python -m benchmarks.phase7_5 offline   --ncp $NCP --output DIR    # controls, readiness, tokens, price
+python -m benchmarks.phase7_5.findings  --ncp $NCP                 # the two defects in issues/
 
 python -m benchmarks.phase7_5 calibrate --ncp $NCP --state DIR --approval FILE    # paid
 python -m benchmarks.phase7_5 evaluate  --ncp $NCP --state DIR --approval FILE    # paid
 python -m benchmarks.phase7_5 bundle    --ncp $NCP --state DIR --output DIR       # redacted evidence
 ```
 
-The paid commands need `ANTHROPIC_API_KEY` in the environment and an approval file:
+Each `python -m benchmarks.phase7_5` command takes `--protocol benchmarks/phase7_5/protocol-4000.json` for the
+experiment. The paid commands need `ANTHROPIC_API_KEY` in the environment and an approval file:
 
 ```json
 {"approved_by": "...", "stages": ["calibration"], "max_spend_usd": 0,
@@ -39,8 +62,10 @@ void. `max_spend_usd` is for the whole `--state` folder, both stages together. B
 cost is set aside, and a call that could pass the sum is not made. After a crash the same command goes on: what
 is finished is not paid for again, and a call without an answer counts with all that was set aside for it.
 
-Proposed sums: 8 USD for the calibration (3.70 expected), 20 USD for both stages (8.50 expected). If all 46
-calibration cases are used up before 30 count, the harness stops; new cases and their price are a new approval.
+The calibration of the experiment costs about 2.00, 3.90 or 6.60 USD if all 46 cases run once with 1,000, 3,000
+or 6,000 output tokens each. It stops at 30 samples, so it is less if most reviews succeed. The ceiling of 8 USD
+is enough for all 46 at up to about 6,600 output tokens. If the cases are used up before 30 count, the harness
+stops; new cases and their price are a new approval.
 
 ## The cases
 
@@ -63,21 +88,19 @@ input included, for all attempts, over the successful cases. The grader uses non
 
 NCP's `compare` and Sarathi's `summarize_paired_results` judge the same runs, and both must agree. Less than 30
 valid pairs, an unknown token count, an unknown item use, a run served by the other budget or a stopped run makes
-the result exploratory, and the fixed budget stays. `calibrate` also prints what the candidate would have saved
-on the calibration, so that a comparison with nothing to win need not be paid for.
+the result exploratory, and the fixed budget stays. `calibrate` also prints what the candidate would have used
+on the calibration, in tokens and against each fixed budget, and how often a review used an item that the other
+budget leaves out. NCP serves the candidate's contexts for this in a copy, for nothing.
 
 ## What this found
 
-- **The proposed saving may be out of reach.** At NCP's default budget of 840 tokens the optional context is so
-  small a part of a review that dropping *all* of it would save about 9 to 14 %, less than the proposed 15 %.
-  At 2,000 tokens the most is about 16 to 25 %, at 4,000 about 18 to 27 % (for 3,000 to 500 output tokens;
-  estimates, see `results/offline.json`). A real candidate keeps what was used and saves less.
-- **Sarathi's own usage record cannot serve as a measurement for Claude.** `build_usage_record` takes
-  `input_tokens`, which leaves out cached input, and marks the record as estimated because Claude reports no
-  total. The pilot reads the CLI's `modelUsage` instead. Production is unchanged; live Phase 7 outcomes need a fix.
-- **NCP finds little by a descriptive task.** `ncp_get_context` searches `task` and `slot` each as one phrase and
-  refuses spaces in them. The pilot therefore asks for the names of the two definitions that changed most. Even
-  so, about four in ten optional items come from the trust and recency fallback and not from the search.
+- **NCP's candidate cannot save 15 % here, at any budget that was tried** (840, 1,200, 2,000 and 4,000 tokens).
+  See the table above. An earlier version of this page gave 9 to 27 % as the most that could be saved. That was
+  the share of all optional context, and no candidate drops all of it.
+- **Sarathi's own usage record cannot serve as a measurement for Claude.** See `issues/sarathi-token-accounting.md`.
+  The pilot reads the CLI's `modelUsage` instead.
+- **NCP cannot search for a described task.** See `issues/ncp-retrieval-query.md`. The pilot asks for the names of
+  the two definitions that changed most.
 - **The CLI's `--max-budget-usd` is checked after a request, not before.** A simulated answer that was cut off
   cost 0.34 USD under a limit of 0.25. So the harness sets aside twice the limit for each call.
 

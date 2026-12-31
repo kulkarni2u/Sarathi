@@ -39,6 +39,9 @@ void. `max_spend_usd` is for the whole `--state` folder, both stages together. B
 cost is set aside, and a call that could pass the sum is not made. After a crash the same command goes on: what
 is finished is not paid for again, and a call without an answer counts with all that was set aside for it.
 
+Proposed sums: 8 USD for the calibration (3.70 expected), 20 USD for both stages (8.50 expected). If all 46
+calibration cases are used up before 30 count, the harness stops; new cases and their price are a new approval.
+
 ## The cases
 
 `mine.py` takes commits of NCP that are the size of a small pull request (5 to 200 changed lines in at most five

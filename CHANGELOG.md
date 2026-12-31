@@ -6,6 +6,12 @@ All notable changes to Sarathi are documented here.
 
 ### Added
 
+- Added the Phase 7.5 pilot (`benchmarks/phase7_5`): a repeatable comparison of
+  NCP's fixed and candidate context budgets on 30 frozen small-PR reviews, with
+  offline controls, a spending cap and an approval file without which no model
+  is called. Not imported by Sarathi. `PairedReplayRunner` can give each arm a
+  run id of its own (`distinct_run_ids`, off by default) and records provider
+  and model.
 - Added NCP improvement records for policy proposals (direct mode): each
   proposal LEARN generates is filed as an NCP improvement attempt under a
   problem named by its title, and accept / reject / rollback set its status.

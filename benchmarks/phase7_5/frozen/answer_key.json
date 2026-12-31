@@ -1,0 +1,1126 @@
+{
+ "schema": 1,
+ "answers": {
+  "h01": {
+   "kind": "clean",
+   "tests": [
+    "tests/test_async_tools.py"
+   ]
+  },
+  "h02": {
+   "kind": "clean",
+   "tests": [
+    "tests/test_assembler.py",
+    "tests/test_budget_accuracy.py",
+    "tests/test_config.py",
+    "tests/test_hotpotqa_style_benchmark.py",
+    "tests/test_mmr_selection.py",
+    "tests/test_packing_defaults.py"
+   ]
+  },
+  "h03": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/integration/checks.py",
+   "line": 120,
+   "before": "        if task_id is None:",
+   "after": "        if task_id is not None:",
+   "tests": [
+    "tests/integration/test_checks.py"
+   ]
+  },
+  "h04": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/cli.py",
+   "line": 3978,
+   "before": "    if \"error\" in report:",
+   "after": "    if \"error\" not in report:",
+   "tests": [
+    "tests/integration/test_change_scenario.py",
+    "tests/integration/test_changes.py"
+   ]
+  },
+  "h05": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/adaptive_budget.py",
+   "line": 144,
+   "before": "    unproven: bool = False,",
+   "after": "    unproven: bool = True,",
+   "tests": [
+    "tests/test_adaptive_budget.py"
+   ]
+  },
+  "h06": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/skill_cache.py",
+   "line": 273,
+   "before": "        if complete is not None:",
+   "after": "        if complete is None:",
+   "tests": [
+    "tests/test_skill_cache.py"
+   ]
+  },
+  "h07": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/skill_cache.py",
+   "line": 104,
+   "before": "    pos = 0",
+   "after": "    pos = 1",
+   "tests": [
+    "tests/test_skill_cache.py"
+   ]
+  },
+  "h08": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/integration/reads.py",
+   "line": 292,
+   "before": "                        self.resolve_recent_ref(_TURN_REF + record.turn_id) == record):",
+   "after": "                        self.resolve_recent_ref(_TURN_REF + record.turn_id) != record):",
+   "tests": [
+    "tests/integration/test_interfaces.py"
+   ]
+  },
+  "h09": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/mcp/server.py",
+   "line": 1890,
+   "before": "        if pipeline_id is not None and not isinstance(pipeline_id, str):",
+   "after": "        if pipeline_id is not None or not isinstance(pipeline_id, str):",
+   "tests": [
+    "tests/test_identity_signing.py",
+    "tests/test_ontology_retrieval.py",
+    "tests/test_response_budget.py"
+   ]
+  },
+  "h10": {
+   "kind": "clean",
+   "tests": [
+    "tests/test_prompt_prefix_stability.py"
+   ]
+  },
+  "h11": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/integration/reads.py",
+   "line": 353,
+   "before": "            if any(seen != revision or (stale and not was_stale)",
+   "after": "            if any(seen != revision or (stale or not was_stale)",
+   "tests": [
+    "tests/integration/test_reads.py"
+   ]
+  },
+  "h12": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/insights/regret.py",
+   "line": 484,
+   "before": "        if orig_sel.candidate_id in orig_by_id:",
+   "after": "        if orig_sel.candidate_id not in orig_by_id:",
+   "tests": [
+    "tests/insights/test_review_findings.py"
+   ]
+  },
+  "h13": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/mcp/server.py",
+   "line": 1861,
+   "before": "        signature_version = args.get(\"signature_version\", 1)",
+   "after": "        signature_version = args.get(\"signature_version\", 2)",
+   "tests": [
+    "tests/test_identity_signing.py",
+    "tests/test_ontology_seed.py"
+   ]
+  },
+  "h14": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/mcp/server.py",
+   "line": 1699,
+   "before": "            will_produce_raw_ref=False,",
+   "after": "            will_produce_raw_ref=True,",
+   "tests": [
+    "tests/test_post_turn_batch_validation.py"
+   ]
+  },
+  "h15": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/integration/reads.py",
+   "line": 404,
+   "before": "        if memo is None or not sources:",
+   "after": "        if memo is None or sources:",
+   "tests": [
+    "tests/integration/test_interfaces.py"
+   ]
+  },
+  "h16": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/mcp/server.py",
+   "line": 2083,
+   "before": "            if verdict is True or precedent.confidence >= decisions_precedent_min_confidence:",
+   "after": "            if verdict is not True or precedent.confidence >= decisions_precedent_min_confidence:",
+   "tests": [
+    "tests/test_decision_compile.py",
+    "tests/test_decision_loop_example.py"
+   ]
+  },
+  "h17": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/cli.py",
+   "line": 3697,
+   "before": "                          if key is None else str(kafka[key]))  # type: ignore[index]",
+   "after": "                          if key is not None else str(kafka[key]))  # type: ignore[index]",
+   "tests": [
+    "tests/test_ontology_scan_messaging.py"
+   ]
+  },
+  "h18": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/mcp/server.py",
+   "line": 1898,
+   "before": "    return any(chunk.pipeline_id == pipeline_id for chunk in chunks)",
+   "after": "    return any(chunk.pipeline_id != pipeline_id for chunk in chunks)",
+   "tests": [
+    "tests/test_mcp_server.py"
+   ]
+  },
+  "h19": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/dogfood.py",
+   "line": 717,
+   "before": "            else auth_token or None",
+   "after": "            else auth_token and None",
+   "tests": [
+    "tests/test_dogfood.py"
+   ]
+  },
+  "h20": {
+   "kind": "clean",
+   "tests": [
+    "tests/test_config.py",
+    "tests/test_future_stores.py"
+   ]
+  },
+  "h21": {
+   "kind": "clean",
+   "tests": [
+    "tests/test_context_policy_request_path.py"
+   ]
+  },
+  "h22": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/context_policy.py",
+   "line": 56,
+   "before": "        if value is None:",
+   "after": "        if value is not None:",
+   "tests": [
+    "tests/test_context_policy.py"
+   ]
+  },
+  "h23": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/benchmarks.py",
+   "line": 201,
+   "before": "        rag_budget = context_token_budget if context_token_budget is not None else ncp_context_tokens",
+   "after": "        rag_budget = context_token_budget if context_token_budget is None else ncp_context_tokens",
+   "tests": [
+    "tests/test_baselines.py",
+    "tests/test_benchmarks.py",
+    "tests/test_efficacy.py",
+    "tests/test_hotpotqa_style_benchmark.py",
+    "tests/test_needle.py",
+    "tests/test_task_success_harness.py"
+   ]
+  },
+  "h24": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/ontology/scan.py",
+   "line": 436,
+   "before": "            if key is None:",
+   "after": "            if key is not None:",
+   "tests": [
+    "tests/test_ontology_scan.py"
+   ]
+  },
+  "h25": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/cli.py",
+   "line": 2187,
+   "before": "    if not typed and not query:",
+   "after": "    if not typed or not query:",
+   "tests": [
+    "tests/test_decisions.py"
+   ]
+  },
+  "h26": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/api.py",
+   "line": 214,
+   "before": "    if memo and memo.get(\"result_summary\"):",
+   "after": "    if memo or memo.get(\"result_summary\"):",
+   "tests": [
+    "tests/test_api.py",
+    "tests/test_langgraph_example.py"
+   ]
+  },
+  "h27": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/integration/checks.py",
+   "line": 198,
+   "before": "            _all_valid(registry, [c for c, (_, was) in zip(loaded, reader.contracts) if c and c[0].revision == was], scope)",
+   "after": "            _all_valid(registry, [c for c, (_, was) in zip(loaded, reader.contracts) if c and c[0].revision != was], scope)",
+   "tests": [
+    "tests/integration/test_checks.py"
+   ]
+  },
+  "h28": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/insights/snapshot.py",
+   "line": 1315,
+   "before": "    if sources is None or not sources.complete or not sources.records or sources.internal_reasons:",
+   "after": "    if sources is None and not sources.complete or not sources.records or sources.internal_reasons:",
+   "tests": [
+    "tests/integration/test_reads.py"
+   ]
+  },
+  "h29": {
+   "kind": "clean",
+   "tests": [
+    "tests/test_overview.py"
+   ]
+  },
+  "h30": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/integration/visibility.py",
+   "line": 433,
+   "before": "                contract_set_id(connection, scope, task_id) == identity and not _incomplete(connection, scope)",
+   "after": "                contract_set_id(connection, scope, task_id) != identity and not _incomplete(connection, scope)",
+   "tests": [
+    "tests/integration/test_contract_set.py"
+   ]
+  },
+  "c01": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/integration/visibility.py",
+   "line": 377,
+   "before": "        if newest < self._newest:",
+   "after": "        if newest <= self._newest:",
+   "tests": [
+    "tests/integration/test_visibility.py"
+   ]
+  },
+  "c02": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/ontology/scan_messaging.py",
+   "line": 503,
+   "before": "    if not items or not CREATOR.match(items[-1][1]):",
+   "after": "    if not items or CREATOR.match(items[-1][1]):",
+   "tests": [
+    "tests/test_ontology_scan_messaging.py",
+    "tests/test_ontology_scan_resolution.py"
+   ]
+  },
+  "c03": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/mcp/server.py",
+   "line": 3300,
+   "before": "                if held_session is None or held_session.last_context is None:",
+   "after": "                if held_session is None or held_session.last_context is not None:",
+   "tests": [
+    "tests/test_auto_calibrate.py",
+    "tests/test_outcome_context.py",
+    "tests/test_principals.py",
+    "tests/test_tool_profile_per_connection.py",
+    "tests/test_trust_pinning.py"
+   ]
+  },
+  "c04": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/mcp/server.py",
+   "line": 1665,
+   "before": "                \"disabled\": True,",
+   "after": "                \"disabled\": False,",
+   "tests": [
+    "tests/test_mcp_server.py",
+    "tests/test_memoization.py"
+   ]
+  },
+  "c05": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/insights/snapshot.py",
+   "line": 599,
+   "before": "        moved = False",
+   "after": "        moved = True",
+   "tests": [
+    "tests/integration/test_visibility.py"
+   ]
+  },
+  "c06": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/intelligence/evaluate.py",
+   "line": 180,
+   "before": "    untimed = sum(a.payload.elapsed_ms == 0 for a in attempts)",
+   "after": "    untimed = sum(a.payload.elapsed_ms == 1 for a in attempts)",
+   "tests": [
+    "tests/intelligence/test_intelligence_evaluate.py"
+   ]
+  },
+  "c07": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/integration/visibility.py",
+   "line": 116,
+   "before": "        if not excluded:",
+   "after": "        if excluded:",
+   "tests": [
+    "tests/integration/test_visibility.py"
+   ]
+  },
+  "c08": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/stores/consolidation.py",
+   "line": 302,
+   "before": "                if claim_polarity(left.content) == claim_polarity(right.content):",
+   "after": "                if claim_polarity(left.content) != claim_polarity(right.content):",
+   "tests": [
+    "tests/test_fanin_contradiction_first.py"
+   ]
+  },
+  "c09": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/stores/memo.py",
+   "line": 46,
+   "before": "    if pipeline_id is None and model is None and provider is None:",
+   "after": "    if pipeline_id is None and model is not None and provider is None:",
+   "tests": [
+    "tests/test_memo_correctness.py"
+   ]
+  },
+  "c10": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/mcp/server.py",
+   "line": 1819,
+   "before": "                \"recorded\": False,",
+   "after": "                \"recorded\": True,",
+   "tests": [
+    "tests/test_decision_compile.py"
+   ]
+  },
+  "c11": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/ontology/stores/sqlite.py",
+   "line": 327,
+   "before": "            return False  # nothing to reconcile against: fail closed",
+   "after": "            return True  # nothing to reconcile against: fail closed",
+   "tests": [
+    "tests/test_ontology_sqlite.py"
+   ]
+  },
+  "c12": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/agent_handoff.py",
+   "line": 804,
+   "before": "            raw_chunk, store=run.store, config=run.config, allow_duplicate=True",
+   "after": "            raw_chunk, store=run.store, config=run.config, allow_duplicate=False",
+   "tests": [
+    "tests/test_agent_handoff.py"
+   ]
+  },
+  "c13": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/task_watch.py",
+   "line": 181,
+   "before": "    return [w for w in found if w.task_id == task_id and w.whisper_type in _WATCHED_WHISPER_TYPES]",
+   "after": "    return [w for w in found if w.task_id != task_id and w.whisper_type in _WATCHED_WHISPER_TYPES]",
+   "tests": [
+    "tests/test_async_tools.py"
+   ]
+  },
+  "c14": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/integration/checks.py",
+   "line": 225,
+   "before": "    if not valid or not basis.supported_by(now):",
+   "after": "    if not valid and not basis.supported_by(now):",
+   "tests": [
+    "tests/integration/test_checks.py"
+   ]
+  },
+  "c15": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/ontology/scan.py",
+   "line": 875,
+   "before": "    return f\"unresolved:{kind}:{digest[:12]}\"",
+   "after": "    return f\"unresolved:{kind}:{digest[:13]}\"",
+   "tests": [
+    "tests/test_ontology_scan_resolution.py"
+   ]
+  },
+  "c16": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/integration/checks.py",
+   "line": 142,
+   "before": "            valid = bool(contracts) and not unfinished",
+   "after": "            valid = bool(contracts) and unfinished",
+   "tests": [
+    "tests/integration/test_checks.py"
+   ]
+  },
+  "c17": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/ontology/scan.py",
+   "line": 1387,
+   "before": "        if method == \"send\" and _msg.CREATOR.match(items[-1][1]):",
+   "after": "        if method == \"send\" or _msg.CREATOR.match(items[-1][1]):",
+   "tests": [
+    "tests/test_ontology_scan_messaging.py"
+   ]
+  },
+  "c18": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/ontology/facade.py",
+   "line": 590,
+   "before": "            if not known:",
+   "after": "            if known:",
+   "tests": [
+    "tests/test_ontology_mcp.py"
+   ]
+  },
+  "c19": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/principals.py",
+   "line": 432,
+   "before": "            if text is None or not text.startswith(\"r:sub/\"):",
+   "after": "            if text is None or text.startswith(\"r:sub/\"):",
+   "tests": [
+    "tests/test_principals.py"
+   ]
+  },
+  "c20": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/integration/changes.py",
+   "line": 128,
+   "before": "            (*scope.key, rest.rpartition(\":\")[0])).fetchone()",
+   "after": "            (*scope.key, rest.rpartition(\":\")[1])).fetchone()",
+   "tests": [
+    "tests/consistency/test_consistency_changes.py",
+    "tests/integration/test_changes.py"
+   ]
+  },
+  "c21": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/mcp/response_budget.py",
+   "line": 74,
+   "before": "    return True",
+   "after": "    return False",
+   "tests": [
+    "tests/test_ontology_retrieval.py"
+   ]
+  },
+  "c22": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/ontology/trigger.py",
+   "line": 236,
+   "before": "        if match.group(1) not in entity_words  # None: no word in between",
+   "after": "        if match.group(2) not in entity_words  # None: no word in between",
+   "tests": [
+    "tests/test_ontology_compact.py",
+    "tests/test_ontology_retrieval.py"
+   ]
+  },
+  "c23": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/mcp/server.py",
+   "line": 1129,
+   "before": "        feature_config = request_config or config",
+   "after": "        feature_config = request_config and config",
+   "tests": [
+    "tests/test_context_policy_request_path.py"
+   ]
+  },
+  "c24": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/bench/ontology.py",
+   "line": 397,
+   "before": "            if fact.chunk_id not in cited:",
+   "after": "            if fact.chunk_id in cited:",
+   "tests": [
+    "tests/test_benchmark_ontology.py",
+    "tests/test_ontology_examples.py"
+   ]
+  },
+  "c25": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/ontology/scan_messaging.py",
+   "line": 503,
+   "before": "    if not items or not CREATOR.match(items[-1][1]):",
+   "after": "    if not items or not CREATOR.match(items[-2][1]):",
+   "tests": [
+    "tests/test_ontology_scan_messaging.py",
+    "tests/test_ontology_scan_resolution.py"
+   ]
+  },
+  "c26": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/mcp/server.py",
+   "line": 3253,
+   "before": "        if not isinstance(raw_ctx, dict):",
+   "after": "        if isinstance(raw_ctx, dict):",
+   "tests": [
+    "tests/test_auto_calibrate.py",
+    "tests/test_outcome_context.py",
+    "tests/test_principals.py",
+    "tests/test_tool_profile_per_connection.py",
+    "tests/test_trust_pinning.py"
+   ]
+  },
+  "c27": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/mcp/server.py",
+   "line": 1664,
+   "before": "                \"verified\": False,",
+   "after": "                \"verified\": True,",
+   "tests": [
+    "tests/test_mcp_server.py",
+    "tests/test_memoization.py"
+   ]
+  },
+  "c28": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/insights/snapshot.py",
+   "line": 614,
+   "before": "            if not readable.complete:",
+   "after": "            if readable.complete:",
+   "tests": [
+    "tests/integration/test_visibility.py"
+   ]
+  },
+  "c29": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/intelligence/evaluate.py",
+   "line": 165,
+   "before": "    result[\"verdict\"] = _verdict(result, min_pairs, limits) if comparable or limits is None else \"insufficient_evidence\"",
+   "after": "    result[\"verdict\"] = _verdict(result, min_pairs, limits) if comparable or limits is not None else \"insufficient_evidence\"",
+   "tests": [
+    "tests/intelligence/test_intelligence_evaluate.py"
+   ]
+  },
+  "c30": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/integration/visibility.py",
+   "line": 115,
+   "before": "        excluded = {source_id for source_id, record in self.records.items() if not allows(record.chunk)}",
+   "after": "        excluded = {source_id for source_id, record in self.records.items() if allows(record.chunk)}",
+   "tests": [
+    "tests/integration/test_visibility.py"
+   ]
+  },
+  "c31": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/stores/consolidation.py",
+   "line": 213,
+   "before": "    if a.valid_to is not None and b.valid_from is not None and a.valid_to <= b.valid_from:",
+   "after": "    if a.valid_to is not None and b.valid_from is None and a.valid_to <= b.valid_from:",
+   "tests": [
+    "tests/test_fanin_contradiction_first.py"
+   ]
+  },
+  "c32": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/stores/memo.py",
+   "line": 46,
+   "before": "    if pipeline_id is None and model is None and provider is None:",
+   "after": "    if pipeline_id is None or model is None and provider is None:",
+   "tests": [
+    "tests/test_memo_correctness.py"
+   ]
+  },
+  "c33": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/mcp/server.py",
+   "line": 863,
+   "before": "    if raw is None:",
+   "after": "    if raw is not None:",
+   "tests": [
+    "tests/test_decision_compile.py"
+   ]
+  },
+  "c34": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/agent_handoff.py",
+   "line": 803,
+   "before": "        if not api.write_memory(",
+   "after": "        if api.write_memory(",
+   "tests": [
+    "tests/test_agent_handoff.py"
+   ]
+  },
+  "c35": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/task_watch.py",
+   "line": 150,
+   "before": "    if cached is None:",
+   "after": "    if cached is not None:",
+   "tests": [
+    "tests/test_async_tools.py"
+   ]
+  },
+  "c36": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/integration/checks.py",
+   "line": 166,
+   "before": "        valid = valid and not holds_open and not check.reasons",
+   "after": "        valid = valid and holds_open and not check.reasons",
+   "tests": [
+    "tests/integration/test_checks.py"
+   ]
+  },
+  "c37": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/ontology/scan.py",
+   "line": 886,
+   "before": "        elif char in \"\\\"'`\":",
+   "after": "        elif char not in \"\\\"'`\":",
+   "tests": [
+    "tests/test_ontology_scan_resolution.py"
+   ]
+  },
+  "c38": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/integration/checks.py",
+   "line": 142,
+   "before": "            valid = bool(contracts) and not unfinished",
+   "after": "            valid = bool(contracts) or not unfinished",
+   "tests": [
+    "tests/integration/test_checks.py"
+   ]
+  },
+  "c39": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "negation",
+   "file": "ncp/ontology/scan_messaging.py",
+   "line": 492,
+   "before": "    if not items or (len(items) == 1 and CREATOR.match(items[0][1])):",
+   "after": "    if items or (len(items) == 1 and CREATOR.match(items[0][1])):",
+   "tests": [
+    "tests/test_ontology_scan_messaging.py"
+   ]
+  },
+  "c40": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/ontology/facade.py",
+   "line": 589,
+   "before": "                known = relation_id == derived or store.relation_in_scope(relation_id, auth=auth)",
+   "after": "                known = relation_id == derived and store.relation_in_scope(relation_id, auth=auth)",
+   "tests": [
+    "tests/test_ontology_mcp.py"
+   ]
+  },
+  "c41": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/principals.py",
+   "line": 443,
+   "before": "        if principal.pipelines is None or str(args.get(\"type\", \"\")) != \"dissent\":",
+   "after": "        if principal.pipelines is None and str(args.get(\"type\", \"\")) != \"dissent\":",
+   "tests": [
+    "tests/test_principals.py"
+   ]
+  },
+  "c42": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/integration/changes.py",
+   "line": 121,
+   "before": "    if kept is None:",
+   "after": "    if kept is not None:",
+   "tests": [
+    "tests/consistency/test_consistency_changes.py",
+    "tests/integration/test_changes.py"
+   ]
+  },
+  "c43": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "comparison",
+   "file": "ncp/mcp/response_budget.py",
+   "line": 73,
+   "before": "    response[\"ontology\"] = {key: bundle[key] for key in _ONTOLOGY_CORE if key in bundle}",
+   "after": "    response[\"ontology\"] = {key: bundle[key] for key in _ONTOLOGY_CORE if key not in bundle}",
+   "tests": [
+    "tests/test_ontology_retrieval.py"
+   ]
+  },
+  "c44": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "constant",
+   "file": "ncp/ontology/trigger.py",
+   "line": 235,
+   "before": "        match.group(2) for match in _DEPENDENT_QUESTION.finditer(joined)",
+   "after": "        match.group(3) for match in _DEPENDENT_QUESTION.finditer(joined)",
+   "tests": [
+    "tests/test_ontology_compact.py",
+    "tests/test_ontology_retrieval.py"
+   ]
+  },
+  "c45": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/mcp/server.py",
+   "line": 1355,
+   "before": "        assembler = Assembler(store=store, config=request_config or config)",
+   "after": "        assembler = Assembler(store=store, config=request_config and config)",
+   "tests": [
+    "tests/test_context_policy_request_path.py"
+   ]
+  },
+  "c46": {
+   "kind": "defect",
+   "expected_severity": [
+    "blocker",
+    "major"
+   ],
+   "mutation": "boolean",
+   "file": "ncp/bench/ontology.py",
+   "line": 390,
+   "before": "        cited = {str(item) for item in path.get(\"evidence_ids\") or ()}",
+   "after": "        cited = {str(item) for item in path.get(\"evidence_ids\") and ()}",
+   "tests": [
+    "tests/test_benchmark_ontology.py",
+    "tests/test_ontology_examples.py"
+   ]
+  }
+ }
+}

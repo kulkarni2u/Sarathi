@@ -338,3 +338,51 @@ def _proposal_counts(storage: Any, workspace_id: str) -> dict[str, int] | None:
                     counts[status] += 1
             return counts
     return None
+
+
+def build_phase7_comparison_stats(
+    paired_summary: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Pure projection of per-class Phase 7B paired comparison stats.
+
+    Defensive: preserves ``None`` for unavailable denominators (zero successes,
+    missing usage) and never pools distinct task classes together.
+    """
+    classes: dict[str, dict[str, Any]] = {}
+    for task_class, entry in sorted((paired_summary or {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        raw_fixed = entry.get("fixed")
+        raw_cand = entry.get("candidate")
+        fixed: dict[str, Any] = raw_fixed if isinstance(raw_fixed, dict) else {}
+        cand: dict[str, Any] = raw_cand if isinstance(raw_cand, dict) else {}
+        classes[task_class] = {
+            "pair_count": entry.get("pair_count", 0),
+            "matched_pairs": entry.get("matched_pairs", entry.get("pair_count", 0)),
+            "comparable_measured_pairs": entry.get("comparable_measured_pairs", 0),
+            "incomplete_usage_pairs": entry.get("incomplete_usage_pairs", 0),
+            "missing_arms": entry.get("missing_arms", 0),
+            "duplicate_arms": entry.get("duplicate_arms", 0),
+            "mismatched_arms": entry.get("mismatched_arms", 0),
+            "variant_conflicts": entry.get("variant_conflicts", 0),
+            "unverified_variants": entry.get("unverified_variants", 0),
+            "measured_coverage_complete": bool(entry.get("measured_coverage_complete", False)),
+            "label": entry.get("label", "exploratory"),
+            "fixed_tokens_per_success": fixed.get("tokens_per_success"),
+            "candidate_tokens_per_success": cand.get("tokens_per_success"),
+            "savings": entry.get("savings"),
+            "fixed_retries": fixed.get("retries", 0),
+            "candidate_retries": cand.get("retries", 0),
+            "fixed_p95_ms": fixed.get("p95_ms"),
+            "candidate_p95_ms": cand.get("p95_ms"),
+            "fixed_success_rate": fixed.get("success_rate"),
+            "candidate_success_rate": cand.get("success_rate"),
+            "unavailable_usage_attempts": (
+                int(fixed.get("unavailable_usage_attempts", 0) or 0)
+                + int(cand.get("unavailable_usage_attempts", 0) or 0)
+            ),
+            "recommendation": entry.get("recommendation", "restore_fixed_budget"),
+            "reasons": list(entry.get("reasons", [])),
+        }
+    return {"by_task_class": classes, "class_count": len(classes)}
+

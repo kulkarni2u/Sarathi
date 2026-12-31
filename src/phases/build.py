@@ -38,8 +38,14 @@ def _ncp_build_context(
 ) -> str:
     """Retrieve relevant context from NCP for the Build phase.
 
-    Uses the NCPContextAdapter when available; falls back to direct subprocess.
+    When the engine bound a validated Phase 7 traced context to the active
+    attempt (``task._active_phase7_context``), returns that exact content
+    without performing a second lookup that could diverge.
     """
+    active_p7 = getattr(task, "_active_phase7_context", None)
+    if isinstance(active_p7, dict) and "context_text" in active_p7:
+        return str(active_p7.get("context_text") or "")
+
     args: dict[str, Any] = {
         "agent_id": "s.builder",
         "role": "builder",
@@ -135,21 +141,44 @@ class BuildHandler:
         }
 
         # --- Real provider dispatch: execute the plan via configured provider ---
+        active_p7 = getattr(task, "_active_phase7_context", None)
+        active_p7 = active_p7 if isinstance(active_p7, dict) else None
+        if active_p7 is not None and active_p7.get("required_ids") and not str(active_p7.get("context_text") or "").strip():
+            evidence["provider_dispatch"] = False
+            evidence["pause_reason"] = "empty_required_context"
+            return PhaseResult(
+                phase=phase,
+                outcome="escalate",
+                evidence=evidence,
+                artifacts={
+                    "pause_execution": True,
+                    "pause_reason": "empty_required_context",
+                    "stop_reason": "protected_execution_paused",
+                    "task_graph": task_graph,
+                },
+                decisions=["Paused before Build dispatch (empty_required_context)"],
+            )
+
         dispatch_response = None
         if self.dispatcher is not None and plan:
             ncp_ctx = _ncp_build_context(task, ncp_adapter=self.graph_executor.ncp_context_adapter)
+            build_inputs: dict[str, Any] = {
+                "task_description": task.description,
+                "implementation_plan": plan,
+                "complexity": task.complexity.value if hasattr(task.complexity, "value") else "medium",
+                "ncp_context": ncp_ctx,
+            }
+            if active_p7 is not None:
+                build_inputs["phase7_retrieval_id"] = active_p7.get("retrieval_id")
+                build_inputs["phase7_policy_version"] = active_p7.get("policy_version")
+                build_inputs["phase7_variant"] = active_p7.get("variant")
             dispatch_response = self.dispatcher.dispatch(
                 DispatchRequest(
                     mode="execute",
                     task_id=task.task_id,
                     phase=phase.value,
                     prompt=task.description,
-                    inputs={
-                        "task_description": task.description,
-                        "implementation_plan": plan,
-                        "complexity": task.complexity.value if hasattr(task.complexity, "value") else "medium",
-                        "ncp_context": ncp_ctx,
-                    },
+                    inputs=build_inputs,
                     expected_outputs=["implementation_result", "changed_files", "test_results"],
                     constraints={"provider": "opencode"},
                 )
@@ -214,6 +243,7 @@ class BuildHandler:
                 # must be threaded in per call rather than at construction time.
                 harness_config=getattr(task, "harness_config", None),
                 phase6_runtime=phase6_runtime,
+                active_traced_context=active_p7,
             )
             if task_graph else None
         )

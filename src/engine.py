@@ -1,6 +1,7 @@
 """Core engine logic for Sarathi - Workflow orchestration framework."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -125,7 +126,11 @@ try:
         NCPOutcomeLedger,
         NCPOutcomeReporter,
         NCPImprovementTracker,
+        EnvelopeDeduplicator,
+        EnvelopeScope,
+        derive_usage_breakdown,
     )
+    from .phase7_controls import Phase7FeatureFlags
     from .protected_execution import (
         PAUSE_STOP_REASON,
         ProtectedExecutionGate,
@@ -146,7 +151,11 @@ except ImportError:
         NCPOutcomeLedger,
         NCPOutcomeReporter,
         NCPImprovementTracker,
+        EnvelopeDeduplicator,
+        EnvelopeScope,
+        derive_usage_breakdown,
     )
+    from phase7_controls import Phase7FeatureFlags  # type: ignore[import-not-found,no-redef]
     from protected_execution import (  # type: ignore[no-redef]
         PAUSE_STOP_REASON,
         ProtectedExecutionGate,
@@ -440,6 +449,8 @@ class PersistenceManager:
             ],
             "last_updated": datetime.now().isoformat(),
         }
+        if getattr(task, "phase7_state", None) is not None:
+            task_data["phase7_state"] = task.phase7_state
 
         tmp_file = task_file.with_suffix(f".{uuid.uuid4().hex}.tmp")
         with open(tmp_file, 'w') as f:
@@ -481,6 +492,7 @@ class PersistenceManager:
                 workspace_id=task_data.get("workspace_id"),
                 project_id=task_data.get("project_id"),
                 protected_state=task_data.get("protected_state"),
+                phase7_state=task_data.get("phase7_state"),
             )
 
             task.current_phase = Phase(task_data["current_phase"]) if task_data.get("current_phase") else None
@@ -569,6 +581,8 @@ class TaskContext:
     workspace_id: str | None = None
     project_id: str | None = None
     protected_state: dict[str, Any] | None = None
+    # Opt-in Phase 7B traced retrieval & outcome.v1 delivery state (None when flags are off).
+    phase7_state: dict[str, Any] | None = None
     # Why run_task/resume_task returned early this call: "cancelled",
     # "timeout", "rejected", "approval_required", or "protected_execution_paused".
     # None means either the run hasn't stopped early, or it completed/paused for
@@ -873,6 +887,9 @@ class Engine:
         ncp_endpoint: str = "http://127.0.0.1:4242/mcp",
         protected_gate: ProtectedExecutionGate | None = None,
         live_inputs_fn: Callable[[TaskContext], Mapping[str, int | str] | None] | None = None,
+        phase7_flags: Phase7FeatureFlags | None = None,
+        phase7_context_handler: Any = None,
+        phase7_report_fn: Any = None,
     ):
         """``live_inputs_fn`` reads the current revisions of a protected task's inputs from their source.
 
@@ -881,6 +898,11 @@ class Engine:
         take its place.
         """
         self.live_inputs_fn = live_inputs_fn
+        self.phase7_flags = (
+            phase7_flags if phase7_flags is not None else Phase7FeatureFlags.from_env()
+        )
+        self._phase7_context_handler = phase7_context_handler
+        self._phase7_report_fn = phase7_report_fn
         self.policy_pack_path = policy_pack_path or "policy-pack"
         self.compiled_policy = compile_policy_pack(self.policy_pack_path)
         self.policy_pack = self._load_policy_pack()
@@ -963,7 +985,9 @@ class Engine:
             # task read and wrote when it records the measured outcome in NCP.
             self.ncp_outcome_ledger: NCPOutcomeLedger | None = NCPOutcomeLedger()
             self.ncp_outcome_reporter: NCPOutcomeReporter | None = NCPOutcomeReporter(
-                **adapter_kwargs, ledger=self.ncp_outcome_ledger
+                **adapter_kwargs,
+                ledger=self.ncp_outcome_ledger,
+                replay_mode=self.phase7_flags.replay_mode,
             )
             for adapter in (self.context_adapter, self.persistence, self.artifact_store, self.whisper_router):
                 if adapter is not None:
@@ -1375,6 +1399,356 @@ class Engine:
         self.persistence.save_task(task)
         return task
 
+    # ------------------------------------------------------------------
+    # Phase 7B opt-in traced retrieval & outcome.v1 lifecycle helpers
+    # ------------------------------------------------------------------
+
+    def _phase7_active(self) -> bool:
+        return bool(
+            self.ncp_enabled
+            and self.phase7_flags.outcome_v1_enabled
+            and getattr(self, "ncp_outcome_reporter", None) is not None
+            and isinstance(getattr(self, "context_adapter", None), NCPContextAdapter)
+        )
+
+    def _phase7_deduplicator(self) -> EnvelopeDeduplicator:
+        base_dir = Path(getattr(self.persistence, "storage_path", Path(".sarathi/tasks"))).parent
+        return EnvelopeDeduplicator(state_path=base_dir / "intelligence_dedup.json")
+
+    def _phase7_ensure_state(self, task: TaskContext) -> dict[str, Any]:
+        if not isinstance(task.phase7_state, dict):
+            task.phase7_state = {}
+        st = task.phase7_state
+        st.setdefault("run_id", f"{task.task_id}-run")
+        st.setdefault("attempt_seq", 0)
+        st.setdefault("attempts", {})
+        st.setdefault("outcomes", {})
+        return st
+
+    def _phase7_scope(self, task: TaskContext, pe_policy: ProtectedExecutionPolicy) -> EnvelopeScope:
+        st = self._phase7_ensure_state(task)
+        workspace_id = str(getattr(task, "workspace_id", None) or os.environ.get("SARATHI_WORKSPACE_ID") or "default")
+        project_id = str(getattr(task, "project_id", None) or os.environ.get("SARATHI_PROJECT_ID") or "default")
+        pipeline_id = str(
+            task.pipeline_id
+            or pe_policy.pipeline_id
+            or getattr(self.context_adapter, "default_pipeline_id", None)
+            or task.task_id
+        )
+        return EnvelopeScope(
+            workspace_id=workspace_id,
+            project_id=project_id,
+            pipeline_id=pipeline_id,
+            task_id=task.task_id,
+            run_id=str(st["run_id"]),
+        )
+
+    def _phase7_required_ids(self, task: TaskContext) -> list[str]:
+        raw = None
+        if isinstance(task.phase7_state, Mapping) and "required_ids" in task.phase7_state:
+            raw = task.phase7_state.get("required_ids")
+        elif isinstance(task.protected_state, Mapping) and "required_ids" in task.protected_state:
+            raw = task.protected_state.get("required_ids")
+        if isinstance(raw, (list, tuple)):
+            return [str(item) for item in raw if str(item).strip()]
+        return []
+
+    def _phase7_flush_pending_outcomes(
+        self, task: TaskContext, pe_policy: ProtectedExecutionPolicy
+    ) -> None:
+        """Retry undelivered production outcome.v1 records using their exact persisted envelope.
+
+        Replay outcomes and ambiguous legacy entries (missing explicit
+        ``origin == "production"``, ``replay_mode is False``, and
+        ``delivery_eligible is True``) are strictly excluded across restarts.
+        """
+        if not self._phase7_active() or not isinstance(task.phase7_state, dict):
+            return
+        if self.phase7_flags.replay_mode:
+            return
+        outcomes = task.phase7_state.get("outcomes")
+        if not isinstance(outcomes, dict):
+            return
+        reporter = self.ncp_outcome_reporter
+        if reporter is None:
+            return
+        changed = False
+        for _record_id, entry in outcomes.items():
+            if not isinstance(entry, dict) or entry.get("delivered"):
+                continue
+            if entry.get("remote_status") in ("quarantined", "blocked_replay"):
+                continue
+            # Strictly require explicit production eligibility markers; treat missing/ambiguous entries conservatively.
+            if (
+                entry.get("replay_mode") is not False
+                or entry.get("origin") != "production"
+                or entry.get("delivery_eligible") is not True
+            ):
+                continue
+            envelope = entry.get("envelope")
+            pipeline_id = entry.get("pipeline_id") or self._phase7_scope(task, pe_policy).pipeline_id
+            if not isinstance(envelope, dict):
+                continue
+            payload = envelope.get("payload")
+            if isinstance(payload, Mapping) and payload.get("evaluation") is not None:
+                continue
+            try:
+                if self._phase7_report_fn is not None:
+                    resp = self._phase7_report_fn({"pipeline_id": pipeline_id, "record": envelope})
+                else:
+                    resp = reporter._call_intelligence_report(pipeline_id=pipeline_id, record=envelope)
+            except Exception:
+                resp = {"status": "unavailable", "error": "transport_error"}
+            if isinstance(resp, dict):
+                r_status = str(resp.get("status") or "unavailable")
+                entry["remote_status"] = r_status
+                entry["delivered"] = r_status in ("accepted", "duplicate")
+                if resp.get("error"):
+                    entry["remote_error"] = str(resp["error"])
+                changed = True
+        if changed:
+            self.persistence.save_task(task)
+
+    def _phase7_prepare_dispatch(
+        self,
+        task: TaskContext,
+        phase: Phase,
+        budget: TaskBudget,
+        pe_policy: ProtectedExecutionPolicy,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Run opt-in traced retrieval before BUILD dispatch; bind validated context in memory."""
+        if not self._phase7_active() or phase != Phase.BUILD:
+            return True, None
+        st = self._phase7_ensure_state(task)
+        scope = self._phase7_scope(task, pe_policy)
+        required_ids = self._phase7_required_ids(task)
+        requested_variant = "candidate" if self.phase7_flags.adaptive_budget_enabled else "fixed"
+        trace: dict[str, Any] = {
+            "task_id": task.task_id,
+            "run_id": scope.run_id,
+            "workspace_id": scope.workspace_id,
+            "project_id": scope.project_id,
+            "task_class": task.task_class.value,
+            "variant": requested_variant,
+            "required_ids": required_ids,
+        }
+        remaining_tokens: int | None = None
+        if budget.max_total_tokens is not None:
+            remaining_tokens = max(0, int(budget.max_total_tokens) - int(budget.consumed_tokens))
+            trace["remaining_tokens"] = remaining_tokens
+
+        args: dict[str, Any] = {
+            "agent_id": "s.builder",
+            "role": "build",
+            "owns": [task.task_id],
+            "must_not": [],
+            "task": task.task_id,
+            "slot": phase.value,
+            "intent": f"{phase.value.lower()}:{task.task_id}",
+            "pipeline_id": scope.pipeline_id,
+        }
+        try:
+            ctx_text, retrieval, meta = self.context_adapter.call_traced_context(
+                args,
+                trace=trace,
+                expected_scope=scope,
+                handler=self._phase7_context_handler,
+            )
+        except Exception as exc:
+            st["last_dispatch_decision"] = {
+                "allowed": False,
+                "mode": "retrieval_unavailable",
+                "reason": str(exc)[:200],
+            }
+            task.stop_reason = PAUSE_STOP_REASON
+            self.persistence.save_task(task)
+            return False, st["last_dispatch_decision"]
+
+        if meta.get("paused") or meta.get("dispatch_allowed") is False:
+            st["last_dispatch_decision"] = {
+                "allowed": False,
+                "mode": meta.get("mode"),
+                "pause_reason": meta.get("pause_reason"),
+                "required_unavailable": meta.get("required_unavailable"),
+                "insufficient_budget": meta.get("insufficient_budget"),
+            }
+            task.stop_reason = PAUSE_STOP_REASON
+            self.persistence.save_task(task)
+            return False, meta
+
+        if required_ids and not (ctx_text or "").strip():
+            st["last_dispatch_decision"] = {
+                "allowed": False,
+                "mode": "refused",
+                "pause_reason": "empty_required_context",
+                "required_unavailable": list(required_ids),
+            }
+            task.stop_reason = PAUSE_STOP_REASON
+            self.persistence.save_task(task)
+            return False, st["last_dispatch_decision"]
+
+        seq = int(st.get("attempt_seq", 0)) + 1
+        st["attempt_seq"] = seq
+        attempt_id = f"{phase.value}:{seq}"
+        served_variant = meta.get("variant")
+        if served_variant is None and retrieval is not None:
+            served_variant = retrieval.variant
+        served_item_ids = [item.item_id for item in retrieval.items] if retrieval is not None else []
+        if (
+            self.ncp_outcome_ledger is not None
+            and hasattr(self.ncp_outcome_ledger, "note_delivered")
+            and served_item_ids
+        ):
+            self.ncp_outcome_ledger.note_delivered(attempt_id, served_item_ids)
+        context_digest = hashlib.sha256((ctx_text or "").encode("utf-8")).hexdigest()
+        attempt_meta: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "retrieval_id": meta.get("retrieval_id"),
+            "requested_variant": requested_variant,
+            "variant": served_variant or "unknown",
+            "policy_version": meta.get("policy_version"),
+            "mode": meta.get("mode"),
+            "served_item_ids": served_item_ids,
+            "context_digest": context_digest,
+        }
+        # Transient in-memory context only: never persisted into task history JSON.
+        active_ctx: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "context_text": ctx_text or "",
+            "context_digest": context_digest,
+            "retrieval_id": meta.get("retrieval_id"),
+            "policy_version": meta.get("policy_version"),
+            "variant": served_variant or "unknown",
+            "required_ids": list(required_ids),
+            "scope": scope.to_dict(),
+            "token_budget": remaining_tokens,
+        }
+        st["attempts"][attempt_id] = dict(attempt_meta)
+        st["last_dispatch_decision"] = {
+            "allowed": True,
+            "mode": meta.get("mode"),
+            "retrieval_id": meta.get("retrieval_id"),
+            "variant": served_variant or "unknown",
+            "policy_version": meta.get("policy_version"),
+            "context_digest": context_digest,
+        }
+        self.persistence.save_task(task)
+        return True, {**attempt_meta, "_active_context": active_ctx}
+
+    def _phase7_record_attempt_outcome(
+        self,
+        task: TaskContext,
+        attempt_meta: dict[str, Any] | None,
+        phase_result: PhaseResult,
+        elapsed_ms: float,
+        pe_policy: ProtectedExecutionPolicy,
+    ) -> None:
+        """Persist and deliver one outcome.v1 record linked to the attempt's retrieval."""
+        if not self._phase7_active() or attempt_meta is None:
+            return
+        reporter = self.ncp_outcome_reporter
+        if reporter is None:
+            return
+        st = self._phase7_ensure_state(task)
+        scope = self._phase7_scope(task, pe_policy)
+        retrieval_id = attempt_meta.get("retrieval_id")
+        retrieval_ids = (str(retrieval_id),) if retrieval_id else ()
+        if not retrieval_ids:
+            return
+
+        outcome_str = str(getattr(phase_result, "outcome", "pass")).lower()
+        if getattr(task, "stop_reason", None) == PAUSE_STOP_REASON or phase_result.artifacts.get("pause_execution"):
+            result_label = "paused"
+        elif outcome_str == "fail":
+            result_label = "failure"
+        elif outcome_str == "escalate":
+            result_label = "escalated"
+        else:
+            result_label = "success"
+
+        usage = derive_usage_breakdown([phase_result])
+        attempt_id = str(attempt_meta["attempt_id"])
+        record_id = f"out_{scope.run_id}_{attempt_id.replace(':', '_')}"
+        served_items = set(attempt_meta.get("served_item_ids") or ())
+        def _filter_served(raw_ids: list[Any] | tuple[Any, ...]) -> tuple[str, ...]:
+            if not served_items:
+                return ()
+            return tuple(
+                dict.fromkeys(
+                    clean
+                    for item in raw_ids
+                    if (clean := str(item).strip()) and clean in served_items
+                )
+            )
+
+        used_ids: tuple[str, ...] | None = None
+        verified_ids: tuple[str, ...] | None = None
+        if self.ncp_outcome_ledger is not None and hasattr(self.ncp_outcome_ledger, "attempt_attribution"):
+            attr = self.ncp_outcome_ledger.attempt_attribution(attempt_id)
+            raw_used = attr.get("used_ids")
+            raw_verified = attr.get("verified_ids")
+            if raw_used is not None:
+                used_ids = _filter_served(raw_used)
+            if raw_verified is not None:
+                verified_ids = _filter_served(raw_verified)
+        # Allow explicit item-level attribution on phase_result.artifacts (and nested Build
+        # dispatch_artifacts['used_ids']) without ever falling back to delivery or treating
+        # provider self-reports as independent verification.
+        artifacts = getattr(phase_result, "artifacts", None)
+        if isinstance(artifacts, Mapping):
+            if used_ids is None and "used_ids" in artifacts and isinstance(artifacts["used_ids"], (list, tuple)):
+                used_ids = _filter_served(artifacts["used_ids"])
+            if used_ids is None and getattr(phase_result, "phase", None) == Phase.BUILD:
+                dispatch_artifacts = artifacts.get("dispatch_artifacts")
+                if (
+                    isinstance(dispatch_artifacts, Mapping)
+                    and "used_ids" in dispatch_artifacts
+                    and isinstance(dispatch_artifacts["used_ids"], (list, tuple))
+                ):
+                    used_ids = _filter_served(dispatch_artifacts["used_ids"])
+            if verified_ids is None and "verified_ids" in artifacts and isinstance(artifacts["verified_ids"], (list, tuple)):
+                verified_ids = _filter_served(artifacts["verified_ids"])
+
+        is_replay = bool(self.phase7_flags.replay_mode)
+        summary = reporter.emit_attempt_outcome(
+            record_id=record_id,
+            scope=scope,
+            retrieval_ids=retrieval_ids,
+            task_class=task.task_class.value,
+            variant=str(attempt_meta.get("variant") or "unknown"),
+            attempt_id=attempt_id,
+            result=result_label,
+            used_ids=used_ids,
+            verified_ids=verified_ids,
+            retries=max(0, int(getattr(phase_result, "iterations", 1) or 1) - 1),
+            corrections=0,
+            elapsed_ms=max(0.0, float(elapsed_ms)),
+            usage=usage,
+            deduplicator=self._phase7_deduplicator(),
+            pipeline_id=scope.pipeline_id,
+            send_remote=not is_replay,
+            report_fn=self._phase7_report_fn,
+            replay_mode=is_replay,
+        )
+        st["outcomes"][record_id] = {
+            "record_id": summary["record_id"],
+            "attempt_id": summary["attempt_id"],
+            "pipeline_id": summary["pipeline_id"],
+            "retrieval_ids": list(retrieval_ids),
+            "variant": str(attempt_meta.get("variant") or "unknown"),
+            "result": result_label,
+            "origin": "replay" if is_replay else "production",
+            "replay_mode": is_replay,
+            "delivery_eligible": not is_replay,
+            "local_status": summary["local_status"],
+            "remote_status": summary["remote_status"],
+            "delivered": summary["delivered"],
+            "envelope": summary["envelope"],
+        }
+        if "remote_error" in summary:
+            st["outcomes"][record_id]["remote_error"] = summary["remote_error"]
+        self.persistence.save_task(task)
+
     def run_task(
         self,
         task: TaskContext,
@@ -1399,6 +1773,7 @@ class Engine:
 
         # Resolve protected vs advisory policy BEFORE routing.
         pe_policy, pe_state = self._resolve_protected_execution(task)
+        self._phase7_flush_pending_outcomes(task, pe_policy)
         if pe_policy.is_protected or pe_state.mode == "protected":
             verdict = self.protected_gate.evaluate_before_dispatch(
                 pe_policy, pe_state, task.task_id
@@ -1477,7 +1852,27 @@ class Engine:
                         self.persistence.save_task(task)
                         return task
 
-                phase_results = self._execute_phase_with_recovery(task, phase)
+                p7_allowed, p7_attempt = self._phase7_prepare_dispatch(task, phase, budget, pe_policy)
+                if not p7_allowed:
+                    self._log_phase(task, phase, "paused")
+                    self.persistence.save_task(task)
+                    return task
+                p7_started = time.monotonic()
+                p7_active_ctx = p7_attempt.pop("_active_context", None) if isinstance(p7_attempt, dict) else None
+                if p7_active_ctx is not None:
+                    task._active_phase7_context = p7_active_ctx  # type: ignore[attr-defined]
+                try:
+                    phase_results = self._execute_phase_with_recovery(task, phase)
+                finally:
+                    if hasattr(task, "_active_phase7_context"):
+                        delattr(task, "_active_phase7_context")
+                self._phase7_record_attempt_outcome(
+                    task,
+                    p7_attempt,
+                    phase_results[-1],
+                    (time.monotonic() - p7_started) * 1000.0,
+                    pe_policy,
+                )
                 if task.stop_reason == PAUSE_STOP_REASON or (
                     phase_results[-1].artifacts.get("stop_reason") == PAUSE_STOP_REASON
                 ):
@@ -1616,6 +2011,7 @@ class Engine:
         # Phase 4B: reload protection state, refresh facts, and compare revisions
         # before advancing any resumed or restarted task.
         pe_policy, pe_state = self._resolve_protected_execution(task)
+        self._phase7_flush_pending_outcomes(task, pe_policy)
         if pe_policy.is_protected or pe_state.mode == "protected":
             verdict = self.protected_gate.evaluate_on_resume(
                 pe_policy, pe_state, task.task_id
@@ -1658,6 +2054,11 @@ class Engine:
             self._log_phase(task, next_phase, "skipped")
             next_phase = PHASE_TRANSITIONS.get(next_phase, Phase.LEARN)
         task.current_phase = next_phase
+        resume_budget = TaskBudget.from_escalation(self.policy_pack.escalation)
+        if isinstance(task.budget_snapshot, dict):
+            prev_consumed = task.budget_snapshot.get("consumed_tokens")
+            if isinstance(prev_consumed, int) and not isinstance(prev_consumed, bool) and prev_consumed > 0:
+                resume_budget.consumed_tokens = prev_consumed
         deadline = time.monotonic() + task_timeout if task_timeout else None
         self._install_protected_dispatch_guard(task, pe_policy, pe_state)
         try:
@@ -1687,7 +2088,27 @@ class Engine:
                         self.persistence.save_task(task)
                         return task
 
-                phase_results = self._execute_phase_with_recovery(task, phase)
+                p7_allowed, p7_attempt = self._phase7_prepare_dispatch(task, phase, resume_budget, pe_policy)
+                if not p7_allowed:
+                    self._log_phase(task, phase, "paused")
+                    self.persistence.save_task(task)
+                    return task
+                p7_started = time.monotonic()
+                p7_active_ctx = p7_attempt.pop("_active_context", None) if isinstance(p7_attempt, dict) else None
+                if p7_active_ctx is not None:
+                    task._active_phase7_context = p7_active_ctx  # type: ignore[attr-defined]
+                try:
+                    phase_results = self._execute_phase_with_recovery(task, phase)
+                finally:
+                    if hasattr(task, "_active_phase7_context"):
+                        delattr(task, "_active_phase7_context")
+                self._phase7_record_attempt_outcome(
+                    task,
+                    p7_attempt,
+                    phase_results[-1],
+                    (time.monotonic() - p7_started) * 1000.0,
+                    pe_policy,
+                )
                 if task.stop_reason == PAUSE_STOP_REASON or (
                     phase_results[-1].artifacts.get("stop_reason") == PAUSE_STOP_REASON
                 ):

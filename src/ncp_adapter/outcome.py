@@ -413,6 +413,8 @@ class NCPOutcomeReporter(NCPTransportMixin):
             "record_id": outcome_v1.envelope.record_id,
             "attempt_id": outcome_v1.attempt_id,
             "replay_mode": effective_replay,
+            "origin": "replay" if effective_replay else "production",
+            "delivery_eligible": not effective_replay,
             "trust_mutated": False,
             "usage_mode": usage.mode,
             "envelope": record_dict,

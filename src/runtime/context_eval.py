@@ -183,6 +183,7 @@ class ReplayRunResult:
     cache_state: CacheState | None = None
     served_variant: Literal["deployment", "fixed", "candidate"] | None = None
     policy_version: str | None = None
+    retrieval_record: Any | None = None
 
     def resolved_cache_state(self) -> CacheState:
         if self.cache_state is not None:
@@ -197,7 +198,7 @@ class PairedReplayRecord:
     pair_index: int
     order: tuple[str, str]
     position: int
-    variant: Literal["deployment", "fixed", "candidate"]
+    variant: Literal["deployment", "fixed", "candidate", "unknown"]
     task_class: str
     replay_set_id: str
     freeze_digest: str
@@ -222,6 +223,19 @@ class PairedReplayRunner:
         self.deduplicator = deduplicator or EnvelopeDeduplicator()
         self.guard = guard or ReplayIsolationGuard(replay_mode=True)
 
+    @staticmethod
+    def _resolve_observed_variant(
+        run_out: ReplayRunResult,
+    ) -> Literal["deployment", "fixed", "candidate", "unknown"]:
+        if run_out.served_variant in ("deployment", "fixed", "candidate"):
+            return run_out.served_variant
+        ret = run_out.retrieval_record
+        if ret is not None:
+            rec_variant = getattr(ret, "variant", None)
+            if rec_variant in ("deployment", "fixed", "candidate"):
+                return rec_variant
+        return "unknown"
+
     def run_pairs(
         self,
         tasks: Sequence[FrozenTaskSpec],
@@ -235,9 +249,11 @@ class PairedReplayRunner:
             )
             for position, requested_variant in enumerate(order):
                 run_out = execute_fn(spec, requested_variant, self.guard)
-                served_variant: Literal["deployment", "fixed", "candidate"] = (
-                    run_out.served_variant if run_out.served_variant is not None else requested_variant
-                )
+                # NEVER substitute requested_variant when the observed variant is missing.
+                observed_variant = self._resolve_observed_variant(run_out)
+                policy_version = run_out.policy_version
+                if policy_version is None and run_out.retrieval_record is not None:
+                    policy_version = getattr(run_out.retrieval_record, "policy_version", None)
                 cache_state = run_out.resolved_cache_state()
                 attempt_id = f"{spec.run_id}:{requested_variant}:p{idx}"
                 record_id = f"eval_{spec.task_id}_{spec.run_id}_{requested_variant}_{idx}"
@@ -246,7 +262,7 @@ class PairedReplayRunner:
                     scope=spec.scope,
                     retrieval_ids=run_out.retrieval_ids,
                     task_class=spec.task_class,
-                    variant=served_variant,
+                    variant=observed_variant,
                     attempt_id=attempt_id,
                     result=run_out.result,
                     used_ids=run_out.used_ids,
@@ -264,9 +280,9 @@ class PairedReplayRunner:
                         pair_index=idx,
                         order=order,
                         position=position,
-                        variant=served_variant,
+                        variant=observed_variant,
                         requested_variant=requested_variant,
-                        policy_version=run_out.policy_version,
+                        policy_version=policy_version,
                         task_class=spec.task_class,
                         replay_set_id=spec.replay_set_id,
                         freeze_digest=spec.freeze_digest(),
@@ -394,16 +410,22 @@ def summarize_paired_results(
     summary: dict[str, dict[str, Any]] = {}
     for task_class, class_records in sorted(by_class.items()):
         groups: dict[tuple[str, str, int], dict[str, list[PairedReplayRecord]]] = {}
-        served_variant_counts: dict[str, int] = {"fixed": 0, "candidate": 0, "other": 0}
+        served_variant_counts: dict[str, int] = {"fixed": 0, "candidate": 0, "unknown": 0, "other": 0}
         variant_downgrades = 0
+        unverified_variants = 0
         for rec in class_records:
-            if rec.variant != rec.requested_variant:
+            if rec.variant == "unknown":
+                unverified_variants += 1
+            elif rec.variant != rec.requested_variant:
                 variant_downgrades += 1
             key = (rec.replay_set_id, rec.freeze_digest, rec.pair_index)
             bucket = groups.setdefault(key, {"fixed": [], "candidate": [], "other": []})
             if rec.variant in ("fixed", "candidate"):
                 bucket[rec.variant].append(rec)
                 served_variant_counts[rec.variant] += 1
+            elif rec.variant == "unknown":
+                bucket["other"].append(rec)
+                served_variant_counts["unknown"] += 1
             else:
                 bucket["other"].append(rec)
                 served_variant_counts["other"] += 1
@@ -482,6 +504,9 @@ def summarize_paired_results(
 
         if supported_classes is not None and task_class not in supported_classes:
             reasons.append("unsupported_class")
+        if unverified_variants > 0:
+            reasons.append("unverified_variant")
+            exploratory = True
         if variant_downgrades > 0:
             reasons.append("variant_mismatch")
             exploratory = True
@@ -546,6 +571,7 @@ def summarize_paired_results(
             "duplicate_arms": duplicate_arms,
             "mismatched_arms": mismatched_arms,
             "variant_downgrades": variant_downgrades,
+            "unverified_variants": unverified_variants,
             "served_variant_counts": served_variant_counts,
             "fixed_policy_versions": sorted({r.policy_version for r in matched_fixed if r.policy_version}),
             "candidate_policy_versions": sorted({r.policy_version for r in matched_cand if r.policy_version}),

@@ -626,6 +626,7 @@ def test_p15_mixed_and_missing_usage_prevent_false_savings_and_eligibility():
             elapsed_ms=100.0,
             usage=usage,
             cache_state="cold",
+            served_variant=variant,  # type: ignore[arg-type]
         )
 
     mixed_records = PairedReplayRunner().run_pairs(specs, mixed_exec)
@@ -643,7 +644,7 @@ def test_p15_mixed_and_missing_usage_prevent_false_savings_and_eligibility():
     # Missing usage: all unavailable -> savings None, NOT eligible, labeled exploratory.
     missing_records = PairedReplayRunner().run_pairs(
         specs,
-        lambda _s, _v, _g: ReplayRunResult(
+        lambda _s, v, _g: ReplayRunResult(
             result="success",
             retrieval_ids=("q1",),
             used_ids=None,
@@ -653,6 +654,7 @@ def test_p15_mixed_and_missing_usage_prevent_false_savings_and_eligibility():
             elapsed_ms=100.0,
             usage=UsageBreakdown(mode="unavailable"),
             cache_state="cold",
+            served_variant=v,
         ),
     )
     missing_summary = summarize_paired_results(missing_records, min_pairs=30)["codegen/patch"]
@@ -679,11 +681,12 @@ def test_p16_pair_matching_disjoint_duplicate_mismatched_and_valid_control():
     ]
     full_disjoint = runner.run_pairs(
         disjoint_specs,
-        lambda _s, _v, _g: ReplayRunResult(
+        lambda _s, v, _g: ReplayRunResult(
             result="success", retrieval_ids=("q1",), used_ids=("p1",), verified_ids=("p1",),
             retries=0, corrections=0, elapsed_ms=100.0,
             usage=UsageBreakdown(mode="measured", input_tokens=80, output_tokens=20),
             cache_state="cold",
+            served_variant=v,
         ),
     )
     disjoint_only = [
@@ -712,6 +715,7 @@ def test_p16_pair_matching_disjoint_duplicate_mismatched_and_valid_control():
             retries=0, corrections=0, elapsed_ms=100.0,
             usage=UsageBreakdown(mode="measured", input_tokens=80, output_tokens=20),
             cache_state="warm" if (s.task_id == "mis_1" and v == "candidate") else "cold",
+            served_variant=v,
         ),
     )
     # Duplicate fixed arm for pair 0.
@@ -742,6 +746,7 @@ def test_p16_pair_matching_disjoint_duplicate_mismatched_and_valid_control():
                 output_tokens=200,
             ),
             cache_state="cold",
+            served_variant=variant,
         ),
     )
     assert control_records[0].order == ("fixed", "candidate")
@@ -917,7 +922,7 @@ def test_round2_p11_replay_tracks_served_variant_and_rejects_downgraded_pairs(tm
     assert summary["matched_pairs"] == 0
     assert summary["duplicate_arms"] == 30
     assert summary["variant_downgrades"] == 30
-    assert summary["served_variant_counts"] == {"fixed": 60, "candidate": 0, "other": 0}
+    assert summary["served_variant_counts"] == {"fixed": 60, "candidate": 0, "unknown": 0, "other": 0}
     assert "variant_mismatch" in summary["reasons"]
     assert summary["recommendation"] != "eligible_for_checkpoint"
 
@@ -1036,7 +1041,7 @@ def test_round2_p11_replay_tracks_served_variant_and_rejects_downgraded_pairs(tm
     pos_sum = summarize_paired_results(pos_records, min_pairs=30)["codegen/patch"]
     assert pos_sum["matched_pairs"] == 30
     assert pos_sum["variant_downgrades"] == 0
-    assert pos_sum["served_variant_counts"] == {"fixed": 30, "candidate": 30, "other": 0}
+    assert pos_sum["served_variant_counts"] == {"fixed": 30, "candidate": 30, "unknown": 0, "other": 0}
     assert pos_sum["recommendation"] == "eligible_for_checkpoint"
 
 
@@ -1404,4 +1409,495 @@ def test_round2_p14_legacy_fallback_enforces_required_ids_and_budget():
     assert meta_ok["mode"] == "legacy_fallback"
     assert meta_ok["paused"] is False
     assert meta_ok["dispatch_allowed"] is True
+
+
+# ---------------------------------------------------------------------------
+# Round 3 regression tests (P1.1, P1.2, P1.3)
+# ---------------------------------------------------------------------------
+
+
+def test_round3_p11_validated_traced_context_reaches_build_and_graph_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Round 3 P1.1: Build and dependent graph nodes receive the exact validated traced context."""
+    from src.dispatch import DispatchResponse
+    from src.engine import Complexity, Engine, PersistenceManager, TaskContext
+
+    marker = "POLICY_MARKER_R3_P11_9981"
+    _store, _cfg, handlers, _ledger_path = _setup_real_ncp_handlers(tmp_path)
+    handlers["ncp_write_memory"]({
+        "chunk_id": "p1",
+        "content": f"Required policy: verify before merge [{marker}].",
+        "layer": "semantic",
+        "src": "user_verified",
+        "written_by": "owner",
+        "pipeline_id": "pr-review",
+    })
+    pack_dir = tmp_path / "policy-pack"
+    pack_dir.mkdir(exist_ok=True)
+    (pack_dir / "escalation.md").write_text(
+        "```yaml\nbudget:\n  max_total_tokens: 5000\n```\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(Engine, "_probe_ncp", lambda _self: True)
+    monkeypatch.setattr(Engine, "_validate_ncp_available", lambda _self, *_a, **_k: None)
+
+    import httpx
+
+    class _JsonResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    def _route_mcp(_url: str, **kw: Any) -> _JsonResp:
+        req = kw["json"]
+        params = req.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name not in handlers:
+            return _JsonResp({"jsonrpc": "2.0", "id": req.get("id", 1), "error": {"code": -32601, "message": name}})
+        res = handlers[name](args)
+        return _JsonResp({
+            "jsonrpc": "2.0",
+            "id": req.get("id", 1),
+            "result": {"content": [{"type": "text", "text": json.dumps(res)}], "isError": False},
+        })
+
+    monkeypatch.setattr(httpx, "post", _route_mcp)
+
+    captured_requests: list[Any] = []
+    traced_retrieval_ids: list[str] = []
+
+    class _CapturingDispatcher:
+        def dispatch(self, request: Any) -> DispatchResponse:
+            captured_requests.append(request)
+            if request.phase == "Plan":
+                return DispatchResponse(
+                    success=True,
+                    outputs={
+                        "summary": "planned",
+                        "implementation_plan": {
+                            "steps": [
+                                {"id": "step_1", "title": "Verify policy p1"},
+                                {"id": "step_2", "title": "Implement change", "depends_on": ["step_1"]},
+                            ]
+                        },
+                    },
+                    evidence={"checkpoint_list": True, "rollback_plan": True, "dependency_map": True},
+                    artifacts={},
+                )
+            return DispatchResponse(
+                success=True,
+                outputs={"summary": "ok"},
+                evidence={"ok": True},
+                artifacts={"changed_files": ["a.py"]},
+            )
+
+    def _traced_ctx_handler(args: dict[str, Any]) -> dict[str, Any]:
+        res = handlers["ncp_get_context"](args)
+        if isinstance(res.get("retrieval"), dict):
+            traced_retrieval_ids.append(str(res["retrieval"]["record_id"]))
+        return res
+
+    tasks_dir = tmp_path / "tasks_r3_p11"
+    eng = Engine(
+        policy_pack_path=str(pack_dir),
+        dispatcher=_CapturingDispatcher(),
+        ncp_enabled=True,
+        ncp_mode="mcp",
+        phase7_flags=Phase7FeatureFlags(outcome_v1_enabled=True),
+        phase7_context_handler=_traced_ctx_handler,
+        phase7_report_fn=handlers["ncp_intelligence_report"],
+    )
+    eng.persistence = PersistenceManager(storage_path=str(tasks_dir))
+
+    # Simulate an empty/conflicting second lookup on the adapter (must NOT replace validated context).
+    second_lookup_calls = {"n": 0}
+
+    def _conflicting_second_lookup(_args: dict[str, Any]) -> str:
+        second_lookup_calls["n"] += 1
+        return "CONFLICTING_STALE_CONTEXT_DO_NOT_USE"
+
+    eng.context_adapter._call_get_context = _conflicting_second_lookup  # type: ignore[method-assign]
+
+    task = TaskContext(
+        task_id="t_r3_p11",
+        description="Task requiring policy p1 marker",
+        complexity=Complexity.MEDIUM,
+        pipeline_id="pr-review",
+        workspace_id="w1",
+        project_id="demo",
+        phase7_state={"required_ids": ["p1"]},
+    )
+    eng.run_task(task)
+
+    assert len(traced_retrieval_ids) >= 1
+    expected_rtr_id = traced_retrieval_ids[0]
+
+    # Build dispatch MUST contain the validated marker (not empty, not conflicting second lookup).
+    build_reqs = [r for r in captured_requests if r.phase == "Build"]
+    assert build_reqs, "expected at least one Build dispatch"
+    primary_build = next((r for r in build_reqs if r.task_id == "t_r3_p11"), None)
+    assert primary_build is not None
+    ncp_ctx = str(primary_build.inputs.get("ncp_context") or "")
+    assert marker in ncp_ctx
+    assert "CONFLICTING_STALE_CONTEXT_DO_NOT_USE" not in ncp_ctx
+    assert primary_build.inputs.get("phase7_retrieval_id") == expected_rtr_id
+
+    # Every graph node dispatched under Build must also carry the validated marker and retrieval binding.
+    graph_reqs = [r for r in build_reqs if r.task_id != "t_r3_p11"]
+    assert graph_reqs, "expected Build graph node dispatches"
+    for req in graph_reqs:
+        cp = req.context_pack or req.inputs.get("context_pack") or {}
+        serialized_cp = json.dumps(cp)
+        assert marker in serialized_cp, f"graph node {req.task_id} missing policy marker"
+        assert "CONFLICTING_STALE_CONTEXT_DO_NOT_USE" not in serialized_cp
+        assert (cp.get("compilation") or {}).get("phase7_retrieval_id") == expected_rtr_id
+
+    # Raw protected context must NOT be persisted in task history JSON on disk.
+    raw_saved = (tasks_dir / "t_r3_p11.json").read_text(encoding="utf-8")
+    assert marker not in raw_saved
+    assert second_lookup_calls["n"] == 0
+
+
+def test_round3_p12_replay_outcomes_never_sent_after_restart_in_normal_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Round 3 P1.2: Replay outcomes stay blocked across restarts in normal engines; normal retry works."""
+    from ncp.intelligence.ledger import Ledger
+    from src.dispatch import DispatchResponse
+    from src.engine import Complexity, Engine, PersistenceManager, TaskContext
+
+    _store, _cfg, handlers, ledger_path = _setup_real_ncp_handlers(tmp_path)
+    handlers["ncp_write_memory"]({
+        "chunk_id": "p1",
+        "content": "Required policy: verify before merge.",
+        "layer": "semantic",
+        "src": "user_verified",
+        "written_by": "owner",
+        "pipeline_id": "pr-review",
+    })
+    pack_dir = tmp_path / "policy-pack"
+    pack_dir.mkdir(exist_ok=True)
+    (pack_dir / "escalation.md").write_text(
+        "```yaml\nbudget:\n  max_total_tokens: 5000\n```\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(Engine, "_probe_ncp", lambda _self: True)
+    monkeypatch.setattr(Engine, "_validate_ncp_available", lambda _self, *_a, **_k: None)
+
+    import httpx
+
+    class _JsonResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    def _route_mcp(_url: str, **kw: Any) -> _JsonResp:
+        req = kw["json"]
+        params = req.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name not in handlers:
+            return _JsonResp({"jsonrpc": "2.0", "id": req.get("id", 1), "error": {"code": -32601, "message": name}})
+        res = handlers[name](args)
+        return _JsonResp({
+            "jsonrpc": "2.0",
+            "id": req.get("id", 1),
+            "result": {"content": [{"type": "text", "text": json.dumps(res)}], "isError": False},
+        })
+
+    monkeypatch.setattr(httpx, "post", _route_mcp)
+
+    class _FakeDispatcher:
+        def dispatch(self, request: Any) -> DispatchResponse:
+            return DispatchResponse(
+                success=True, outputs={"summary": "ok"}, evidence={"ok": True}, artifacts={}
+            )
+
+    tasks_dir = tmp_path / "tasks_r3_p12"
+    replay_eng = Engine(
+        policy_pack_path=str(pack_dir),
+        dispatcher=_FakeDispatcher(),
+        ncp_enabled=True,
+        ncp_mode="mcp",
+        phase7_flags=Phase7FeatureFlags(outcome_v1_enabled=True, replay_mode=True),
+        phase7_context_handler=handlers["ncp_get_context"],
+        phase7_report_fn=None,
+    )
+    replay_eng.persistence = PersistenceManager(storage_path=str(tasks_dir))
+    t_rep = TaskContext(
+        task_id="t_r3_replay",
+        description="Replay run with no report callback",
+        complexity=Complexity.LOW,
+        pipeline_id="pr-review",
+        workspace_id="w1",
+        project_id="demo",
+        phase7_state={"required_ids": ["p1"]},
+    )
+    replay_eng.run_task(t_rep)
+    assert t_rep.phase7_state is not None
+    rep_outcomes = list(t_rep.phase7_state["outcomes"].values())
+    assert len(rep_outcomes) == 1
+    assert rep_outcomes[0]["remote_status"] == "not_sent"
+    assert rep_outcomes[0]["delivered"] is False
+    assert rep_outcomes[0]["replay_mode"] is True
+    assert rep_outcomes[0]["origin"] == "replay"
+    assert rep_outcomes[0]["delivery_eligible"] is False
+
+    # Restart TWICE in normal mode (replay_mode=False) against the disposable NCP ledger.
+    prod_sends = {"n": 0}
+
+    def _spy_prod_report(payload: dict[str, Any]) -> dict[str, Any]:
+        prod_sends["n"] += 1
+        return handlers["ncp_intelligence_report"](payload)
+
+    for _restart in range(2):
+        pm = PersistenceManager(storage_path=str(tasks_dir))
+        reloaded = pm.load_task("t_r3_replay")
+        assert reloaded is not None
+        normal_eng = Engine(
+            policy_pack_path=str(pack_dir),
+            dispatcher=_FakeDispatcher(),
+            ncp_enabled=True,
+            ncp_mode="mcp",
+            phase7_flags=Phase7FeatureFlags(outcome_v1_enabled=True, replay_mode=False),
+            phase7_context_handler=handlers["ncp_get_context"],
+            phase7_report_fn=_spy_prod_report,
+        )
+        normal_eng.persistence = pm
+        normal_eng.resume_task(reloaded)
+        after = list(reloaded.phase7_state["outcomes"].values())  # type: ignore[index]
+        assert after[0]["remote_status"] == "not_sent"
+        assert after[0]["delivered"] is False
+
+    assert prod_sends["n"] == 0
+    assert [r for r in Ledger(ledger_path).records() if r.kind == "outcome"] == []
+
+    # Ambiguous legacy entry (missing origin/replay_mode/delivery_eligible) must also NOT be sent.
+    from src.engine import Phase, PhaseResult
+
+    pm_leg = PersistenceManager(storage_path=str(tasks_dir))
+    legacy_task = TaskContext(
+        task_id="t_r3_legacy_ambig",
+        description="Ambiguous legacy outcome entry",
+        complexity=Complexity.LOW,
+        pipeline_id="pr-review",
+        workspace_id="w1",
+        project_id="demo",
+        current_phase=None,
+        phase_results=[PhaseResult(phase=Phase.LEARN, outcome="pass")],
+        phase7_state={
+            "run_id": "leg-run",
+            "attempt_seq": 1,
+            "attempts": {},
+            "outcomes": {
+                "out_leg": {
+                    "record_id": "out_leg",
+                    "attempt_id": "Build:1",
+                    "pipeline_id": "pr-review",
+                    "remote_status": "not_sent",
+                    "delivered": False,
+                    "envelope": rep_outcomes[0]["envelope"],
+                }
+            },
+        },
+    )
+    pm_leg.save_task(legacy_task)
+    reloaded_leg = pm_leg.load_task("t_r3_legacy_ambig")
+    assert reloaded_leg is not None
+    normal_leg = Engine(
+        policy_pack_path=str(pack_dir),
+        dispatcher=_FakeDispatcher(),
+        ncp_enabled=True,
+        ncp_mode="mcp",
+        phase7_flags=Phase7FeatureFlags(outcome_v1_enabled=True, replay_mode=False),
+        phase7_context_handler=handlers["ncp_get_context"],
+        phase7_report_fn=_spy_prod_report,
+    )
+    normal_leg.persistence = pm_leg
+    normal_leg.resume_task(reloaded_leg)
+    assert prod_sends["n"] == 0
+    assert [r for r in Ledger(ledger_path).records() if r.kind == "outcome"] == []
+
+    # Separate normal run: lose ack on first send, retry on restart -> 1 durable outcome & 1 charge.
+    normal_attempts = {"n": 0}
+
+    def _lost_first(payload: dict[str, Any]) -> dict[str, Any]:
+        normal_attempts["n"] += 1
+        resp = handlers["ncp_intelligence_report"](payload)
+        if normal_attempts["n"] == 1:
+            raise TimeoutError("lost ack")
+        return resp
+
+    pm_norm = PersistenceManager(storage_path=str(tasks_dir))
+    eng_norm = Engine(
+        policy_pack_path=str(pack_dir),
+        dispatcher=_FakeDispatcher(),
+        ncp_enabled=True,
+        ncp_mode="mcp",
+        phase7_flags=Phase7FeatureFlags(outcome_v1_enabled=True, replay_mode=False),
+        phase7_context_handler=handlers["ncp_get_context"],
+        phase7_report_fn=_lost_first,
+    )
+    eng_norm.persistence = pm_norm
+    t_norm = TaskContext(
+        task_id="t_r3_normal",
+        description="Normal production run",
+        complexity=Complexity.LOW,
+        pipeline_id="pr-review",
+        workspace_id="w1",
+        project_id="demo",
+        phase7_state={"required_ids": ["p1"]},
+    )
+    eng_norm.run_task(t_norm)
+    reloaded_norm = pm_norm.load_task("t_r3_normal")
+    assert reloaded_norm is not None
+    eng_norm_r = Engine(
+        policy_pack_path=str(pack_dir),
+        dispatcher=_FakeDispatcher(),
+        ncp_enabled=True,
+        ncp_mode="mcp",
+        phase7_flags=Phase7FeatureFlags(outcome_v1_enabled=True, replay_mode=False),
+        phase7_context_handler=handlers["ncp_get_context"],
+        phase7_report_fn=handlers["ncp_intelligence_report"],
+    )
+    eng_norm_r.persistence = pm_norm
+    eng_norm_r.resume_task(reloaded_norm)
+    norm_outcomes = [r for r in Ledger(ledger_path).records() if r.kind == "outcome"]
+    assert len(norm_outcomes) == 1
+    assert list(reloaded_norm.phase7_state["outcomes"].values())[0]["remote_status"] == "duplicate"  # type: ignore[index]
+
+
+def test_round3_p13_missing_served_variant_never_becomes_candidate_pair(tmp_path: Path):
+    """Round 3 P1.3: Missing served_variant must never default to requested_variant."""
+    _store, _cfg, handlers, _ledger_path = _setup_real_ncp_handlers(
+        tmp_path / "downgraded_none", candidate_enabled=False
+    )
+    handlers["ncp_write_memory"]({
+        "chunk_id": "p1",
+        "content": "Required policy: verify before merge.",
+        "layer": "semantic",
+        "src": "user_verified",
+        "written_by": "owner",
+        "pipeline_id": "pr-review",
+    })
+    conn_scope = ConnectionScope(workspace_id="w1", project_id="demo", pipeline_id="pr-review")
+    adapter = NCPContextAdapter(mode="direct", default_pipeline_id="pr-review")
+    base_args = {
+        "agent_id": "s.pravaha", "role": "build", "task": "t1", "slot": "Review",
+        "intent": "review_pr", "pipeline_id": "pr-review", "k": 4, "max_tokens": 700,
+    }
+    specs = [
+        FrozenTaskSpec.create(
+            task_id=f"d_{i}", run_id=f"dr_{i}", observable_scope="src/app.py",
+            change_type="patch", replay_set_id="rset_r3_p13",
+            scope=EnvelopeScope(
+                workspace_id="w1", project_id="demo", pipeline_id="pr-review",
+                task_id=f"d_{i}", run_id=f"dr_{i}",
+            ),
+        )
+        for i in range(30)
+    ]
+
+    # Case A: callback omits served_variant and provides no retrieval record -> "unknown", 0 pairs!
+    def _omitted_no_record(spec: FrozenTaskSpec, req_variant: Any, _g: ReplayIsolationGuard) -> ReplayRunResult:
+        _ctx, ret, _meta = adapter.call_traced_context(
+            {**base_args, "task": spec.task_id},
+            trace={
+                "task_id": spec.task_id, "run_id": spec.run_id,
+                "task_class": spec.task_class, "variant": req_variant, "required_ids": ["p1"],
+            },
+            expected_scope=conn_scope, handler=handlers["ncp_get_context"],
+        )
+        assert ret is not None
+        return ReplayRunResult(
+            result="success",
+            retrieval_ids=(ret.retrieval_id,),
+            used_ids=("p1",),
+            verified_ids=("p1",),
+            retries=0,
+            corrections=0,
+            elapsed_ms=100.0,
+            usage=UsageBreakdown(mode="measured", input_tokens=80, output_tokens=20),
+            cache_state="cold",
+            served_variant=None,
+        )
+
+    unk_records = PairedReplayRunner().run_pairs(specs, _omitted_no_record)
+    assert all(r.variant == "unknown" for r in unk_records)
+    unk_sum = summarize_paired_results(unk_records, min_pairs=30)["codegen/patch"]
+    assert unk_sum["matched_pairs"] == 0
+    assert unk_sum["served_variant_counts"]["candidate"] == 0
+    assert unk_sum["served_variant_counts"]["unknown"] == 60
+    assert unk_sum["unverified_variants"] == 60
+    assert "unverified_variant" in unk_sum["reasons"]
+    assert unk_sum["recommendation"] != "eligible_for_checkpoint"
+
+    # Case B: callback omits served_variant, resolves from validated retrieval_record ("fixed") -> 60 fixed, 0 pairs!
+    def _omitted_with_retrieval(spec: FrozenTaskSpec, req_variant: Any, _g: ReplayIsolationGuard) -> ReplayRunResult:
+        _ctx, ret, _meta = adapter.call_traced_context(
+            {**base_args, "task": spec.task_id},
+            trace={
+                "task_id": spec.task_id, "run_id": spec.run_id,
+                "task_class": spec.task_class, "variant": req_variant, "required_ids": ["p1"],
+            },
+            expected_scope=conn_scope, handler=handlers["ncp_get_context"],
+        )
+        assert ret is not None
+        return ReplayRunResult(
+            result="success",
+            retrieval_ids=(ret.retrieval_id,),
+            used_ids=("p1",),
+            verified_ids=("p1",),
+            retries=0,
+            corrections=0,
+            elapsed_ms=100.0,
+            usage=UsageBreakdown(mode="measured", input_tokens=80, output_tokens=20),
+            cache_state="cold",
+            served_variant=None,
+            retrieval_record=ret,
+        )
+
+    res_records = PairedReplayRunner().run_pairs(specs, _omitted_with_retrieval)
+    res_sum = summarize_paired_results(res_records, min_pairs=30)["codegen/patch"]
+    assert res_sum["matched_pairs"] == 0
+    assert res_sum["served_variant_counts"]["fixed"] == 60
+    assert res_sum["served_variant_counts"]["candidate"] == 0
+    assert res_sum["variant_downgrades"] == 30
+    assert res_sum["recommendation"] != "eligible_for_checkpoint"
+
+    # Case C: 1 missing arm among otherwise valid 30 pairs -> NOT eligible.
+    valid_records = PairedReplayRunner().run_pairs(
+        specs,
+        lambda _s, v, _g: ReplayRunResult(
+            result="success", retrieval_ids=("q1",), used_ids=("p1",), verified_ids=("p1",),
+            retries=0, corrections=0, elapsed_ms=100.0,
+            usage=UsageBreakdown(mode="measured", input_tokens=800 if v == "fixed" else 600, output_tokens=200),
+            cache_state="cold", served_variant=v,
+        ),
+    )
+    missing_one = valid_records[:-1]
+    m_sum = summarize_paired_results(missing_one, min_pairs=30)["codegen/patch"]
+    assert m_sum["matched_pairs"] == 29
+    assert m_sum["missing_arms"] == 1
+    assert "missing_arms" in m_sum["reasons"]
+    assert m_sum["recommendation"] != "eligible_for_checkpoint"
+
+    # Case D: positive control with 30 genuine fully measured pairs -> eligible_for_checkpoint.
+    ok_sum = summarize_paired_results(valid_records, min_pairs=30)["codegen/patch"]
+    assert ok_sum["matched_pairs"] == 30
+    assert ok_sum["served_variant_counts"]["fixed"] == 30
+    assert ok_sum["served_variant_counts"]["candidate"] == 30
+    assert ok_sum["unverified_variants"] == 0
+    assert ok_sum["recommendation"] == "eligible_for_checkpoint"
+
 

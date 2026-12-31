@@ -385,6 +385,7 @@ class TaskGraphExecutor:
         fail_error: str | None = None,
         harness_config: Any = None,
         phase6_runtime: Any = None,
+        active_traced_context: dict[str, Any] | None = None,
     ) -> GraphExecutionResult:
         """Execute up to `max_nodes` ready nodes in dependency order."""
         if max_nodes is None:
@@ -394,6 +395,7 @@ class TaskGraphExecutor:
                 fail_error=fail_error,
                 harness_config=harness_config,
                 phase6_runtime=phase6_runtime,
+                active_traced_context=active_traced_context,
             )
         if max_nodes <= 0:
             current = _copy_graph_state(graph)
@@ -405,6 +407,7 @@ class TaskGraphExecutor:
             fail_error=fail_error,
             harness_config=harness_config,
             phase6_runtime=phase6_runtime,
+            active_traced_context=active_traced_context,
         )
 
     def execute_all(
@@ -414,6 +417,7 @@ class TaskGraphExecutor:
         fail_error: str | None = None,
         harness_config: Any = None,
         phase6_runtime: Any = None,
+        active_traced_context: dict[str, Any] | None = None,
     ) -> GraphExecutionResult:
         return self._execute_loop(
             graph,
@@ -422,6 +426,7 @@ class TaskGraphExecutor:
             fail_error=fail_error,
             harness_config=harness_config,
             phase6_runtime=phase6_runtime,
+            active_traced_context=active_traced_context,
         )
 
     def _execute_loop(
@@ -433,6 +438,7 @@ class TaskGraphExecutor:
         fail_error: str | None,
         harness_config: Any = None,
         phase6_runtime: Any = None,
+        active_traced_context: dict[str, Any] | None = None,
     ) -> GraphExecutionResult:
         """Drive the graph to completion in batches of independent ready nodes.
 
@@ -474,6 +480,7 @@ class TaskGraphExecutor:
                     harness_config=effective_harness,
                     task_id=task_id,
                     phase6_runtime=runtime,
+                    active_traced_context=active_traced_context,
                 ):
                     current, event, failed = self._apply_node_result(
                         current,
@@ -517,6 +524,7 @@ class TaskGraphExecutor:
         harness_config: Any = None,
         task_id: str | None = None,
         phase6_runtime: Any = None,
+        active_traced_context: dict[str, Any] | None = None,
     ) -> list[tuple[dict, dict | None]]:
         """Dispatch a batch of independent ready nodes, concurrently when possible.
 
@@ -543,6 +551,7 @@ class TaskGraphExecutor:
                         graph=graph,
                         harness_config=effective_harness,
                         phase6_runtime=phase6_runtime,
+                        active_traced_context=active_traced_context,
                     ),
                 )
                 for node in batch
@@ -555,6 +564,7 @@ class TaskGraphExecutor:
                     graph=graph,
                     harness_config=effective_harness,
                     phase6_runtime=phase6_runtime,
+                    active_traced_context=active_traced_context,
                 )
                 for node in batch
             ]
@@ -1282,6 +1292,7 @@ class TaskGraphExecutor:
         graph: dict | None = None,
         harness_config: Any = None,
         phase6_runtime: Any = None,
+        active_traced_context: dict[str, Any] | None = None,
     ) -> dict | None:
         """Dispatch a ready node as a child work unit when a dispatcher is configured."""
         if self.dispatcher is None:
@@ -1314,14 +1325,27 @@ class TaskGraphExecutor:
                 saved = cfg.get("input_revisions")
                 cfg["input_revisions"] = {**(saved if isinstance(saved, dict) else {}), **verified}
                 result = self._dispatch_checked_node(
-                    {**node, "pattern_config": cfg}, graph=graph, harness_config=harness_config
+                    {**node, "pattern_config": cfg},
+                    graph=graph,
+                    harness_config=harness_config,
+                    active_traced_context=active_traced_context,
                 )
                 return {**result, "verified_input_revisions": verified}
 
-        return self._dispatch_checked_node(node, graph=graph, harness_config=harness_config)
+        return self._dispatch_checked_node(
+            node,
+            graph=graph,
+            harness_config=harness_config,
+            active_traced_context=active_traced_context,
+        )
 
     def _dispatch_checked_node(
-        self, node: dict, *, graph: dict | None = None, harness_config: Any = None
+        self,
+        node: dict,
+        *,
+        graph: dict | None = None,
+        harness_config: Any = None,
+        active_traced_context: dict[str, Any] | None = None,
     ) -> dict:
         """Compile the context of one node and dispatch it. Call through :meth:`_dispatch_node`."""
         workspace_dir = node.get("_sarathi_workspace_dir")
@@ -1334,12 +1358,47 @@ class TaskGraphExecutor:
         # Typed nodes, EXECUTE branch nodes and any node this executor sent a
         # whisper to (e.g. a JUDGE winner) get NCP-aware context; EXECUTE nodes
         # read the whispers queued for them in this task's pipeline.
-        # Fall back to local ContextCompiler on any NCP error.
+        # When an active Phase 7 traced context is bound to the Build attempt,
+        # never perform a conflicting second NCP lookup — bind the validated text.
         node_id = str(node_for_context.get("id", ""))
         pipeline_id = self._ncp_pipeline_id(harness_config, graph)
         is_branch = "-branch-" in node_id
         is_target = (pipeline_id, node_id) in self._ncp_whisper_targets
-        if ncp is not None and (
+        if active_traced_context is not None:
+            context_pack_artifact, token_budget = self._local_context(node_for_context, graph)
+            traced_text = str(active_traced_context.get("context_text") or "")
+            if active_traced_context.get("required_ids") and not traced_text.strip():
+                return {
+                    "dispatched": False,
+                    "success": False,
+                    "error": "empty_required_context",
+                    "artifacts": {
+                        "stop_reason": "protected_execution_paused",
+                        "pause_execution": True,
+                        "reason_code": "empty_required_context",
+                    },
+                }
+            context_pack_artifact = dict(context_pack_artifact)
+            agent_input = dict(context_pack_artifact.get("agent_input", {}))
+            if traced_text:
+                prior_findings = list(agent_input.get("prior_findings", []))
+                if traced_text not in prior_findings:
+                    prior_findings.insert(0, traced_text)
+                agent_input["prior_findings"] = prior_findings
+            bound_budget = active_traced_context.get("token_budget")
+            if isinstance(bound_budget, int) and bound_budget > 0:
+                current_budget = agent_input.get("token_budget")
+                if not isinstance(current_budget, int) or bound_budget < current_budget:
+                    agent_input["token_budget"] = bound_budget
+                    token_budget = bound_budget
+            context_pack_artifact["agent_input"] = agent_input
+            compilation = dict(context_pack_artifact.get("compilation", {}))
+            compilation["phase7_retrieval_id"] = active_traced_context.get("retrieval_id")
+            compilation["phase7_policy_version"] = active_traced_context.get("policy_version")
+            compilation["phase7_variant"] = active_traced_context.get("variant")
+            compilation["ncp_context_bound"] = True
+            context_pack_artifact["compilation"] = compilation
+        elif ncp is not None and (
             node_type not in (NodeType.EXECUTE, "execute") or is_branch or is_target
         ):
             try:
@@ -1457,6 +1516,20 @@ class TaskGraphExecutor:
             phase=self.dispatch_phase,
             purpose="child_task_execution",
         ).to_artifact()
+        persisted_context_pack = context_pack_artifact
+        if active_traced_context is not None and active_traced_context.get("context_text"):
+            raw_bound = str(active_traced_context.get("context_text") or "")
+            bound_rtr = str(active_traced_context.get("retrieval_id") or "")
+            bound_digest = str(active_traced_context.get("context_digest") or "")[:12]
+            redacted_ref = f"[phase7_bound:{bound_rtr}:{bound_digest}]"
+            persisted_context_pack = dict(context_pack_artifact)
+            p_input = dict(persisted_context_pack.get("agent_input", {}))
+            p_findings = list(p_input.get("prior_findings", []))
+            p_input["prior_findings"] = [
+                redacted_ref if item == raw_bound else item for item in p_findings
+            ]
+            persisted_context_pack["agent_input"] = p_input
+
         result = {
             "dispatched": True,
             "success": response.success,
@@ -1465,12 +1538,12 @@ class TaskGraphExecutor:
             "artifacts": dict(response.artifacts) if judge_scorecard else response.artifacts,
             "agent_output": agent_output,
             "artifact_index": artifact_index,
-            "context_pack": context_pack_artifact,
+            "context_pack": persisted_context_pack,
             "context_pack_summary": {
-                "objective": context_pack_artifact.get("agent_input", {}).get("objective", ""),
+                "objective": persisted_context_pack.get("agent_input", {}).get("objective", ""),
                 "token_budget": token_budget,
-                "estimated_tokens": context_pack_artifact.get("compilation", {}).get("estimated_tokens"),
-                "trimmed_sections": context_pack_artifact.get("compilation", {}).get("trimmed_sections"),
+                "estimated_tokens": persisted_context_pack.get("compilation", {}).get("estimated_tokens"),
+                "trimmed_sections": persisted_context_pack.get("compilation", {}).get("trimmed_sections"),
             },
         }
         if judge_scorecard:

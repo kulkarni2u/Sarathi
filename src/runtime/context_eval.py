@@ -181,6 +181,8 @@ class ReplayRunResult:
     missing_mandatory_evidence: bool = False
     cold_cache: bool = True
     cache_state: CacheState | None = None
+    served_variant: Literal["deployment", "fixed", "candidate"] | None = None
+    policy_version: str | None = None
 
     def resolved_cache_state(self) -> CacheState:
         if self.cache_state is not None:
@@ -195,7 +197,7 @@ class PairedReplayRecord:
     pair_index: int
     order: tuple[str, str]
     position: int
-    variant: Literal["fixed", "candidate"]
+    variant: Literal["deployment", "fixed", "candidate"]
     task_class: str
     replay_set_id: str
     freeze_digest: str
@@ -204,6 +206,8 @@ class PairedReplayRecord:
     outcome: OutcomeV1
     dedup_status: str
     cache_state: CacheState = "cold"
+    requested_variant: Literal["fixed", "candidate"] = "fixed"
+    policy_version: str | None = None
 
 
 class PairedReplayRunner:
@@ -229,17 +233,20 @@ class PairedReplayRunner:
             order: tuple[Literal["fixed", "candidate"], Literal["fixed", "candidate"]] = (
                 ("fixed", "candidate") if idx % 2 == 0 else ("candidate", "fixed")
             )
-            for position, variant in enumerate(order):
-                run_out = execute_fn(spec, variant, self.guard)
+            for position, requested_variant in enumerate(order):
+                run_out = execute_fn(spec, requested_variant, self.guard)
+                served_variant: Literal["deployment", "fixed", "candidate"] = (
+                    run_out.served_variant if run_out.served_variant is not None else requested_variant
+                )
                 cache_state = run_out.resolved_cache_state()
-                attempt_id = f"{spec.run_id}:{variant}:p{idx}"
-                record_id = f"eval_{spec.task_id}_{spec.run_id}_{variant}_{idx}"
+                attempt_id = f"{spec.run_id}:{requested_variant}:p{idx}"
+                record_id = f"eval_{spec.task_id}_{spec.run_id}_{requested_variant}_{idx}"
                 outcome = build_outcome_v1_envelope(
                     record_id=record_id,
                     scope=spec.scope,
                     retrieval_ids=run_out.retrieval_ids,
                     task_class=spec.task_class,
-                    variant=variant,
+                    variant=served_variant,
                     attempt_id=attempt_id,
                     result=run_out.result,
                     used_ids=run_out.used_ids,
@@ -257,7 +264,9 @@ class PairedReplayRunner:
                         pair_index=idx,
                         order=order,
                         position=position,
-                        variant=variant,
+                        variant=served_variant,
+                        requested_variant=requested_variant,
+                        policy_version=run_out.policy_version,
                         task_class=spec.task_class,
                         replay_set_id=spec.replay_set_id,
                         freeze_digest=spec.freeze_digest(),
@@ -385,9 +394,19 @@ def summarize_paired_results(
     summary: dict[str, dict[str, Any]] = {}
     for task_class, class_records in sorted(by_class.items()):
         groups: dict[tuple[str, str, int], dict[str, list[PairedReplayRecord]]] = {}
+        served_variant_counts: dict[str, int] = {"fixed": 0, "candidate": 0, "other": 0}
+        variant_downgrades = 0
         for rec in class_records:
+            if rec.variant != rec.requested_variant:
+                variant_downgrades += 1
             key = (rec.replay_set_id, rec.freeze_digest, rec.pair_index)
-            groups.setdefault(key, {"fixed": [], "candidate": []})[rec.variant].append(rec)
+            bucket = groups.setdefault(key, {"fixed": [], "candidate": [], "other": []})
+            if rec.variant in ("fixed", "candidate"):
+                bucket[rec.variant].append(rec)
+                served_variant_counts[rec.variant] += 1
+            else:
+                bucket["other"].append(rec)
+                served_variant_counts["other"] += 1
 
         matched_pairs: list[tuple[PairedReplayRecord, PairedReplayRecord]] = []
         missing_arms = 0
@@ -397,6 +416,10 @@ def summarize_paired_results(
         for _key, arms in sorted(groups.items()):
             fixed_list = arms["fixed"]
             cand_list = arms["candidate"]
+            other_list = arms["other"]
+            if other_list:
+                mismatched_arms += len(other_list)
+                continue
             if len(fixed_list) > 1 or len(cand_list) > 1:
                 duplicate_arms += max(0, len(fixed_list) - 1) + max(0, len(cand_list) - 1)
                 continue
@@ -407,6 +430,8 @@ def summarize_paired_results(
             if (
                 fixed_rec.task_class != cand_rec.task_class
                 or _effective_cache_state(fixed_rec) != _effective_cache_state(cand_rec)
+                or fixed_rec.requested_variant != "fixed"
+                or cand_rec.requested_variant != "candidate"
             ):
                 mismatched_arms += 1
                 continue
@@ -457,6 +482,9 @@ def summarize_paired_results(
 
         if supported_classes is not None and task_class not in supported_classes:
             reasons.append("unsupported_class")
+        if variant_downgrades > 0:
+            reasons.append("variant_mismatch")
+            exploratory = True
         if pair_count < min_pairs or len(measured_pairs) < min_pairs:
             reasons.append("sparse_samples")
             exploratory = True
@@ -517,6 +545,10 @@ def summarize_paired_results(
             "missing_arms": missing_arms,
             "duplicate_arms": duplicate_arms,
             "mismatched_arms": mismatched_arms,
+            "variant_downgrades": variant_downgrades,
+            "served_variant_counts": served_variant_counts,
+            "fixed_policy_versions": sorted({r.policy_version for r in matched_fixed if r.policy_version}),
+            "candidate_policy_versions": sorted({r.policy_version for r in matched_cand if r.policy_version}),
             "measured_coverage_complete": complete_measured_coverage,
             "label": "exploratory" if exploratory else "complete",
             "fixed": fixed_stats,

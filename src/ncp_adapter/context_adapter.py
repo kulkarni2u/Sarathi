@@ -429,7 +429,11 @@ class NCPContextAdapter(NCPTransportMixin):
         else:
             raise NCPNotAvailableError("traced get_context requires MCP mode or an in-process handler")
 
-        parsed, meta = self.parse_retrieval_response(raw_response, expected_scope=expected_scope)
+        parsed, meta = self.parse_retrieval_response(
+            raw_response,
+            expected_scope=expected_scope,
+            trace=trace,
+        )
         if meta.get("paused"):
             return "", None, meta
         context_text = raw_response.get("context", "")
@@ -440,6 +444,7 @@ class NCPContextAdapter(NCPTransportMixin):
         raw: Mapping[str, Any],
         *,
         expected_scope: EnvelopeScope | ConnectionScope | None = None,
+        trace: Mapping[str, Any] | None = None,
     ) -> tuple[RetrievalV1 | None, dict[str, Any]]:
         """Parse a full ``ncp_get_context`` response or standalone ``retrieval.v1`` record.
 
@@ -451,11 +456,50 @@ class NCPContextAdapter(NCPTransportMixin):
         3. Nested ``raw["retrieval"]`` (full ``ncp_get_context`` answer) is strictly
            validated against ``expected_scope`` and its ``record_id`` retained for the attempt.
         4. Standalone ``retrieval.v1`` envelope (``is_intelligence_envelope(raw)``).
-        5. Genuine legacy pre-v1 response (no refusal, no ``retrieval_error``, no
-           ``retrieval`` key) degrades cleanly to ``legacy_fallback``.
+        5. Genuine legacy pre-v1 response degrades to ``legacy_fallback`` ONLY
+           when the original request did not specify ``required_ids`` or a hard
+           ``remaining_tokens`` cap; otherwise pauses with ``dispatch_allowed=False``.
         """
         if not isinstance(raw, Mapping):
             raise IntelligenceContractError("invalid_record", "response must be a mapping")
+
+        def _legacy_verdict(reason: str) -> dict[str, Any]:
+            req_ids = (
+                [str(item) for item in (trace.get("required_ids") or ()) if str(item).strip()]
+                if isinstance(trace, Mapping)
+                else []
+            )
+            rem_tokens = trace.get("remaining_tokens") if isinstance(trace, Mapping) else None
+            has_budget_cap = isinstance(rem_tokens, int) and not isinstance(rem_tokens, bool)
+            if req_ids:
+                return {
+                    "mode": "refused",
+                    "paused": True,
+                    "pause_reason": "legacy_cannot_prove_required_ids",
+                    "required_unavailable": req_ids,
+                    "dispatch_allowed": False,
+                    "context_usable": False,
+                    "legacy_fallback_blocked": True,
+                }
+            if has_budget_cap:
+                return {
+                    "mode": "refused",
+                    "paused": True,
+                    "pause_reason": "legacy_cannot_prove_budget",
+                    "insufficient_budget": {
+                        "required_tokens": None,
+                        "budget_tokens": rem_tokens,
+                    },
+                    "dispatch_allowed": False,
+                    "context_usable": False,
+                    "legacy_fallback_blocked": True,
+                }
+            return {
+                "mode": "legacy_fallback",
+                "reason": reason,
+                "paused": False,
+                "dispatch_allowed": True,
+            }
 
         # 1. Explicit refusals take precedence over everything else.
         req_unavail = raw.get("required_unavailable")
@@ -501,10 +545,10 @@ class NCPContextAdapter(NCPTransportMixin):
         if "retrieval" in raw:
             nested = raw.get("retrieval")
             if nested is None:
-                # Server answered with explicit null retrieval and no refusal/error:
-                # cannot promise required_ids semantics, so stay on fixed legacy path.
-                self._track_response_chunks(raw)
-                return None, {"mode": "legacy_fallback", "reason": "null_retrieval", "paused": False, "dispatch_allowed": True}
+                verdict = _legacy_verdict("null_retrieval")
+                if not verdict.get("paused"):
+                    self._track_response_chunks(raw)
+                return None, verdict
             parsed = parse_retrieval_v1(nested, expected_scope=expected_scope)
             if self.outcome_ledger is not None and hasattr(self.outcome_ledger, "note_retrieval"):
                 self.outcome_ledger.note_retrieval(parsed.retrieval_id)
@@ -537,14 +581,11 @@ class NCPContextAdapter(NCPTransportMixin):
                 "variant": parsed.variant,
             }
 
-        # 5. Genuine older NCP response: preserve chunk tracking and fall back cleanly.
-        self._track_response_chunks(raw)
-        return None, {
-            "mode": "legacy_fallback",
-            "reason": "pre_v1_response",
-            "paused": False,
-            "dispatch_allowed": True,
-        }
+        # 5. Genuine older NCP response: enforce original trace constraints before fallback.
+        verdict = _legacy_verdict("pre_v1_response")
+        if not verdict.get("paused"):
+            self._track_response_chunks(raw)
+        return None, verdict
 
     def _track_response_chunks(self, raw: Mapping[str, Any]) -> None:
         legacy_ids = raw.get("retrieved_chunk_ids")

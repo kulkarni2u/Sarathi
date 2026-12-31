@@ -44,8 +44,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: kulkarni2u/neural-context-protocol
-          # Head of NCP PR #96. Move both pins to its merge commit once that is merged.
-          ref: 466ec22aee090efcb0eeacad12941215e325a855
+          # Merged commit of NCP PR #96.
+          ref: a1ada7971e180e0aba1b8af70d270595b0f4c6fe
           path: .ncp-fixtures
           sparse-checkout: |
             tests/fixtures/knowledge_changes_v1
@@ -60,7 +60,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@466ec22aee090efcb0eeacad12941215e325a855"
+          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@a1ada7971e180e0aba1b8af70d270595b0f4c6fe"
           python -m pip install -e ".[tui]"
           python -c "import ncp.consistency, ncp.integration.service, ncp.intelligence.tracing, ncp.intelligence.records"
           python -m pip install pytest
@@ -151,6 +151,10 @@ jobs:
               "test_real_ncp_traced_context_refusals_and_outcome_delivery_across_restart",
               "test_p15_mixed_and_missing_usage_prevent_false_savings_and_eligibility",
               "test_p16_pair_matching_disjoint_duplicate_mismatched_and_valid_control",
+              "test_round2_p11_replay_tracks_served_variant_and_rejects_downgraded_pairs",
+              "test_round2_p12_replay_mode_blocks_budget_learning_including_injected_callbacks",
+              "test_round2_p13_engine_opt_in_traced_context_refusal_and_restart_dedup",
+              "test_round2_p14_legacy_fallback_enforces_required_ids_and_budget",
           }
           passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
                     if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}

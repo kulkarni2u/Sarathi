@@ -228,10 +228,15 @@ class NCPOutcomeReporter(NCPTransportMixin):
     """Records one NCP outcome per task from its measured ``HarnessOutcome``."""
 
     def __init__(
-        self, *args: Any, ledger: NCPOutcomeLedger | None = None, **kwargs: Any
+        self,
+        *args: Any,
+        ledger: NCPOutcomeLedger | None = None,
+        replay_mode: bool = False,
+        **kwargs: Any,
     ):
         super().__init__(*args, **kwargs)
         self.outcome_ledger = ledger or NCPOutcomeLedger()
+        self.replay_mode = bool(replay_mode)
 
     def report(
         self,
@@ -242,6 +247,14 @@ class NCPOutcomeReporter(NCPTransportMixin):
     ) -> dict[str, Any]:
         """Record the outcome; never raises. Returns a summary for LEARN evidence."""
         collected = self.outcome_ledger.drain()
+        if self.replay_mode or getattr(task, "replay_mode", False):
+            return {
+                "recorded": False,
+                "skipped": "replay_mode",
+                "credited_chunks": 0,
+                "consumed_chunks": len(collected["consumed"]),
+                "produced_chunks": len(collected["produced"]),
+            }
         # Read chunks first, then this task's own writes; keep the most recent.
         chunk_ids = list(dict.fromkeys(collected["consumed"] + collected["produced"]))
         chunk_ids = chunk_ids[-MAX_CREDITED_CHUNKS:]
@@ -302,6 +315,7 @@ class NCPOutcomeReporter(NCPTransportMixin):
         cache_state: CacheState = "unknown",
         evaluation: EvaluationMeta | None = None,
         replay_mode: bool = False,
+        evaluation_sink: bool = False,
         occurred_at: str | None = None,
     ) -> dict[str, Any]:
         """Build, locally persist, and optionally deliver one ``outcome.v1`` record.
@@ -311,11 +325,11 @@ class NCPOutcomeReporter(NCPTransportMixin):
           ``remote_status`` (NCP ``ncp_intelligence_report`` ledger acceptance).
           ``delivered`` is ``True`` ONLY when the remote ledger confirmed
           ``"accepted"`` or ``"duplicate"``.
-        - Sends ``{"pipeline_id": ..., "record": ...}`` when ``report_fn`` is
-          given or ``send_remote=True``. When ``replay_mode=True``, remote sends
-          are skipped unless ``report_fn`` is explicitly supplied (and NCP never
-          mutates trust or tunes candidate budgets on ``evaluation`` records).
+        - When ``replay_mode=True`` (or ``self.replay_mode=True``), ALL production
+          delivery is blocked — including injected ``report_fn`` callbacks —
+          unless ``evaluation_sink=True`` AND ``evaluation`` metadata is present.
         """
+        effective_replay = bool(replay_mode or self.replay_mode)
         outcome_v1: OutcomeV1 = build_outcome_v1_envelope(
             record_id=record_id,
             scope=scope,
@@ -352,7 +366,20 @@ class NCPOutcomeReporter(NCPTransportMixin):
         remote_detail: str | None = None
         delivered = False
 
-        should_send = (report_fn is not None) or (send_remote and not replay_mode)
+        should_send = False
+        if effective_replay:
+            if report_fn is not None and evaluation_sink:
+                if evaluation is None:
+                    remote_status = "blocked_replay"
+                    remote_error = "evaluation_metadata_required"
+                else:
+                    should_send = True
+            elif report_fn is not None or send_remote:
+                remote_status = "blocked_replay"
+                remote_error = "replay_delivery_blocked"
+        else:
+            should_send = (report_fn is not None) or send_remote
+
         if should_send and local_status != "quarantined":
             try:
                 if report_fn is not None:
@@ -378,14 +405,14 @@ class NCPOutcomeReporter(NCPTransportMixin):
                 remote_error = "malformed_response"
 
         summary: dict[str, Any] = {
-            "status": remote_status if should_send else local_status,
+            "status": remote_status if (should_send or remote_status == "blocked_replay") else local_status,
             "local_status": local_status,
             "remote_status": remote_status,
             "delivered": delivered,
             "pipeline_id": effective_pipeline_id,
             "record_id": outcome_v1.envelope.record_id,
             "attempt_id": outcome_v1.attempt_id,
-            "replay_mode": replay_mode,
+            "replay_mode": effective_replay,
             "trust_mutated": False,
             "usage_mode": usage.mode,
             "envelope": record_dict,

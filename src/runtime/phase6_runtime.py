@@ -24,7 +24,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 try:
     from src.ncp_adapter.knowledge_client import NCPKnowledgeClient, PrincipalContext
@@ -266,6 +266,17 @@ class Phase6Runtime:
         )
         self._last_recheck_outcome: RecheckOutcome | None = None
         self._rollback_history: list[dict[str, Any]] = []
+        self._rollback_state_path = Path(self.store.state_dir) / f"phase8_rollback_{hashlib.sha256(self.task_id.encode('utf-8')).hexdigest()[:16]}.json"
+        if self._rollback_state_path.is_file():
+            try:
+                rb_raw = json.loads(self._rollback_state_path.read_text(encoding="utf-8"))
+                if isinstance(rb_raw, Mapping):
+                    if rb_raw.get("shared_reuse_enabled") is False:
+                        self.shared_reuse_enabled = False
+                    if isinstance(rb_raw.get("history"), list):
+                        self._rollback_history = [dict(x) for x in rb_raw["history"] if isinstance(x, Mapping)]
+            except (OSError, json.JSONDecodeError):
+                pass
 
     @property
     def is_running(self) -> bool:
@@ -575,7 +586,7 @@ class Phase6Runtime:
         return updated
 
     def suspend_shared_reuse(self, *, reason_code: str) -> dict[str, Any]:
-        """Rollback helper: disable shared reuse, keep audit history, leave protected work paused."""
+        """Rollback helper: disable shared reuse persistently, keep audit history, leave protected work paused."""
         with self._lock:
             self.shared_reuse_enabled = False
             self._pending_recheck_triggered = True
@@ -587,12 +598,35 @@ class Phase6Runtime:
                 "protected_work_paused": True,
             }
             self._rollback_history.append(entry)
+            payload = {
+                "version": 1,
+                "task_id": self.task_id,
+                "shared_reuse_enabled": False,
+                "protected_work_paused": True,
+                "history": list(self._rollback_history),
+            }
+            self._rollback_state_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".p8rb_", suffix=".tmp", dir=str(self._rollback_state_path.parent)
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(payload, indent=2, sort_keys=True))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, self._rollback_state_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
             return dict(entry)
 
     def emit_deduplicated_alert(
         self,
         *,
-        surface: str,
+        surface: Literal["cli", "web", "slack"],
         conflict_or_event_id: str,
         reason_code: str,
         preserved_finding_ids: Sequence[str] = (),
@@ -682,13 +716,26 @@ class Phase6Runtime:
             if refusal is not None:
                 return False, refusal
 
-        # Phase 8B: recipient verification & rollback gate — never substitutes for the checks above.
+        # Phase 8B: recipient verification & persistent rollback gate — never substitutes for the checks above.
+        with self._lock:
+            reuse_enabled = self.shared_reuse_enabled
+            suspended_history = bool(self._rollback_history)
+        if not reuse_enabled and (suspended_history or self._finding_verifier_fn is not None):
+            return False, "shared_reuse_suspended"
         if self._finding_conflicts_fn is not None:
             conflicts = self._finding_conflicts_fn()
             if conflicts.get(nid) is True:
                 return False, "finding_conflict_unresolved"
-        if self._finding_verifier_fn is not None and not self.shared_reuse_enabled:
-            return False, "shared_reuse_suspended"
+        if self._finding_status_fn is not None:
+            statuses = self._finding_status_fn()
+            if nid in statuses:
+                f_status = statuses[nid]
+                if f_status in ("revoked", "expired", "rejected", "disputed", "unresolved", "unavailable", False, None):
+                    return False, (
+                        "finding_conflict_unresolved"
+                        if f_status == "disputed"
+                        else f"finding_{f_status if isinstance(f_status, str) else 'invalid'}"
+                    )
         if self._finding_verifier_fn is not None:
             decision, reason = self._finding_verifier_fn(node)
             if decision != "accepted":
@@ -760,6 +807,11 @@ def build_phase6_runtime(
     live_inputs_fn: LiveInputsFn | None = None,
     deliver_diagnostic_fn: DiagnosticDeliverFn | None = None,
     slack_runner: Any = None,
+    finding_verifier_fn: Callable[[Mapping[str, Any]], tuple[str, str]] | None = None,
+    finding_conflicts_fn: Callable[[], Mapping[str, bool]] | None = None,
+    finding_status_fn: Callable[[], Mapping[str, str | bool | None]] | None = None,
+    alert_deduplicator: Any = None,
+    shared_reuse_enabled: bool = True,
 ) -> Phase6Runtime | None:
     """Construct a production ``Phase6Runtime`` for a protected task.
 
@@ -812,6 +864,14 @@ def build_phase6_runtime(
         pipeline_id=policy.pipeline_id,
     )
     store = AtomicSubscriberStore(eff_state_dir)
+
+    eff_alert_dedup = alert_deduplicator
+    if eff_alert_dedup is None:
+        try:
+            from src.ncp_adapter.verified_handoffs import CrossSurfaceAlertDeduplicator
+        except ImportError:
+            from ncp_adapter.verified_handoffs import CrossSurfaceAlertDeduplicator  # type: ignore[no-redef]
+        eff_alert_dedup = CrossSurfaceAlertDeduplicator(eff_state_dir / "phase8_alerts.json")
 
     def _approvals_from_task() -> dict[str, Mapping[str, Any] | bool | None]:
         pstate = getattr(task, "protected_state", None)
@@ -875,5 +935,10 @@ def build_phase6_runtime(
         approvals_fn=_approvals_from_task,
         planned_contract_set_id_fn=_planned_contract_set_id,
         deliver_diagnostic_fn=eff_deliver_fn,
+        finding_verifier_fn=finding_verifier_fn,
+        finding_conflicts_fn=finding_conflicts_fn,
+        finding_status_fn=finding_status_fn,
+        alert_deduplicator=eff_alert_dedup,
+        shared_reuse_enabled=shared_reuse_enabled,
     )
 

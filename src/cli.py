@@ -222,6 +222,10 @@ def _bootstrap_ncp(init_target: Path, *, step_label: str) -> None:
     """
     print(f"\n{step_label} NCP: Initializing Neural Context Protocol...")
     import subprocess
+    import tomllib
+
+    ncp_config_path = init_target / ".ncp" / "config.toml"
+    had_existing_ncp_config = ncp_config_path.exists()
 
     try:
         ncp_init_result = subprocess.run(
@@ -247,11 +251,29 @@ def _bootstrap_ncp(init_target: Path, *, step_label: str) -> None:
 
     # Write Sarathi's NCP config overrides into the right TOML tables. NCP
     # bounds context through [budget] (its own default), not a chunk-size key.
-    ncp_config_path = init_target / ".ncp" / "config.toml"
     if ncp_config_path.exists():
         applied = _apply_ncp_config_overrides(ncp_config_path)
         if applied:
             print(f"  ✓ Wrote Sarathi NCP config overrides ({', '.join(applied)})")
+        # Phase 8B: write explicit [experience].profile = "standard" ONLY on first
+        # setup of a brand-new repository; existing NCP configs keep their effective
+        # policy untouched (legacy if unset).
+        if not had_existing_ncp_config:
+            try:
+                parsed_cfg = tomllib.loads(ncp_config_path.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError):
+                parsed_cfg = None
+            if isinstance(parsed_cfg, dict) and "experience" not in parsed_cfg:
+                try:
+                    from .ncp_adapter.verified_handoffs import build_new_repo_experience_toml_entry
+                except ImportError:
+                    from ncp_adapter.verified_handoffs import build_new_repo_experience_toml_entry  # type: ignore[no-redef]
+                existing_txt = ncp_config_path.read_text(encoding="utf-8").rstrip("\n")
+                ncp_config_path.write_text(
+                    existing_txt + "\n\n" + build_new_repo_experience_toml_entry("standard"),
+                    encoding="utf-8",
+                )
+                print("  ✓ Wrote [experience].profile = \"standard\" for new repository")
 
     welcome_path = init_target / ".ncp" / "WELCOME.md"
     welcome_path.write_text(

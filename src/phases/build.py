@@ -40,13 +40,47 @@ def _ncp_build_context(
 ) -> str:
     """Retrieve relevant context from NCP for the Build phase.
 
-    When the engine bound a validated Phase 7 traced context to the active
-    attempt (``task._active_phase7_context``), returns that exact content
-    without performing a second lookup that could diverge.
+    When the engine bound a validated Phase 7 traced context
+    (``task._active_phase7_context``) or Phase 8 lifecycle context
+    (``task._active_phase8_context``), returns that exact content without
+    performing a second lookup that could diverge.
     """
+    active_p8 = getattr(task, "_active_phase8_context", None)
+    if isinstance(active_p8, dict) and "context_text" in active_p8:
+        return str(active_p8.get("context_text") or "")
+
     active_p7 = getattr(task, "_active_phase7_context", None)
     if isinstance(active_p7, dict) and "context_text" in active_p7:
         return str(active_p7.get("context_text") or "")
+
+    lifecycle_client = getattr(task, "_lifecycle_client", None)
+    task_handle = getattr(task, "_lifecycle_task_handle", None)
+    if (
+        lifecycle_client is not None
+        and task_handle
+        and ncp_adapter is not None
+        and hasattr(ncp_adapter, "deliver_lifecycle_context")
+    ):
+        delivered = ncp_adapter.deliver_lifecycle_context(
+            lifecycle_client=lifecycle_client,
+            task_handle=str(task_handle),
+            turn_id=f"{task.task_id}:build",
+            attempt_id=f"{task.task_id}:build:1",
+            text=str(getattr(task, "description", "") or ""),
+            required_item_ids=list(getattr(task, "required_item_ids", ()) or ()),
+            ncp_already_owns_call=bool(getattr(task, "_ncp_already_owns_call", False)),
+            profile=str(getattr(task, "_experience_profile", "standard")),
+            delivery_mode=str(getattr(task, "_delivery_mode", "automatic")),
+        )
+        task._active_phase8_context = {
+            "allowed": delivered.allowed,
+            "blocks_dispatch": delivered.blocks_dispatch,
+            "reason_code": delivered.reason_code,
+            "context_text": delivered.context_text,
+            "receipt_id": delivered.receipt_id,
+            "delivered_ids": list(delivered.delivered_ids),
+        }
+        return delivered.context_text if delivered.allowed else ""
 
     args: dict[str, Any] = {
         "agent_id": "s.builder",
@@ -93,12 +127,18 @@ class BuildHandler:
         ncp_persistence_adapter=None,
         slack_runner=None,
         live_inputs_fn=None,
+        finding_verifier_fn=None,
+        finding_conflicts_fn=None,
+        finding_status_fn=None,
     ):
         self.policy_pack = policy_pack
         self.dispatcher = dispatcher
         self.slack_runner = slack_runner
         # Reads a protected task's current input revisions from their source: ``fn(task) -> {key: revision}``.
         self.live_inputs_fn = live_inputs_fn
+        self.finding_verifier_fn = finding_verifier_fn
+        self.finding_conflicts_fn = finding_conflicts_fn
+        self.finding_status_fn = finding_status_fn
         patterns_policy = WorkflowPatternsPolicy.from_policy_section(
             getattr(policy_pack, "workflow_patterns", {}) or {}
         )
@@ -147,6 +187,24 @@ class BuildHandler:
         # --- Real provider dispatch: execute the plan via configured provider ---
         active_p7 = getattr(task, "_active_phase7_context", None)
         active_p7 = active_p7 if isinstance(active_p7, dict) else None
+        active_p8 = getattr(task, "_active_phase8_context", None)
+        active_p8 = active_p8 if isinstance(active_p8, dict) else None
+        if active_p8 is not None and active_p8.get("blocks_dispatch"):
+            pause_reason = str(active_p8.get("reason_code") or "mandatory_unavailable")
+            evidence["provider_dispatch"] = False
+            evidence["pause_reason"] = pause_reason
+            return PhaseResult(
+                phase=phase,
+                outcome="escalate",
+                evidence=evidence,
+                artifacts={
+                    "pause_execution": True,
+                    "pause_reason": pause_reason,
+                    "stop_reason": "protected_execution_paused",
+                    "task_graph": task_graph,
+                },
+                decisions=[f"Paused before Build dispatch ({pause_reason})"],
+            )
         if active_p7 is not None and active_p7.get("required_ids") and not str(active_p7.get("context_text") or "").strip():
             evidence["provider_dispatch"] = False
             evidence["pause_reason"] = "empty_required_context"
@@ -166,6 +224,24 @@ class BuildHandler:
         dispatch_response = None
         if self.dispatcher is not None and plan:
             ncp_ctx = _ncp_build_context(task, ncp_adapter=self.graph_executor.ncp_context_adapter)
+            active_p8 = getattr(task, "_active_phase8_context", None)
+            active_p8 = active_p8 if isinstance(active_p8, dict) else None
+            if active_p8 is not None and active_p8.get("blocks_dispatch"):
+                pause_reason = str(active_p8.get("reason_code") or "mandatory_unavailable")
+                evidence["provider_dispatch"] = False
+                evidence["pause_reason"] = pause_reason
+                return PhaseResult(
+                    phase=phase,
+                    outcome="escalate",
+                    evidence=evidence,
+                    artifacts={
+                        "pause_execution": True,
+                        "pause_reason": pause_reason,
+                        "stop_reason": "protected_execution_paused",
+                        "task_graph": task_graph,
+                    },
+                    decisions=[f"Paused before Build dispatch ({pause_reason})"],
+                )
             build_inputs: dict[str, Any] = {
                 "task_description": task.description,
                 "implementation_plan": plan,
@@ -176,6 +252,9 @@ class BuildHandler:
                 build_inputs["phase7_retrieval_id"] = active_p7.get("retrieval_id")
                 build_inputs["phase7_policy_version"] = active_p7.get("policy_version")
                 build_inputs["phase7_variant"] = active_p7.get("variant")
+            if isinstance(active_p8, dict) and active_p8.get("receipt_id"):
+                build_inputs["phase8_receipt_id"] = active_p8.get("receipt_id")
+                build_inputs["phase8_delivered_ids"] = list(active_p8.get("delivered_ids") or ())
             dispatch_response = self.dispatcher.dispatch(
                 DispatchRequest(
                     mode="execute",
@@ -232,6 +311,9 @@ class BuildHandler:
                 task,
                 slack_runner=self.slack_runner,
                 live_inputs_fn=(lambda: self.live_inputs_fn(task)) if self.live_inputs_fn is not None else None,
+                finding_verifier_fn=self.finding_verifier_fn,
+                finding_conflicts_fn=self.finding_conflicts_fn,
+                finding_status_fn=self.finding_status_fn,
             )
         graph_execution = (
             self.graph_executor.execute_some(
@@ -247,7 +329,7 @@ class BuildHandler:
                 # must be threaded in per call rather than at construction time.
                 harness_config=getattr(task, "harness_config", None),
                 phase6_runtime=phase6_runtime,
-                active_traced_context=active_p7,
+                active_traced_context=active_p7 if active_p7 is not None else active_p8,
             )
             if task_graph else None
         )

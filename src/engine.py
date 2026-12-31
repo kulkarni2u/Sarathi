@@ -1008,6 +1008,12 @@ class Engine:
                 min_outcomes=learn_policy.post_accept_min_outcomes,
                 gate_ratio=learn_policy.post_accept_gate_ratio,
             )
+            self._phase8_lifecycle_client: Any = None
+            self.phase8_capabilities: dict[str, Any] = self._phase8_detect_capabilities(
+                raw_config=self.compiled_policy.get("ncp_config")
+                if isinstance(self.compiled_policy.get("ncp_config"), Mapping)
+                else None
+            )
         else:
             self._ncp_principal_name = None
             self.context_adapter = ContextCompiler()
@@ -1017,6 +1023,8 @@ class Engine:
             self.ncp_outcome_ledger = None
             self.ncp_outcome_reporter = None
             self.ncp_improvement_tracker = None
+            self._phase8_lifecycle_client = None
+            self.phase8_capabilities = {"setup_status": "disabled", "delivery": "disabled", "wrote_config": False}
 
         # Provider health tracking — same base directory PersistenceManager
         # uses by default (".sarathi/tasks" -> ".sarathi"), independent of
@@ -1400,6 +1408,101 @@ class Engine:
         return task
 
     # ------------------------------------------------------------------
+    # Phase 8B read-only capability detection & lifecycle delivery
+    # ------------------------------------------------------------------
+
+    def _phase8_detect_capabilities(
+        self,
+        *,
+        raw_config: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Detect effective NCP experience capabilities read-only (never writes config)."""
+        cfg: Mapping[str, Any] = raw_config if isinstance(raw_config, Mapping) else {}
+        existing_file = Path(self.policy_pack_path).resolve().parent / ".ncp" / "config.toml"
+        existing_installation = existing_file.is_file()
+        if not cfg and existing_installation:
+            try:
+                import tomllib
+
+                loaded = tomllib.loads(existing_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg = loaded
+            except tomllib.TOMLDecodeError:
+                return {
+                    "profile": None,
+                    "setup_status": "invalid",
+                    "delivery": "disabled",
+                    "reason_code": "invalid_config_toml",
+                    "reason": "Existing .ncp/config.toml is not valid TOML.",
+                    "wrote_config": False,
+                    "grants_extra_access": False,
+                    "authorizes_extra_spend": False,
+                }
+            except OSError:
+                cfg = {}
+        try:
+            from .ncp_adapter.knowledge_client import NCPKnowledgeClient, PrincipalContext
+        except ImportError:
+            from ncp_adapter.knowledge_client import NCPKnowledgeClient, PrincipalContext  # type: ignore[no-redef]
+        tok = getattr(self.context_adapter, "bearer_token", None) or ""
+        pname = getattr(self, "_ncp_principal_name", None) or "unauthenticated"
+        principal = PrincipalContext(principal_name=pname, bearer_token=tok) if tok else None
+        probe_client = NCPKnowledgeClient(
+            mode=self.ncp_mode,
+            endpoint=self.ncp_endpoint,
+            principal=principal,
+        )
+        return probe_client.detect_capabilities(
+            raw_config=cfg,
+            existing_installation=existing_installation,
+            is_new_repo_setup=not existing_installation,
+            host_controls_outbound=self._phase8_lifecycle_client is not None,
+            transport_kind=(
+                "lifecycle_sdk"
+                if self._phase8_lifecycle_client is not None
+                else ("mcp_tool_only" if self.ncp_mode == "mcp" else "none")
+            ),
+            no_ncp=not self.ncp_enabled,
+        )
+
+    def _phase8_prepare_lifecycle_dispatch(
+        self,
+        task: TaskContext,
+        phase: Phase,
+        *,
+        task_handle: str,
+        required_item_ids: tuple[str, ...] = (),
+        max_tokens: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Assemble bounded context once at the dispatch boundary via LifecycleClient."""
+        lc = getattr(self, "_phase8_lifecycle_client", None)
+        if lc is None or not isinstance(getattr(self, "context_adapter", None), NCPContextAdapter):
+            return None
+        caps = getattr(self, "phase8_capabilities", None) or {}
+        delivered = self.context_adapter.deliver_lifecycle_context(
+            lifecycle_client=lc,
+            task_handle=task_handle,
+            turn_id=f"{task.task_id}:{phase.value}",
+            attempt_id=f"{task.task_id}:{phase.value}:1",
+            text=str(getattr(task, "description", "") or ""),
+            max_tokens=max_tokens,
+            required_item_ids=required_item_ids,
+            profile=str(caps.get("profile") or "legacy"),
+            delivery_mode=str(caps.get("delivery") or "manual"),
+        )
+        bound = {
+            "allowed": delivered.allowed,
+            "blocks_dispatch": delivered.blocks_dispatch,
+            "status": delivered.status,
+            "reason_code": delivered.reason_code,
+            "context_text": delivered.context_text,
+            "receipt_id": delivered.receipt_id,
+            "delivered_ids": list(delivered.delivered_ids),
+        }
+        task._active_phase8_context = bound
+        return bound
+
+    # ------------------------------------------------------------------
     # Phase 7B opt-in traced retrieval & outcome.v1 lifecycle helpers
     # ------------------------------------------------------------------
 
@@ -1519,6 +1622,14 @@ class Engine:
         """Run opt-in traced retrieval before BUILD dispatch; bind validated context in memory."""
         if not self._phase7_active() or phase != Phase.BUILD:
             return True, None
+        active_p8 = getattr(task, "_active_phase8_context", None)
+        if isinstance(active_p8, dict):
+            if active_p8.get("blocks_dispatch"):
+                task.stop_reason = PAUSE_STOP_REASON
+                self.persistence.save_task(task)
+                return False, dict(active_p8)
+            if active_p8.get("receipt_id"):
+                return True, {"_active_context": dict(active_p8), "mode": "lifecycle_v1"}
         st = self._phase7_ensure_state(task)
         scope = self._phase7_scope(task, pe_policy)
         required_ids = self._phase7_required_ids(task)

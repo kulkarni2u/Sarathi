@@ -181,6 +181,9 @@ jobs:
               "test_f04_same_source_dedup_and_250_vs_500_conflict",
               "test_f05_warm_cache_revocation_cross_workspace_and_spend_guard",
               "test_phase6_runtime_verified_finding_never_substitutes_and_rollback",
+              "test_nirnaya_p0_fail_closed_verification_cache_and_pending_nodes",
+              "test_nirnaya_p1_conflict_truncation_lifecycle_and_redaction",
+              "test_nirnaya_p0_production_wiring_cli_build_engine_and_graph",
           }
           passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
                     if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}

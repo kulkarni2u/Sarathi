@@ -346,13 +346,24 @@ class IntelligenceEnvelope:
     def digest(self) -> str:
         """SHA-256 digest of the canonical known fields (ignoring unknown extras)."""
         canonical_payload = dict(self.payload)
-        if self.kind in (KIND_OUTCOME, KIND_VERIFICATION):
-            # Canonical identity of an outcome attempt or verification retry does not depend on record_id.
+        if self.kind == KIND_OUTCOME:
+            # Canonical identity of an outcome attempt does not depend on record_id.
             canonical = _canonical_json({
                 "kind": self.kind,
                 "schema_version": self.schema_version,
                 **self.scope.to_dict(),
                 "occurred_at": self.occurred_at,
+                "payload": canonical_payload,
+            })
+        elif self.kind == KIND_VERIFICATION:
+            # Retries of an identical verification decision must deduplicate across
+            # restarts even when generated with a fresh occurred_at or record_id.
+            # Any content change (decision, reason, checked_revisions, evidence_refs,
+            # additional_spend_required) changes this digest and is quarantined.
+            canonical = _canonical_json({
+                "kind": self.kind,
+                "schema_version": self.schema_version,
+                **self.scope.to_dict(),
                 "payload": canonical_payload,
             })
         else:
@@ -1070,8 +1081,15 @@ class EnvelopeDeduplicator:
         self._accepted: dict[tuple[str, ...], tuple[str, IntelligenceEnvelope]] = {}
         self._by_attempt: dict[tuple[str, ...], tuple[str, IntelligenceEnvelope]] = {}
         self._quarantined: list[dict[str, Any]] = []
+        self._corrupt_lines: int = 0
         if self._state_path is not None and self._state_path.exists():
             self._load()
+
+    @property
+    def corrupt_line_count(self) -> int:
+        """Number of corrupt or unparseable JSONL lines encountered during reload."""
+        with self._lock:
+            return self._corrupt_lines
 
     def register(self, envelope: IntelligenceEnvelope) -> DedupResult:
         key = envelope.dedup_key()
@@ -1147,12 +1165,17 @@ class EnvelopeDeduplicator:
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:
+                self._corrupt_lines += 1
+                continue
+            if not isinstance(entry, dict):
+                self._corrupt_lines += 1
                 continue
             status = entry.get("status")
             if status == "accepted" and isinstance(entry.get("envelope"), dict):
                 try:
                     env = parse_envelope(entry["envelope"], allowed_kinds=ALL_V1_KINDS)
                 except IntelligenceContractError:
+                    self._corrupt_lines += 1
                     continue
                 digest = str(entry.get("digest") or env.digest())
                 self._accepted[env.dedup_key()] = (digest, env)
@@ -1161,6 +1184,8 @@ class EnvelopeDeduplicator:
                     self._by_attempt[attempt_key] = (digest, env)
             elif status == "quarantined" and isinstance(entry.get("conflict"), dict):
                 self._quarantined.append(dict(entry["conflict"]))
+            else:
+                self._corrupt_lines += 1
 
 
 # ---------------------------------------------------------------------------
@@ -1256,6 +1281,26 @@ class FindingV1:
     @property
     def scope(self) -> EnvelopeScope:
         return self.envelope.scope
+
+    def source_origin_key(self) -> str:
+        """Origin identity based strictly on scoped source(s) and revision(s).
+
+        Two reports from the same scoped source(s) and revision(s) count as ONE
+        origin even if worded differently.
+        """
+        canon_sources = sorted(
+            (
+                {"scope": s.scope, "source_id": s.source_id, "revision": s.revision}
+                for s in self.sources
+            ),
+            key=lambda item: (item["scope"], item["source_id"], item["revision"]),
+        )
+        blob = _canonical_json({
+            "workspace_id": self.scope.workspace_id,
+            "project_id": self.scope.project_id,
+            "sources": canon_sources,
+        })
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
     def origin_fingerprint(self) -> str:
         """Stable fingerprint of the finding's origin source(s) and claim.
@@ -1498,6 +1543,8 @@ def compute_verification_retry_key(
     checked_revisions: Mapping[str, str],
     evidence_refs: Sequence[str],
     decision: str,
+    reason: str = "",
+    additional_spend_required: bool = False,
 ) -> str:
     """Compute a stable retry key binding a verification result to its exact content."""
     raw = _canonical_json({
@@ -1507,6 +1554,8 @@ def compute_verification_retry_key(
         "checked_revisions": dict(sorted(checked_revisions.items())),
         "evidence_refs": list(dict.fromkeys(evidence_refs)),
         "decision": decision,
+        "reason": reason,
+        "additional_spend_required": bool(additional_spend_required),
     })
     return "vrf_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
@@ -1561,6 +1610,8 @@ def build_verification_v1_envelope(
         checked_revisions=clean_revs,
         evidence_refs=clean_refs,
         decision=decision,
+        reason=reason.strip(),
+        additional_spend_required=bool(additional_spend_required),
     )
     raw = {
         "kind": KIND_VERIFICATION,
@@ -1632,6 +1683,8 @@ def parse_verification_v1(
             checked_revisions=checked_revisions,
             evidence_refs=evidence_refs,
             decision=decision,
+            reason=reason,
+            additional_spend_required=additional_spend,
         )
     )
 

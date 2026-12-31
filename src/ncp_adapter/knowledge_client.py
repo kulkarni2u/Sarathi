@@ -873,7 +873,7 @@ class NCPKnowledgeClient:
         self,
         *,
         raw_config: Mapping[str, Any] | None = None,
-        existing_installation: bool = True,
+        existing_installation: bool | None = None,
         ambiguous_installation: bool = False,
         is_new_repo_setup: bool = False,
         repository_bound: bool | None = None,
@@ -892,6 +892,7 @@ class NCPKnowledgeClient:
         """
         from .verified_handoffs import ExperienceProfileError, resolve_experience_profile
 
+        eff_existing = (not is_new_repo_setup) if existing_installation is None else bool(existing_installation)
         effective_principal = principal if principal is not None else self.principal
         eff_identity = (
             bool(identity_valid)
@@ -915,7 +916,7 @@ class NCPKnowledgeClient:
         try:
             caps = resolve_experience_profile(
                 cfg_map,
-                existing_installation=existing_installation,
+                existing_installation=eff_existing,
                 ambiguous_installation=ambiguous_installation,
                 is_new_repo_setup=is_new_repo_setup,
                 repository_bound=eff_bound,

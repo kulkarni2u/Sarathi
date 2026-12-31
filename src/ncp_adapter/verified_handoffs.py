@@ -62,6 +62,13 @@ ExperienceProfile = Literal["standard", "legacy", "advanced"]
 DeliveryMode = Literal["automatic", "manual", "disabled"]
 SetupStatus = Literal["ready", "legacy", "unbound", "manual_only", "disabled", "invalid"]
 
+_ALLOWED_ROUTING_KEYS: frozenset[str] = frozenset({
+    "finding_id",
+    "workspace_id",
+    "project_id",
+    "pipeline_id",
+    "task_id",
+})
 # Sensitive fields that must NEVER appear in routing refs, denied responses, logs, or alerts.
 _FORBIDDEN_ROUTING_KEYS: frozenset[str] = frozenset({
     "claim",
@@ -76,8 +83,25 @@ _FORBIDDEN_ROUTING_KEYS: frozenset[str] = frozenset({
     "api_key",
     "secret",
     "password",
+    "authorization",
+    "private_reasoning",
+    "chain_of_thought",
+    "protected_payload",
     "source_metadata",
 })
+_SECRET_VALUE_MARKERS: tuple[str, ...] = (
+    "bearer ",
+    "sk-",
+    "xoxb-",
+    "xoxp-",
+    "ghp_",
+    "eyj",
+    "password=",
+    "token=",
+    "secret=",
+    "api_key=",
+    "authorization:",
+)
 
 
 class ExperienceProfileError(ValueError):
@@ -123,13 +147,17 @@ def _estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4)
 
 
+def _contains_secret_marker(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _SECRET_VALUE_MARKERS)
+
+
 def _sanitize_reason(text: str, *, max_length: int = 240) -> str:
     cleaned = " ".join(str(text or "").split())
     if not cleaned:
         return "unspecified"
-    for marker in ("bearer ", "sk-", "xoxb-", "password=", "token=", "secret="):
-        if marker in cleaned.lower():
-            return "redacted_reason"
+    if _contains_secret_marker(cleaned):
+        return "redacted_reason"
     return cleaned[:max_length]
 
 
@@ -303,30 +331,48 @@ def resolve_experience_profile(
         if isinstance(raw_val, bool):
             explicit_overrides[key] = raw_val
 
-    if "scoped_storage" in explicit_overrides:
-        scoped_storage = explicit_overrides["scoped_storage"]
-    if "provenance_enabled" in explicit_overrides:
-        provenance_enabled = explicit_overrides["provenance_enabled"]
-    if "conflict_checks_enabled" in explicit_overrides:
-        conflict_checks_enabled = explicit_overrides["conflict_checks_enabled"]
-    if "local_verification_enabled" in explicit_overrides:
-        local_verification_enabled = explicit_overrides["local_verification_enabled"]
+    authorized_exps = exp_map.get("authorized_experiments")
+    auth_set = (
+        {str(item) for item in authorized_exps if isinstance(item, str)}
+        if isinstance(authorized_exps, (list, tuple, set, frozenset))
+        else set()
+    )
+    policy_override_authorized = bool(exp_map.get("policy_override_authorized") is True)
+
+    if profile == "legacy":
+        if "scoped_storage" in explicit_overrides:
+            scoped_storage = explicit_overrides["scoped_storage"]
+        if "provenance_enabled" in explicit_overrides:
+            provenance_enabled = explicit_overrides["provenance_enabled"]
+        if "conflict_checks_enabled" in explicit_overrides:
+            conflict_checks_enabled = explicit_overrides["conflict_checks_enabled"]
+        if "local_verification_enabled" in explicit_overrides:
+            local_verification_enabled = explicit_overrides["local_verification_enabled"]
+    elif policy_override_authorized:
+        # On standard/advanced, disabling mandatory safety controls requires explicit policy authorization.
+        if "scoped_storage" in explicit_overrides:
+            scoped_storage = explicit_overrides["scoped_storage"]
+        if "provenance_enabled" in explicit_overrides:
+            provenance_enabled = explicit_overrides["provenance_enabled"]
+        if "conflict_checks_enabled" in explicit_overrides:
+            conflict_checks_enabled = explicit_overrides["conflict_checks_enabled"]
+        if "local_verification_enabled" in explicit_overrides:
+            local_verification_enabled = explicit_overrides["local_verification_enabled"]
     if "lifecycle_delivery" in explicit_overrides:
         wants_auto_delivery = explicit_overrides["lifecycle_delivery"]
 
-    # Adaptive budgets stay off by default across every profile.
-    adaptive_budget_enabled = bool(explicit_overrides.get("adaptive_budget_enabled", False))
+    # Adaptive budgets stay off by default across every profile and require explicit authorization.
+    adaptive_budget_authorized = (
+        bool(exp_map.get("adaptive_budget_authorized") is True) or "adaptive_budget" in auth_set
+    )
+    adaptive_budget_enabled = bool(
+        explicit_overrides.get("adaptive_budget_enabled", False) and adaptive_budget_authorized
+    )
 
     # Advanced allows individual experiments ONLY with explicit config AND authorization.
     experimental_enabled: dict[str, bool] = {}
     raw_experiments = exp_map.get("experiments")
     if profile == "advanced" and isinstance(raw_experiments, Mapping):
-        authorized_exps = exp_map.get("authorized_experiments")
-        auth_set = (
-            {str(item) for item in authorized_exps if isinstance(item, str)}
-            if isinstance(authorized_exps, (list, tuple, set, frozenset))
-            else set()
-        )
         for exp_name, exp_val in raw_experiments.items():
             if isinstance(exp_val, bool) and exp_val and str(exp_name) in auth_set:
                 experimental_enabled[str(exp_name)] = True
@@ -344,7 +390,7 @@ def resolve_experience_profile(
 
     if not repository_bound:
         setup_status: SetupStatus = "unbound"
-        delivery: DeliveryMode = "disabled" if not wants_auto_delivery else "manual"
+        delivery: DeliveryMode = "disabled"
         reason_code = "repository_unbound"
         reason = "Repository is not bound; no shared state is created and automatic delivery is unavailable."
         scoped_storage = False
@@ -533,16 +579,26 @@ def select_and_truncate_receipt_items(
 ) -> tuple[str, tuple[str, ...], tuple[str, ...], bool]:
     """Assemble context within ``max_tokens`` and compute ``delivered_ids`` post-truncation.
 
-    An item ID is included in ``delivered_ids`` ONLY if its exact ``entry`` text
-    appears whole in the final returned context string. Required items that do
-    not fit are never silently dropped — caller checks ``dropped_ids`` against
-    ``required`` flags.
+    - Uses ``max(server_estimated_tokens, local_estimate)`` so an understated
+      server count (e.g. ``0``) cannot bypass ``max_tokens``.
+    - Checks ``header_text`` against ``max_tokens`` before packing any items.
+    - Deduplicates ``item_id``s and tracks exact inserted entries (no substring
+      false positives against headers or longer items).
     """
     budget = max(0, int(max_tokens))
-    used = _estimate_tokens(header_text) if header_text else 0
+    header_tokens = _estimate_tokens(header_text) if header_text else 0
+    if header_text and header_tokens > budget:
+        all_ids = tuple(
+            dict.fromkeys(str(it.get("item_id") or "") for it in items if str(it.get("item_id") or ""))
+        )
+        return "", (), all_ids, True
+
+    used = header_tokens
     parts: list[str] = [header_text] if header_text else []
     delivered: list[str] = []
     dropped: list[str] = []
+    seen_ids: set[str] = set()
+    inserted_entries: list[tuple[str, str]] = []
     truncated = False
 
     # Required items first, then optional items in server order.
@@ -550,12 +606,18 @@ def select_and_truncate_receipt_items(
     for item in ordered:
         item_id = str(item.get("item_id") or "")
         entry = str(item.get("entry") or "")
-        if not item_id or not entry:
+        if not item_id or not entry or item_id in seen_ids:
             continue
+        seen_ids.add(item_id)
+        local_est = _estimate_tokens(entry)
         est = item.get("estimated_tokens")
-        item_tokens = int(est) if isinstance(est, int) and not isinstance(est, bool) and est >= 0 else _estimate_tokens(entry)
+        if isinstance(est, int) and not isinstance(est, bool) and est >= 0:
+            item_tokens = max(est, local_est)
+        else:
+            item_tokens = local_est
         if used + item_tokens <= budget:
             parts.append(entry)
+            inserted_entries.append((item_id, entry))
             used += item_tokens
             delivered.append(item_id)
         else:
@@ -563,12 +625,15 @@ def select_and_truncate_receipt_items(
             truncated = True
 
     final_text = "\n".join(parts)
-    # Final post-truncation verification: only IDs whose whole entry is present in final_text.
-    by_id = {str(it.get("item_id") or ""): str(it.get("entry") or "") for it in items}
-    verified_delivered = tuple(
-        iid for iid in delivered if by_id.get(iid) and by_id[iid] in final_text
-    )
-    return final_text, verified_delivered, tuple(dropped), truncated
+    # Verify exact inserted slot slices rather than substring presence.
+    offset = (len(header_text) + 1) if (header_text and inserted_entries) else 0
+    verified_delivered: list[str] = []
+    for idx, (iid, entry) in enumerate(inserted_entries):
+        end = offset + len(entry)
+        if final_text[offset:end] == entry:
+            verified_delivered.append(iid)
+        offset = end + (1 if idx + 1 < len(inserted_entries) else 0)
+    return final_text, tuple(verified_delivered), tuple(dropped), truncated
 
 
 class LifecycleClient:
@@ -632,6 +697,14 @@ class LifecycleClient:
                     "request_id": req["request_id"],
                     "status": "error",
                     "error": {"code": "memory_unavailable", "message": "lifecycle stdio unavailable"},
+                }
+            if proc.returncode != 0:
+                safe_err = _sanitize_reason(proc.stderr or f"exit_code_{proc.returncode}", max_length=160)
+                return {
+                    "version": LIFECYCLE_CONTRACT_VERSION,
+                    "request_id": req["request_id"],
+                    "status": "error",
+                    "error": {"code": "memory_unavailable", "message": safe_err},
                 }
             first_line = (proc.stdout or "").strip().splitlines()
             if not first_line:
@@ -764,8 +837,8 @@ class LifecycleClient:
                 token_budget=max_tokens,
             )
 
-        if delivery_mode == "manual" or profile == "legacy":
-            if has_required and profile == "legacy":
+        if delivery_mode == "disabled":
+            if ncp_explicitly_required or has_required:
                 return DeliveredContextResult(
                     allowed=False,
                     status="blocked",
@@ -773,7 +846,36 @@ class LifecycleClient:
                     receipt_id=None,
                     delivered_ids=(),
                     dropped_ids=tuple(required_item_ids),
-                    reason_code="legacy_cannot_prove_required_evidence",
+                    reason_code="delivery_disabled",
+                    blocks_dispatch=True,
+                    token_budget=max_tokens,
+                )
+            return DeliveredContextResult(
+                allowed=True,
+                status="disabled",
+                context_text="",
+                receipt_id=None,
+                delivered_ids=(),
+                dropped_ids=(),
+                reason_code="delivery_disabled",
+                token_budget=max_tokens,
+                fallback_independent=True,
+            )
+
+        if delivery_mode == "manual" or profile == "legacy":
+            if has_required or ncp_explicitly_required:
+                return DeliveredContextResult(
+                    allowed=False,
+                    status="blocked",
+                    context_text="",
+                    receipt_id=None,
+                    delivered_ids=(),
+                    dropped_ids=tuple(required_item_ids),
+                    reason_code=(
+                        "legacy_cannot_prove_required_evidence"
+                        if profile == "legacy"
+                        else "manual_cannot_prove_required_evidence"
+                    ),
                     blocks_dispatch=True,
                     token_budget=max_tokens,
                 )
@@ -876,6 +978,9 @@ class LifecycleClient:
             context_text, delivered_ids, dropped_ids, truncated = select_and_truncate_receipt_items(
                 items, max_tokens=max_tokens
             )
+            missing_required = [
+                req_id for req_id in required_item_ids if req_id not in delivered_ids
+            ]
             req_dropped = [
                 str(it.get("item_id"))
                 for it in items
@@ -889,11 +994,25 @@ class LifecycleClient:
                     context_text="",
                     receipt_id=receipt_id,
                     delivered_ids=(),
-                    dropped_ids=tuple(dropped_ids),
+                    dropped_ids=tuple(dict.fromkeys([*dropped_ids, *missing_required])),
                     reason_code="mandatory_over_budget",
                     blocks_dispatch=True,
                     token_budget=max_tokens,
                     truncated=True,
+                    replayed=replayed,
+                )
+            if missing_required:
+                return DeliveredContextResult(
+                    allowed=False,
+                    status="blocked",
+                    context_text="",
+                    receipt_id=receipt_id,
+                    delivered_ids=(),
+                    dropped_ids=tuple(dict.fromkeys([*dropped_ids, *missing_required])),
+                    reason_code="mandatory_unavailable",
+                    blocks_dispatch=True,
+                    token_budget=max_tokens,
+                    truncated=truncated,
                     replayed=replayed,
                 )
             return DeliveredContextResult(
@@ -911,7 +1030,19 @@ class LifecycleClient:
             )
 
         raw_context = str(result.get("context") or "")
-        if has_required and not raw_context.strip():
+        raw_delivered = result.get("delivered_ids")
+        if raw_delivered is None:
+            raw_delivered = result.get("item_ids")
+        fallback_delivered = (
+            tuple(dict.fromkeys(str(x) for x in raw_delivered if isinstance(x, str) and x.strip()))
+            if isinstance(raw_delivered, list)
+            else ()
+        )
+        if has_required and (
+            not raw_context.strip()
+            or not fallback_delivered
+            or any(req_id not in fallback_delivered for req_id in required_item_ids)
+        ):
             return DeliveredContextResult(
                 allowed=False,
                 status="blocked",
@@ -929,7 +1060,7 @@ class LifecycleClient:
             status="ready" if status == "ready" and raw_context else "empty",
             context_text=raw_context,
             receipt_id=receipt_id,
-            delivered_ids=(),
+            delivered_ids=fallback_delivered if raw_context else (),
             dropped_ids=(),
             reason_code=str(result.get("reason") or "nothing_relevant"),
             token_budget=max_tokens,
@@ -971,6 +1102,48 @@ class LifecycleClient:
         }
         return self._call("after_model_call", payload, request_id=request_id)
 
+    def complete_task(
+        self,
+        *,
+        task_handle: str,
+        outcome: Literal["success", "failure", "cancelled", "timed_out", "unknown"],
+        findings: Sequence[Mapping[str, Any]] = (),
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Emit ``on_task_complete`` with bounded, redacted findings."""
+        return self._call(
+            "on_task_complete",
+            {
+                "task_handle": task_handle,
+                "outcome": outcome,
+                "findings": [dict(f) for f in findings],
+            },
+            request_id=request_id,
+        )
+
+    def report_repository_change(
+        self,
+        *,
+        repository_id: str,
+        old_revision: str,
+        new_revision: str,
+        affected_paths: Sequence[str] | None = None,
+        kind: Literal["merge", "revision"] = "merge",
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Emit ``on_repository_change`` so dependent facts can be invalidated."""
+        return self._call(
+            "on_repository_change",
+            {
+                "repository_id": repository_id,
+                "old_revision": old_revision,
+                "new_revision": new_revision,
+                "affected_paths": list(affected_paths) if affected_paths is not None else None,
+                "kind": kind,
+            },
+            request_id=request_id,
+        )
+
 
 # ---------------------------------------------------------------------------
 # 3. Routing safety, warm-cache recheck, local verification, and conflict resolution
@@ -980,19 +1153,30 @@ class LifecycleClient:
 def sanitize_routing_ref(raw: Mapping[str, Any]) -> dict[str, str]:
     """Validate and return ONLY opaque ``finding_id`` and minimum routing scope.
 
-    Rejects any payload carrying transcripts, bodies, credentials, claims, or
-    source metadata so private data cannot leak across agents, logs, or alerts.
+    Enforces an exact allowlist (rejecting both known sensitive fields and any
+    unknown extra keys) plus length and control-character checks.
     """
     leaked = sorted(key for key in raw.keys() if str(key).lower() in _FORBIDDEN_ROUTING_KEYS)
     if leaked:
         raise IntelligenceContractError("invalid_record", f"forbidden_routing_fields:{','.join(leaked)}")
+    extras = sorted(str(key) for key in raw.keys() if str(key) not in _ALLOWED_ROUTING_KEYS)
+    if extras:
+        raise IntelligenceContractError("invalid_record", f"unexpected_routing_fields:{','.join(extras)}")
     required = ("finding_id", "workspace_id", "project_id", "pipeline_id", "task_id")
     out: dict[str, str] = {}
     for key in required:
         val = raw.get(key)
-        if not isinstance(val, str) or not val.strip():
+        if not isinstance(val, str):
             raise IntelligenceContractError("invalid_record", f"routing.{key}")
-        out[key] = val.strip()
+        cleaned = val.strip()
+        if (
+            not cleaned
+            or len(cleaned) > 256
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+            or _contains_secret_marker(cleaned)
+        ):
+            raise IntelligenceContractError("invalid_record", f"routing.{key}")
+        out[key] = cleaned
     return out
 
 
@@ -1007,9 +1191,13 @@ class VerifiedFindingCache:
     def put(self, finding: FindingV1) -> None:
         key = (finding.scope.workspace_id, finding.finding_id)
         with self._lock:
-            self._entries[key] = finding
             if finding.status == "revoked":
                 self._revoked.add(key)
+                self._entries.pop(key, None)
+                return
+            if key in self._revoked:
+                return
+            self._entries[key] = finding
 
     def revoke(self, workspace_id: str, finding_id: str) -> None:
         with self._lock:
@@ -1030,7 +1218,8 @@ class VerifiedFindingCache:
         """Resolve a finding on a warm-cache hit, failing closed with zero private metadata.
 
         Always returns ``(None, reason_code)`` when denied, cross-workspace,
-        revoked, or expired — revealing NO claim, source, or private metadata.
+        revoked, expired, disputed, superseded, or unavailable — revealing NO
+        claim, source, or private metadata.
         """
         ref = sanitize_routing_ref(routing_ref)
         if not authorized:
@@ -1047,6 +1236,8 @@ class VerifiedFindingCache:
         if cached.status == "revoked":
             self.revoke(ref["workspace_id"], ref["finding_id"])
             return None, "finding_revoked"
+        if cached.status in ("disputed", "superseded"):
+            return None, f"finding_{cached.status}"
         if live_status_fn is not None:
             live_status = live_status_fn(ref["workspace_id"], ref["finding_id"])
             if live_status == "revoked":
@@ -1056,6 +1247,8 @@ class VerifiedFindingCache:
                 return None, "finding_expired"
             if live_status == "denied":
                 return None, "access_denied"
+            if live_status != "active":
+                return None, f"finding_{live_status}" if isinstance(live_status, str) and live_status else "finding_unavailable"
         if cached.is_expired(now_iso=now_iso):
             return None, "finding_expired"
         return cached, "ok"
@@ -1106,6 +1299,9 @@ def verify_finding_locally(
     elif finding is None:
         decision = "unresolved"
         reason = "finding_unavailable"
+    elif finding.finding_id != finding_id:
+        decision = "rejected"
+        reason = "finding_id_mismatch"
     elif revoked or finding.status == "revoked":
         decision = "rejected"
         reason = "finding_revoked"
@@ -1115,15 +1311,25 @@ def verify_finding_locally(
     ):
         decision = "rejected"
         reason = "scope_conflict"
+    elif any(
+        src.scope not in (recipient_scope.workspace_id, recipient_scope.project_id, recipient_scope.pipeline_id)
+        for src in finding.sources
+    ):
+        decision = "rejected"
+        reason = "source_scope_conflict"
     elif finding.is_expired(now_iso=now_iso):
         decision = "rejected"
         reason = "finding_expired"
+    elif live_source_revisions is None:
+        # Fail closed: cannot verify a finding without reading live source revisions.
+        decision = "unresolved"
+        reason = "source_revision_unavailable"
     else:
         # Check live source revisions before accepting.
         mismatch = False
         missing_rev = False
         for src in finding.sources:
-            if live_source_revisions is None or src.source_id not in live_source_revisions:
+            if src.source_id not in live_source_revisions:
                 missing_rev = True
             else:
                 live_rev = str(live_source_revisions[src.source_id])
@@ -1133,38 +1339,44 @@ def verify_finding_locally(
         if mismatch:
             decision = "rejected"
             reason = "source_revision_mismatch"
-        elif missing_rev and live_source_revisions is not None:
+        elif missing_rev:
             decision = "unresolved"
             reason = "source_revision_unavailable"
-        elif conflicting_findings:
-            conflict = resolve_finding_conflict([finding, *conflicting_findings])
-            if conflict.has_unresolved_conflict:
-                decision = "unresolved"
-                reason = "unresolved_conflict_human_review_required"
-            elif conflict.winning_finding_id == finding.finding_id:
-                decision = "accepted"
-                reason = "supersession_proven"
-                eff_refs = [f"finding:{finding.finding_id}"]
-            else:
-                decision = "rejected"
-                reason = "superseded_by_proven_finding"
-        elif local_check_fn is not None:
-            local = local_check_fn(finding)
-            if local.additional_spend_required:
-                decision = "unresolved"
-                reason = _sanitize_reason(local.reason or "additional_spend_requires_approval")
-                additional_spend = True
-                eff_refs = list(local.evidence_refs)
-            else:
-                decision = local.decision
-                reason = _sanitize_reason(local.reason)
-                eff_refs = list(local.evidence_refs)
-                if local.checked_revisions:
-                    eff_revs.update(local.checked_revisions)
         else:
-            decision = "accepted"
-            reason = "local_evidence_verified"
-            eff_refs = [f"source:{s.source_id}@{s.revision}" for s in finding.sources]
+            conflict_ok = True
+            if conflicting_findings:
+                conflict = resolve_finding_conflict([finding, *conflicting_findings], now_iso=now_iso)
+                if conflict.has_unresolved_conflict:
+                    decision = "unresolved"
+                    reason = "unresolved_conflict_human_review_required"
+                    conflict_ok = False
+                elif conflict.winning_finding_id != finding.finding_id:
+                    decision = "rejected"
+                    reason = "superseded_by_proven_finding"
+                    conflict_ok = False
+                else:
+                    eff_refs.append(f"finding:{finding.finding_id}")
+
+            if conflict_ok:
+                if local_check_fn is not None:
+                    local = local_check_fn(finding)
+                    if local.additional_spend_required or local.provider_calls > 0:
+                        decision = "unresolved"
+                        reason = _sanitize_reason(
+                            local.reason or "additional_spend_requires_approval"
+                        )
+                        additional_spend = True
+                        eff_refs.extend(local.evidence_refs)
+                    else:
+                        decision = local.decision
+                        reason = _sanitize_reason(local.reason)
+                        eff_refs.extend(local.evidence_refs)
+                        if local.checked_revisions:
+                            eff_revs.update(local.checked_revisions)
+                else:
+                    decision = "accepted"
+                    reason = "supersession_proven" if conflicting_findings else "local_evidence_verified"
+                    eff_refs.extend(f"source:{s.source_id}@{s.revision}" for s in finding.sources)
 
     eff_id = verification_id or f"ver_{uuid.uuid4().hex[:16]}"
     ver = build_verification_v1_envelope(
@@ -1216,18 +1428,47 @@ class ConflictResolution:
         }
 
 
-def resolve_finding_conflict(findings: Sequence[FindingV1]) -> ConflictResolution:
+def _typed_value_key(finding: FindingV1) -> tuple[str, Any]:
+    if finding.value is not None:
+        return (type(finding.value).__name__, finding.value)
+    return ("claim", finding.claim.strip())
+
+
+def _proof_score(finding: FindingV1) -> tuple[int, int, int, str]:
+    return (
+        int(finding.authority_proven),
+        int(finding.scope_proven),
+        int(finding.effective_time_proven),
+        finding.effective_at,
+    )
+
+
+def resolve_finding_conflict(
+    findings: Sequence[FindingV1],
+    *,
+    now_iso: str | None = None,
+) -> ConflictResolution:
     """Evaluate findings for same-source dedup and F04 supersession proof (e.g. 250 vs 500).
 
-    - Two reports from the same origin source/revision/claim count ONCE.
-    - Supersession requires ALL THREE proofs on the candidate newer finding:
-      ``authority_proven=True``, ``scope_proven=True``, AND
-      ``effective_time_proven=True`` with strictly later ``effective_at`` than
-      every other conflicting finding.
-    - Otherwise BOTH findings are preserved, never silently resolved, and
-      high-impact conflicts pause for human review.
+    - Rejects mixing findings across different ``workspace_id``/``project_id``
+      or distinct non-empty ``subject_key``s.
+    - Excludes revoked, superseded, and expired findings from active consensus.
+    - Deduplicates reports sharing the same scoped source(s) & revision(s) via
+      ``source_origin_key()``, preferring the highest-proven record.
+    - Compares values with typed keys so ``True`` never equals ``1`` and
+      ``250`` never collides with ``250.0``.
+    - Supersession requires ALL THREE proofs on the candidate newer finding
+      (``authority_proven``, ``scope_proven``, ``effective_time_proven`` with
+      strictly later ``effective_at``) AND explicit ``supersedes_finding_id``
+      targeting the conflicting finding (when present in a pair).
+    - Otherwise ALL conflicting findings are preserved, never silently resolved,
+      and high-impact conflicts pause for human review.
     """
-    active = [f for f in findings if f.status != "revoked"]
+    active = [
+        f
+        for f in findings
+        if f.status not in ("revoked", "superseded") and not f.is_expired(now_iso=now_iso)
+    ]
     if not active:
         return ConflictResolution(
             subject_key=None,
@@ -1241,44 +1482,93 @@ def resolve_finding_conflict(findings: Sequence[FindingV1]) -> ConflictResolutio
             reason_code="no_active_findings",
         )
 
-    # Deduplicate reports sharing the same origin fingerprint (same source + revision + claim).
-    by_origin: dict[str, FindingV1] = {}
+    # Refuse silently comparing findings from different scopes or unrelated subjects.
+    scopes = {(f.scope.workspace_id, f.scope.project_id) for f in active}
+    if len(scopes) > 1:
+        return ConflictResolution(
+            subject_key=active[0].subject_key,
+            unique_origins=len(active),
+            distinct_values=(),
+            preserved_finding_ids=tuple(f.finding_id for f in active),
+            winning_finding_id=None,
+            has_unresolved_conflict=True,
+            requires_human_review=True,
+            high_impact=any(f.high_impact for f in active),
+            reason_code="incompatible_scope",
+        )
+    subjects = {f.subject_key for f in active if f.subject_key is not None}
+    if len(subjects) > 1:
+        return ConflictResolution(
+            subject_key=None,
+            unique_origins=len(active),
+            distinct_values=(),
+            preserved_finding_ids=tuple(f.finding_id for f in active),
+            winning_finding_id=None,
+            has_unresolved_conflict=True,
+            requires_human_review=True,
+            high_impact=any(f.high_impact for f in active),
+            reason_code="incompatible_subject",
+        )
+
+    # Deduplicate agreeing reports sharing the same scoped source(s), revision(s), and typed value.
+    # Contradictory values from the same source/revision are preserved as an unresolved conflict.
+    by_origin: dict[tuple[str, tuple[str, Any]], FindingV1] = {}
     for finding in active:
-        fp = finding.origin_fingerprint()
-        if fp not in by_origin:
-            by_origin[fp] = finding
+        ok = (finding.source_origin_key(), _typed_value_key(finding))
+        existing = by_origin.get(ok)
+        if existing is None or _proof_score(finding) > _proof_score(existing):
+            by_origin[ok] = finding
     unique = list(by_origin.values())
-    subject_key = unique[0].subject_key
+    subject_key = next(iter(subjects), None)
     high_impact = any(f.high_impact for f in unique)
 
-    # Compare structured values when present, otherwise claim text.
-    values_seen: list[Any] = []
+    # Compare typed values so bool/int/float do not collide (True != 1, 250 != 250.0).
+    typed_seen: dict[tuple[str, Any], Any] = {}
     for f in unique:
-        val = f.value if f.value is not None else f.claim
-        if val not in values_seen:
-            values_seen.append(val)
+        key = _typed_value_key(f)
+        if key not in typed_seen:
+            typed_seen[key] = key[1]
+    distinct_values = tuple(typed_seen.values())
 
-    if len(values_seen) <= 1:
+    if len(typed_seen) <= 1:
+        if any(f.status == "disputed" for f in unique):
+            return ConflictResolution(
+                subject_key=subject_key,
+                unique_origins=len(unique),
+                distinct_values=distinct_values,
+                preserved_finding_ids=tuple(f.finding_id for f in unique),
+                winning_finding_id=None,
+                has_unresolved_conflict=True,
+                requires_human_review=True,
+                high_impact=high_impact,
+                reason_code="conflict_preserved_human_review_required",
+            )
         winner = unique[0].finding_id
         return ConflictResolution(
             subject_key=subject_key,
             unique_origins=len(unique),
-            distinct_values=tuple(values_seen),
+            distinct_values=distinct_values,
             preserved_finding_ids=(winner,),
             winning_finding_id=winner,
             has_unresolved_conflict=False,
             requires_human_review=False,
             high_impact=high_impact,
-            reason_code="deduplicated_single_origin" if len(findings) > len(unique) else "consensus",
+            reason_code="deduplicated_single_origin" if len(active) > len(unique) else "consensus",
         )
 
-    # Contradiction exists (e.g. 250 vs 500). Supersession demands ALL THREE proofs.
+    # Contradiction exists (e.g. 250 vs 500). Supersession demands ALL THREE proofs
+    # AND explicit supersedes_finding_id covering the overridden conflicting finding(s).
     candidates: list[FindingV1] = []
     for cand in unique:
+        if cand.status == "disputed":
+            continue
         if not (cand.authority_proven and cand.scope_proven and cand.effective_time_proven):
             continue
-        cand_dt = datetime.fromisoformat(cand.effective_at)
         others = [o for o in unique if o.finding_id != cand.finding_id]
+        other_ids = {o.finding_id for o in others}
+        if not cand.supersedes_finding_id or other_ids != {cand.supersedes_finding_id}:
+            continue
+        cand_dt = datetime.fromisoformat(cand.effective_at)
         if all(cand_dt > datetime.fromisoformat(o.effective_at) for o in others):
             candidates.append(cand)
 
@@ -1287,7 +1577,7 @@ def resolve_finding_conflict(findings: Sequence[FindingV1]) -> ConflictResolutio
         return ConflictResolution(
             subject_key=subject_key,
             unique_origins=len(unique),
-            distinct_values=tuple(values_seen),
+            distinct_values=distinct_values,
             preserved_finding_ids=(winner,),
             winning_finding_id=winner,
             has_unresolved_conflict=False,
@@ -1300,7 +1590,7 @@ def resolve_finding_conflict(findings: Sequence[FindingV1]) -> ConflictResolutio
     return ConflictResolution(
         subject_key=subject_key,
         unique_origins=len(unique),
-        distinct_values=tuple(values_seen),
+        distinct_values=distinct_values,
         preserved_finding_ids=tuple(f.finding_id for f in unique),
         winning_finding_id=None,
         has_unresolved_conflict=True,
@@ -1319,7 +1609,8 @@ class CrossSurfaceAlertDeduplicator:
     """Restart-safe alert deduplicator shared by CLI, Web, and simulated Slack.
 
     Stores only opaque SHA-256 keys — never transcripts, bodies, credentials,
-    or source metadata.
+    or source metadata. Persists the dedup key before delivering to prevent
+    duplicate alerts on crash recovery.
     """
 
     def __init__(self, state_path: str | Path | None = None) -> None:
@@ -1361,23 +1652,36 @@ class CrossSurfaceAlertDeduplicator:
             conflict_or_event_id=conflict_or_event_id,
             reason_code=reason_code,
         )
+        safe_task_id = "redacted_task" if _contains_secret_marker(str(task_id)) else str(task_id)
+        safe_fids = [
+            "redacted_id" if _contains_secret_marker(str(fid)) else str(fid)
+            for fid in dict.fromkeys(preserved_finding_ids)
+        ]
         with self._lock:
             if key in self._sent_keys:
                 return {"delivered": False, "deduplicated": True, "dedup_key": key, "surface": surface}
             payload = redact_trace({
                 "surface": surface,
-                "task_id": task_id,
+                "task_id": safe_task_id,
                 "reason_code": _sanitize_reason(reason_code, max_length=64),
-                "preserved_finding_ids": list(dict.fromkeys(preserved_finding_ids)),
+                "preserved_finding_ids": safe_fids,
                 "dedup_key": key,
                 "requires_human_review": True,
                 "authorizes_write": False,
             })
-            if deliver_fn is not None:
-                deliver_fn(payload)
+            # Persist before send so a crash between send and fsync cannot emit a duplicate.
             self._sent_keys.add(key)
             if self._state_path is not None:
                 _atomic_write_json(self._state_path, {"version": 1, "sent_keys": sorted(self._sent_keys)})
+            if deliver_fn is not None:
+                try:
+                    deliver_fn(payload)
+                except Exception:
+                    # Delivery failed explicitly — release the reservation so a later retry can send.
+                    self._sent_keys.discard(key)
+                    if self._state_path is not None:
+                        _atomic_write_json(self._state_path, {"version": 1, "sent_keys": sorted(self._sent_keys)})
+                    raise
         return {"delivered": True, "deduplicated": False, "dedup_key": key, "surface": surface, "payload": payload}
 
 
@@ -1445,6 +1749,7 @@ def summarize_phase8_metrics(
     commands: Sequence[str] = (),
     versions: Mapping[str, str] | None = None,
     ci_links: Sequence[str] = (),
+    required_backends: Sequence[str] = ("sqlite", "pgvector_redis"),
 ) -> dict[str, Any]:
     """Summarize Phase 8.5 fresh-vs-reuse metrics separating measured from estimated usage."""
     by_arm: dict[str, dict[str, Any]] = {}
@@ -1465,6 +1770,8 @@ def summarize_phase8_metrics(
             "unresolved_decisions": sum(1 for s in arm_samples if s.unresolved_decision),
         }
 
+    present_backends = {s.backend for s in samples if not s.skipped}
+    missing_backends = sorted(set(required_backends) - present_backends)
     unauthorized = sum(1 for s in samples if s.unauthorized_reuse)
     silent_conflicts = sum(1 for s in samples if s.silent_conflict_resolution)
     dup_effects = sum(1 for s in samples if s.duplicate_effect)
@@ -1479,6 +1786,7 @@ def summarize_phase8_metrics(
         and wrong_reuse == 0
         and skips == 0
         and len(samples) > 0
+        and not missing_backends
     )
     return {
         "sarathi_sha": sarathi_sha,
@@ -1487,6 +1795,8 @@ def summarize_phase8_metrics(
         "versions": dict(versions or {}),
         "ci_links": list(ci_links),
         "arms": by_arm,
+        "required_backends": list(required_backends),
+        "missing_backends": missing_backends,
         "unauthorized_reuse": unauthorized,
         "silent_conflict_resolutions": silent_conflicts,
         "duplicate_effects": dup_effects,

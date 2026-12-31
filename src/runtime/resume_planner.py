@@ -488,7 +488,7 @@ def plan_selective_resume(
             )
             continue
 
-        # 2b. Phase 8B unresolved finding conflicts pause both completed and pending work.
+        # 2b. Phase 8B unresolved finding conflicts & invalid finding statuses pause both completed and pending work.
         if finding_conflicts_by_node and finding_conflicts_by_node.get(nid) is True:
             _record(
                 "REVIEW",
@@ -496,6 +496,17 @@ def plan_selective_resume(
                 "Conflicting findings remain unresolved; preserve both and pause for human review.",
             )
             continue
+        if finding_status_by_node is not None and nid in finding_status_by_node:
+            f_status = finding_status_by_node[nid]
+            if f_status in ("revoked", "expired", "rejected", "disputed", "unresolved", "unavailable", False, None):
+                _record(
+                    "REVIEW",
+                    "finding_conflict_unresolved"
+                    if f_status == "disputed"
+                    else f"finding_{f_status if isinstance(f_status, str) else 'invalid'}",
+                    "Referenced finding is revoked, expired, disputed, or unresolved; pause for review.",
+                )
+                continue
 
         # Evaluate upstream decisions.
         upstream_decisions = [decisions_by_id[d] for d in deps if d in decisions_by_id]
@@ -649,19 +660,6 @@ def plan_selective_resume(
             )
             continue
         evidence_invalid = raw_evidence is False or raw_evidence in ("stale", "expired", "invalid", "contested")
-
-        # 9b. Phase 8B finding status check (never substitutes for live inputs/approvals/claims).
-        if finding_status_by_node is not None and nid in finding_status_by_node:
-            f_status = finding_status_by_node[nid]
-            if f_status in ("revoked", "expired", "rejected", "disputed", "unresolved", "unavailable", False, None):
-                _record(
-                    "REVIEW",
-                    "finding_conflict_unresolved"
-                    if f_status == "disputed"
-                    else f"finding_{f_status if isinstance(f_status, str) else 'invalid'}",
-                    "Referenced finding is revoked, expired, disputed, or unresolved; pause for review.",
-                )
-                continue
 
         # 10. Approval check for approval-gated steps.
         if approval_required:

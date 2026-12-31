@@ -533,13 +533,13 @@ def test_f01_f02_f03_resume_and_verification_retry_dedup(tmp_path: Path):
     assert plan_rep.node_decisions[0].decision == "REVIEW"
     assert plan_rep.node_decisions[0].reason_code == "approval_identity_stale"
 
-    # F03c / lost acknowledgement: stable retry key causes ONE effect across restart.
+    # F03c / lost acknowledgement: stable retry key causes ONE effect across restart
+    # even WITHOUT pinning occurred_at.
     synth = _load_synth()
     scope = _scope()
     finding = parse_finding_v1(synth["f04_conflict_250_vs_500"]["finding_250"], expected_scope=scope)
     dedup_path = tmp_path / "ver_dedup.jsonl"
     dedup1 = EnvelopeDeduplicator(state_path=dedup_path)
-    ts = "2026-12-31T12:00:00Z"
     ver1, status1 = verify_finding_locally(
         finding=finding,
         recipient_scope=scope,
@@ -548,11 +548,12 @@ def test_f01_f02_f03_resume_and_verification_retry_dedup(tmp_path: Path):
         live_source_revisions={"src_schema_cfg": "rev_10"},
         deduplicator=dedup1,
         verification_id="ver_1",
-        occurred_at=ts,
+        occurred_at="2026-12-31T12:00:00Z",
     )
     assert ver1.decision == "accepted"
     assert status1 == "accepted"
-    # Restart: new deduplicator reloads persisted retry key; replay with new record_id returns duplicate.
+    # Restart: new deduplicator reloads persisted retry key; replay with a NEW record_id
+    # and a DIFFERENT occurred_at returns duplicate.
     dedup2 = EnvelopeDeduplicator(state_path=dedup_path)
     ver2, status2 = verify_finding_locally(
         finding=finding,
@@ -563,7 +564,7 @@ def test_f01_f02_f03_resume_and_verification_retry_dedup(tmp_path: Path):
         deduplicator=dedup2,
         verification_id="ver_retry_new_id",
         retry_key=ver1.retry_key,
-        occurred_at=ts,
+        occurred_at="2026-12-31T12:05:00Z",
     )
     assert status2 == "duplicate"
     assert ver2.retry_key == ver1.retry_key
@@ -577,7 +578,6 @@ def test_f01_f02_f03_resume_and_verification_retry_dedup(tmp_path: Path):
         deduplicator=dedup2,
         verification_id="ver_retry_conflict",
         retry_key=ver1.retry_key,
-        occurred_at=ts,
     )
     assert status_conflict == "quarantined"
 
@@ -836,3 +836,513 @@ def test_phase6_runtime_verified_finding_never_substitutes_and_rollback(tmp_path
     )
     assert metrics_fail["passed"] is False
     assert metrics_fail["unauthorized_reuse"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for nirnaya review findings (P0/P1/P2)
+# ---------------------------------------------------------------------------
+
+
+def test_nirnaya_p0_fail_closed_verification_cache_and_pending_nodes(tmp_path: Path):
+    synth = _load_synth()
+    scope = _scope()
+    finding = parse_finding_v1(synth["f04_conflict_250_vs_500"]["finding_250"], expected_scope=scope)
+
+    # verify_finding_locally MUST fail closed when live_source_revisions is None.
+    v_none, _ = verify_finding_locally(
+        finding=finding,
+        recipient_scope=scope,
+        verifier_run_id="vr_1",
+        finding_id=finding.finding_id,
+        live_source_revisions=None,
+    )
+    assert v_none.decision == "unresolved"
+    assert v_none.reason == "source_revision_unavailable"
+
+    # finding_id mismatch rejected.
+    v_mismatch, _ = verify_finding_locally(
+        finding=finding,
+        recipient_scope=scope,
+        verifier_run_id="vr_1",
+        finding_id="fnd_other",
+        live_source_revisions={"src_schema_cfg": "rev_10"},
+    )
+    assert v_mismatch.decision == "rejected"
+    assert v_mismatch.reason == "finding_id_mismatch"
+
+    # Cross-project source.scope rejected.
+    bad_src = build_finding_v1_envelope(
+        finding_id="fnd_bad_src",
+        scope=scope,
+        claim="Bad source scope",
+        sources=[{"source_id": "s1", "scope": "other_project", "revision": "r1"}],
+        origin_run_id="run_1",
+        effective_at="2026-12-31T10:00:00Z",
+        valid_until=None,
+        verification_method="local_check",
+    )
+    v_bad_src, _ = verify_finding_locally(
+        finding=bad_src,
+        recipient_scope=scope,
+        verifier_run_id="vr_1",
+        finding_id="fnd_bad_src",
+        live_source_revisions={"s1": "r1"},
+    )
+    assert v_bad_src.decision == "rejected"
+    assert v_bad_src.reason == "source_scope_conflict"
+
+    # local_check_fn reporting provider_calls > 0 triggers unresolved (no unapproved spend).
+    v_spend, _ = verify_finding_locally(
+        finding=finding,
+        recipient_scope=scope,
+        verifier_run_id="vr_1",
+        finding_id=finding.finding_id,
+        live_source_revisions={"src_schema_cfg": "rev_10"},
+        local_check_fn=lambda f: LocalCheckResult(
+            decision="accepted",
+            evidence_refs=("e1",),
+            reason="called provider",
+            provider_calls=1,
+        ),
+    )
+    assert v_spend.decision == "unresolved"
+    assert v_spend.additional_spend_required is True
+
+    # VerifiedFindingCache: put() drops revoked payload; live_status_fn allowlists 'active' only.
+    cache = VerifiedFindingCache()
+    revoked_f = build_finding_v1_envelope(
+        finding_id="fnd_rev_put",
+        scope=scope,
+        claim="SECRET_REVOKED",
+        sources=[{"source_id": "s1", "scope": "proj_payments", "revision": "r1"}],
+        origin_run_id="r1",
+        effective_at="2026-12-31T10:00:00Z",
+        valid_until=None,
+        verification_method="local_check",
+        status="revoked",
+    )
+    cache.put(revoked_f)
+    assert ("w_synth", "fnd_rev_put") not in cache._entries
+
+    cache.put(finding)
+    for non_active in ("disputed", "superseded", "unavailable", None):
+        res, rsn = cache.resolve_authorized(
+            finding.to_routing_ref(),
+            recipient_workspace_id="w_synth",
+            recipient_project_id="proj_payments",
+            live_status_fn=lambda ws, fid, st=non_active: st,
+        )
+        assert res is None and rsn != "ok"
+
+    # Pending nodes with bad finding_status_by_node pause for REVIEW (not RERUN).
+    graph = {"graph_revision": 1, "nodes": [{"id": "pending_n", "title": "Pending", "status": "pending", "depends_on": []}]}
+    for bad_status in ("revoked", "expired", "disputed", "rejected"):
+        plan = plan_selective_resume(graph, finding_status_by_node={"pending_n": bad_status})
+        assert plan.review_nodes == ("pending_n",)
+
+    # Phase6Runtime: suspend_shared_reuse persists across restart and blocks even without verifier_fn.
+    class _ValidClient:
+        def check_status(self, **kw: Any) -> Any:
+            from src.ncp_adapter.knowledge_client import StatusCheckResult
+
+            return StatusCheckResult(
+                ok=True,
+                reason_code="ok",
+                pipeline_id="pipe_partitions",
+                task_id="task_rb",
+                registered=True,
+                status="VALID",
+                revision=1,
+                requires_revalidation=False,
+                complete=True,
+                contract_set_id="cs_1",
+            )
+
+    p_scope = CursorScope(
+        workspace_id="w_synth",
+        project_id="proj_payments",
+        principal_name="alice",
+        pipeline_id="pipe_partitions",
+    )
+    p_policy = ProtectedExecutionPolicy(mode="protected", pipeline_id="pipe_partitions", requirements=())
+    p_store = AtomicSubscriberStore(tmp_path / "p6_rb")
+    rt1 = Phase6Runtime(
+        client=_ValidClient(),  # type: ignore[arg-type]
+        store=p_store,
+        scope=p_scope,
+        policy=p_policy,
+        task_id="task_rb",
+    )
+    rt1.suspend_shared_reuse(reason_code="rollback_test")
+    # Restart: new runtime without verifier_fn still stays paused!
+    rt2 = Phase6Runtime(
+        client=_ValidClient(),  # type: ignore[arg-type]
+        store=p_store,
+        scope=p_scope,
+        policy=p_policy,
+        task_id="task_rb",
+    )
+    ok_rb, reason_rb = rt2.revalidate_before_dispatch(
+        {"id": "n1", "depends_on": []}, {"graph_revision": 1, "nodes": []}, expected_graph_revision=1
+    )
+    assert ok_rb is False and reason_rb == "shared_reuse_suspended"
+
+    # revalidate_before_dispatch enforces finding_status_fn too.
+    rt3 = Phase6Runtime(
+        client=_ValidClient(),  # type: ignore[arg-type]
+        store=AtomicSubscriberStore(tmp_path / "p6_st"),
+        scope=p_scope,
+        policy=p_policy,
+        task_id="task_rb",
+        finding_status_fn=lambda: {"n1": "revoked"},
+    )
+    ok_st, reason_st = rt3.revalidate_before_dispatch(
+        {"id": "n1", "depends_on": []}, {"graph_revision": 1, "nodes": []}, expected_graph_revision=1
+    )
+    assert ok_st is False and reason_st == "finding_revoked"
+
+
+def test_nirnaya_p1_conflict_truncation_lifecycle_and_redaction(tmp_path: Path):
+    scope = _scope()
+    other_scope = _scope(workspace_id="w_other")
+
+    # resolve_finding_conflict: incompatible scope/subject rejected.
+    f_a = build_finding_v1_envelope(
+        finding_id="fa",
+        scope=scope,
+        claim="val 1",
+        sources=[{"source_id": "s1", "scope": "proj_payments", "revision": "r1"}],
+        origin_run_id="r1",
+        effective_at="2026-12-31T10:00:00Z",
+        valid_until="2027-01-31T00:00:00Z",
+        verification_method="local_check",
+        subject_key="k1",
+        value=True,
+    )
+    f_other_ws = build_finding_v1_envelope(
+        finding_id="fb",
+        scope=other_scope,
+        claim="val 1",
+        sources=[{"source_id": "s2", "scope": "proj_payments", "revision": "r1"}],
+        origin_run_id="r2",
+        effective_at="2026-12-31T10:00:00Z",
+        valid_until="2027-01-31T00:00:00Z",
+        verification_method="local_check",
+        subject_key="k1",
+        value=True,
+    )
+    assert resolve_finding_conflict([f_a, f_other_ws]).reason_code == "incompatible_scope"
+
+    # Typed value equality: True != 1!
+    f_int = build_finding_v1_envelope(
+        finding_id="f_int",
+        scope=scope,
+        claim="val 1",
+        sources=[{"source_id": "s2", "scope": "proj_payments", "revision": "r1"}],
+        origin_run_id="r2",
+        effective_at="2026-12-31T11:00:00Z",
+        valid_until="2027-01-31T00:00:00Z",
+        verification_method="local_check",
+        subject_key="k1",
+        value=1,
+        authority_proven=True,
+        scope_proven=True,
+        effective_time_proven=True,
+        # intentionally missing supersedes_finding_id -> MUST NOT supersede!
+    )
+    res_bool_int = resolve_finding_conflict([f_a, f_int])
+    assert res_bool_int.has_unresolved_conflict is True
+    assert res_bool_int.winning_finding_id is None
+
+    # Same-origin dedup ignores wording and prefers the proven record.
+    f_unproven = build_finding_v1_envelope(
+        finding_id="f_o1",
+        scope=scope,
+        claim="first wording",
+        sources=[{"source_id": "s_same", "scope": "proj_payments", "revision": "r5"}],
+        origin_run_id="r1",
+        effective_at="2026-12-31T10:00:00Z",
+        valid_until=None,
+        verification_method="local_check",
+        subject_key="k2",
+        value=250,
+        authority_proven=False,
+    )
+    f_proven = build_finding_v1_envelope(
+        finding_id="f_o2",
+        scope=scope,
+        claim="second wording",
+        sources=[{"source_id": "s_same", "scope": "proj_payments", "revision": "r5"}],
+        origin_run_id="r2",
+        effective_at="2026-12-31T10:05:00Z",
+        valid_until=None,
+        verification_method="local_check",
+        subject_key="k2",
+        value=250,
+        authority_proven=True,
+        scope_proven=True,
+        effective_time_proven=True,
+    )
+    same_origin = resolve_finding_conflict([f_unproven, f_proven])
+    assert same_origin.unique_origins == 1
+    assert same_origin.winning_finding_id == "f_o2"
+
+    # select_and_truncate_receipt_items: understated server estimate cannot bypass max_tokens;
+    # oversized header drops everything; duplicate item_ids deduplicated.
+    big_entry = "X" * 400
+    text, deliv, drop, trunc = select_and_truncate_receipt_items(
+        [
+            {"item_id": "sneaky", "required": False, "estimated_tokens": 0, "entry": big_entry},
+            {"item_id": "dup", "required": True, "estimated_tokens": 2, "entry": "OK"},
+            {"item_id": "dup", "required": True, "estimated_tokens": 2, "entry": "OK"},
+        ],
+        max_tokens=10,
+    )
+    assert deliv == ("dup",)
+    assert drop == ("sneaky",)
+    assert trunc is True
+    assert big_entry not in text
+
+    h_text, h_deliv, h_drop, h_trunc = select_and_truncate_receipt_items(
+        [{"item_id": "i1", "entry": "ok"}], max_tokens=2, header_text="HEADER " * 20
+    )
+    assert h_text == "" and h_deliv == () and h_drop == ("i1",) and h_trunc is True
+
+    # LifecycleClient: omitted required_item_ids blocks; disabled never calls handler;
+    # manual with required blocks; nonzero stdio exit returns error; complete/change events work.
+    called_events: list[str] = []
+
+    def _omit_handler(req: dict[str, Any]) -> dict[str, Any]:
+        called_events.append(req["event"])
+        if req["event"] == "before_model_call":
+            return {
+                "version": "1.0",
+                "request_id": req["request_id"],
+                "status": "ok",
+                "result": {
+                    "receipt_id": "r_omit",
+                    "status": "ready",
+                    "items": [{"item_id": "other", "entry": "other", "estimated_tokens": 2}],
+                },
+            }
+        return {"version": "1.0", "request_id": req["request_id"], "status": "ok", "result": {}}
+
+    lc = LifecycleClient(handler=_omit_handler)
+    res_omit = lc.prepare_before_model_call(
+        task_handle="t", turn_id="1", attempt_id="1", text="x", required_item_ids=["missing_req"]
+    )
+    assert res_omit.allowed is False and res_omit.reason_code == "mandatory_unavailable"
+
+    dis = lc.prepare_before_model_call(
+        task_handle="t", turn_id="1", attempt_id="2", text="x", delivery_mode="disabled"
+    )
+    assert dis.status == "disabled" and called_events.count("before_model_call") == 1
+
+    man_req = lc.prepare_before_model_call(
+        task_handle="t",
+        turn_id="1",
+        attempt_id="3",
+        text="x",
+        delivery_mode="manual",
+        required_item_ids=["r1"],
+    )
+    assert man_req.allowed is False and man_req.blocks_dispatch is True
+
+    assert lc.complete_task(task_handle="t", outcome="success")["status"] == "ok"
+    assert lc.report_repository_change(
+        repository_id="repo", old_revision="a" * 40, new_revision="b" * 40
+    )["status"] == "ok"
+
+    bad_stdio = LifecycleClient(stdio_command=[sys.executable, "-c", "import sys; sys.stderr.write('boom token=secret'); sys.exit(2)"])
+    stdio_resp = bad_stdio._call("on_task_start", {})
+    assert stdio_resp["status"] == "error"
+    assert "secret" not in stdio_resp["error"]["message"]
+
+    # Experience profile policy boundaries & detect_capabilities new-repo default.
+    caps_std = resolve_experience_profile(
+        {
+            "experience": {
+                "profile": "standard",
+                "scoped_storage": False,
+                "adaptive_budget_enabled": True,
+            }
+        },
+        repository_bound=True,
+        identity_valid=True,
+        host_controls_outbound=True,
+        transport_kind="lifecycle_sdk",
+    )
+    assert caps_std.scoped_storage is True
+    assert caps_std.adaptive_budget_enabled is False
+
+    unbound_caps = resolve_experience_profile({"experience": {"profile": "standard"}}, repository_bound=False)
+    assert unbound_caps.delivery == "disabled"
+
+    kc = NCPKnowledgeClient(mode="mcp", principal=PrincipalContext("a", "tok"))
+    new_repo_caps = kc.detect_capabilities(is_new_repo_setup=True, repository_bound=True, identity_valid=True)
+    assert new_repo_caps["profile"] == "standard"
+
+    # sanitize_routing_ref rejects extra keys and sensitive keys.
+    base_ref = {"finding_id": "f1", "workspace_id": "w1", "project_id": "p1", "pipeline_id": "pl1", "task_id": "t1"}
+    for bad_ref in (
+        {**base_ref, "extra_field": "nope"},
+        {**base_ref, "authorization": "Bearer xyz"},
+        {**base_ref, "private_reasoning": "hidden"},
+        {**base_ref, "task_id": "ghp_secret12345"},
+    ):
+        with pytest.raises(IntelligenceContractError):
+            sanitize_routing_ref(bad_ref)
+
+    # CrossSurfaceAlertDeduplicator redacts secret markers in task_id/finding_ids & releases on exception.
+    ad_path = tmp_path / "ad.json"
+    ad = CrossSurfaceAlertDeduplicator(ad_path)
+    with pytest.raises(RuntimeError):
+        ad.emit(
+            workspace_id="w1",
+            surface="slack",
+            task_id="ghp_leak",
+            conflict_or_event_id="ev1",
+            reason_code="conflict",
+            preserved_finding_ids=["sk-secret"],
+            deliver_fn=lambda p: (_ for _ in ()).throw(RuntimeError("transient")),
+        )
+    # After failure, key is released so retry succeeds with redacted identifiers.
+    res_retry = ad.emit(
+        workspace_id="w1",
+        surface="slack",
+        task_id="ghp_leak",
+        conflict_or_event_id="ev1",
+        reason_code="conflict",
+        preserved_finding_ids=["sk-secret"],
+    )
+    assert res_retry["delivered"] is True
+    assert res_retry["payload"]["task_id"] == "redacted_task"
+    assert res_retry["payload"]["preserved_finding_ids"] == ["redacted_id"]
+
+    # EnvelopeDeduplicator reports corrupt JSONL lines.
+    corrupt_file = tmp_path / "corrupt.jsonl"
+    corrupt_file.write_text("{not json\n{\"status\":\"bogus\"}\n", encoding="utf-8")
+    ed = EnvelopeDeduplicator(corrupt_file)
+    assert ed.corrupt_line_count == 2
+
+    # summarize_phase8_metrics fails when pgvector_redis is missing.
+    single_backend = summarize_phase8_metrics(
+        [Phase8RunSample("F01", "sqlite", "fresh", 10.0, 1, 100, "measured")],
+        sarathi_sha="81c578b",
+        ncp_sha="6963c3a",
+    )
+    assert single_backend["passed"] is False
+    assert single_backend["missing_backends"] == ["pgvector_redis"]
+
+
+def test_nirnaya_p0_production_wiring_cli_build_engine_and_graph(tmp_path: Path):
+    import tomllib
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from src.cli import _bootstrap_ncp
+    from src.phases.build import BuildHandler, _ncp_build_context
+    from src.runtime.graph_executor import TaskGraphExecutor
+    from src.runtime.phase6_runtime import build_phase6_runtime
+
+    # 1. _bootstrap_ncp writes [experience].profile = "standard" for new repo ONLY.
+    new_repo = tmp_path / "new_repo"
+    new_repo.mkdir()
+    with patch("subprocess.run", side_effect=FileNotFoundError("no ncp")):
+        _bootstrap_ncp(new_repo, step_label="[1/1]")
+    new_cfg = tomllib.loads((new_repo / ".ncp" / "config.toml").read_text(encoding="utf-8"))
+    assert new_cfg["experience"]["profile"] == "standard"
+
+    existing_repo = tmp_path / "existing_repo"
+    (existing_repo / ".ncp").mkdir(parents=True)
+    (existing_repo / ".ncp" / "config.toml").write_text('[tools]\nprofile = "minimal"\n', encoding="utf-8")
+    with patch("subprocess.run", side_effect=FileNotFoundError("no ncp")):
+        _bootstrap_ncp(existing_repo, step_label="[1/1]")
+    ex_cfg = tomllib.loads((existing_repo / ".ncp" / "config.toml").read_text(encoding="utf-8"))
+    assert "experience" not in ex_cfg
+    assert ex_cfg["tools"]["profile"] == "minimal"
+
+    # 2. _ncp_build_context uses deliver_lifecycle_context without calling _call_get_context.
+    lc = LifecycleClient(
+        handler=lambda req: {
+            "version": "1.0",
+            "request_id": req["request_id"],
+            "status": "ok",
+            "result": {
+                "receipt_id": "rcpt_build",
+                "status": "ready",
+                "items": [{"item_id": "b1", "required": True, "estimated_tokens": 5, "entry": "BUILD_FACT"}],
+            },
+        }
+    )
+    adapter = NCPContextAdapter(mode="mcp")
+    adapter._call_get_context = lambda args: (_ for _ in ()).throw(AssertionError("duplicate lookup"))  # type: ignore[method-assign]
+    task = SimpleNamespace(
+        task_id="t_build",
+        description="build fact",
+        _lifecycle_client=lc,
+        _lifecycle_task_handle="th_build",
+        required_item_ids=("b1",),
+    )
+    ctx_out = _ncp_build_context(task, ncp_adapter=adapter)
+    assert ctx_out == "BUILD_FACT"
+    assert task._active_phase8_context["delivered_ids"] == ["b1"]
+
+    # BuildHandler pauses before dispatch when _active_phase8_context blocks.
+    from src.engine import Phase
+
+    class _FailDispatcher:
+        def dispatch(self, req: Any) -> Any:
+            raise AssertionError("dispatcher must not be called when blocked")
+
+    bh = BuildHandler(policy_pack=SimpleNamespace(workflow_patterns={}, task_tracking={}, escalation={}), dispatcher=_FailDispatcher())
+    blocked_task = SimpleNamespace(
+        task_id="t_blk",
+        description="blocked",
+        complexity=SimpleNamespace(value="low"),
+        phase_results=[SimpleNamespace(artifacts={"implementation_plan": {"steps": ["a"]}})],
+        task_graph_state={},
+        _active_phase8_context={"context_text": "", "blocks_dispatch": True, "reason_code": "mandatory_unavailable"},
+    )
+    res_blk = bh.execute(blocked_task, Phase.BUILD)
+    assert res_blk.outcome == "escalate"
+    assert res_blk.artifacts["pause_reason"] == "mandatory_unavailable"
+
+    # 3. TaskGraphExecutor._ncp_emit_finding_ref routes opaque ref only.
+    emitted: list[dict[str, Any]] = []
+    router = NCPWhisperRouter(mode="direct")
+    router._call_emit_whisper = lambda **kw: (emitted.append(kw) or "wh_ref")  # type: ignore[method-assign]
+    ge = TaskGraphExecutor(dispatcher=None, ncp_whisper_router=router)
+    wid = ge._ncp_emit_finding_ref(
+        target_node="n2",
+        finding_ref={"finding_id": "f1", "workspace_id": "w1", "project_id": "p1", "pipeline_id": "pl1", "task_id": "t1"},
+        pipeline_id="pl1",
+    )
+    assert wid == "wh_ref"
+    assert ("pl1", "n2") in ge._ncp_whisper_targets
+
+    # 4. build_phase6_runtime forwards Phase 8B hooks.
+    pack = SimpleNamespace(
+        protected_execution={"mode": "protected", "pipeline_id": "pipe_p8", "principal_token_env": ""},
+        path=str(tmp_path / "policy" / "pack.md"),
+    )
+    ptask = SimpleNamespace(task_id="t_p8", workspace_id="w1", project_id="p1", protected_state={})
+    verifier = lambda node: ("accepted", "ok")
+    conflicts = lambda: {"n1": False}
+    statuses = lambda: {"n1": "active"}
+    rt = build_phase6_runtime(
+        pack,
+        ptask,
+        state_dir=tmp_path / "p6_wired",
+        finding_verifier_fn=verifier,
+        finding_conflicts_fn=conflicts,
+        finding_status_fn=statuses,
+        shared_reuse_enabled=False,
+    )
+    assert rt is not None
+    assert rt._finding_verifier_fn is verifier
+    assert rt._finding_conflicts_fn is conflicts
+    assert rt._finding_status_fn is statuses
+    assert rt.shared_reuse_enabled is False
+    assert isinstance(rt._alert_deduplicator, CrossSurfaceAlertDeduplicator)
+

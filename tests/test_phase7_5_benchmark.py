@@ -33,6 +33,7 @@ from benchmarks.phase7_5.dispatch import (
 from benchmarks.phase7_5.environment import Environment
 from benchmarks.phase7_5.harness import Bench, Journal, spec_of
 from benchmarks.phase7_5.review import grade, prompt, read
+from benchmarks.phase7_5.verdict import bound
 from src.ncp_adapter.intelligence_v1 import EnvelopeScope, UsageBreakdown
 from src.runtime.context_eval import FrozenTaskSpec, PairedReplayRunner, ReplayRunResult
 
@@ -689,3 +690,25 @@ def test_spec_changes_with_the_inputs_and_the_protocol() -> None:
             SYNTHETIC[0], {**PROTOCOL_NOW, "retry_limit": 2}, "s"
         ).freeze_digest()
     )
+
+
+def test_bound_says_what_would_have_to_be_true_for_the_limit() -> None:
+    small = bound(4000, 400, 0.15, 30, 24)
+    assert small["saving_at_most_by_output_tokens"]["0"] == 0.1
+    assert small["limit_needs_output_tokens_below"] is None
+    # (4600 / 5000) / 0.85 = 1.08 times as many solved cases, so 2 more than 24.
+    assert small["more_cases_it_must_solve_than_24_of_30"]["1000"] == 2
+
+    large = bound(4000, 1200, 0.15, 30, 24)
+    assert large["limit_needs_output_tokens_below"] == 4000
+    assert large["saving_at_most_by_output_tokens"]["3000"] > 0.15
+    assert large["more_cases_it_must_solve_than_24_of_30"]["3000"] == 0
+
+
+def test_no_calibration_can_reach_the_limit_of_the_protocol() -> None:
+    """DECISION.md rests on this. If a new verdict.json fails here, the decision has to be made again."""
+    found = json.loads((PROTOCOL.parent / "results" / "verdict.json").read_text())
+    assert found["limit"] == json.loads(PROTOCOL.read_text())["limits"]["min_saving"]
+    for budgets in found["asked"].values():
+        for size in budgets.values():
+            assert size["all_that_ncp_drops"]["limit_needs_output_tokens_below"] is None

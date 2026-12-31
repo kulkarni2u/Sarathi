@@ -3,6 +3,7 @@
 A repeatable comparison of NCP's fixed context budget with the `candidate` budget that NCP learns from
 calibration, on 30 held-out reviews of small pull requests, with SQLite. **No paid call has been made.**
 Both protocols are proposals until their owner approves them.
+**`DECISION.md` proposes to close the phase without paid runs**, because none can reach the limits.
 
 | Protocol | Budget | Stages | Ceiling | Offline evidence |
 |---|---|---|---|---|
@@ -43,6 +44,7 @@ python -m benchmarks.phase7_5.cases check  --ncp $NCP              # rebuild all
 python -m benchmarks.phase7_5.cases verify --ncp $NCP              # run the tests behind every defect again
 python -m benchmarks.phase7_5 offline   --ncp $NCP --output DIR    # controls, readiness, tokens, price
 python -m benchmarks.phase7_5.findings  --ncp $NCP                 # the defects in issues/
+python -m benchmarks.phase7_5.verdict   --ncp $NCP                 # the numbers of DECISION.md
 
 python -m benchmarks.phase7_5 calibrate --ncp $NCP --state DIR --approval FILE    # paid
 python -m benchmarks.phase7_5 evaluate  --ncp $NCP --state DIR --approval FILE    # paid

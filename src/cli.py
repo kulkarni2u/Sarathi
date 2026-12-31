@@ -212,6 +212,18 @@ def _apply_ncp_config_overrides(config_path: Path) -> list[str]:
     return applied
 
 
+def _ncp_supports_experience_profile() -> bool:
+    """Return True when the installed NCP schema recognizes ``[experience].profile``."""
+    try:
+        from ncp.deprecations import unknown_config_keys
+    except Exception:
+        return False
+    try:
+        return not unknown_config_keys({"experience": {"profile": "standard"}})
+    except Exception:
+        return False
+
+
 def _bootstrap_ncp(init_target: Path, *, step_label: str) -> None:
     """Bootstrap .ncp/ so NCP's bounded-context handoff + whispers activate by default.
 
@@ -256,9 +268,11 @@ def _bootstrap_ncp(init_target: Path, *, step_label: str) -> None:
         if applied:
             print(f"  ✓ Wrote Sarathi NCP config overrides ({', '.join(applied)})")
         # Phase 8B: write explicit [experience].profile = "standard" ONLY on first
-        # setup of a brand-new repository; existing NCP configs keep their effective
-        # policy untouched (legacy if unset).
-        if not had_existing_ncp_config:
+        # setup of a brand-new repository and ONLY when the installed NCP schema
+        # recognizes [experience].profile (pre-8A NCP flags it as an unknown key
+        # in `ncp doctor`). Existing NCP configs keep their effective policy
+        # untouched (legacy if unset).
+        if not had_existing_ncp_config and _ncp_supports_experience_profile():
             try:
                 parsed_cfg = tomllib.loads(ncp_config_path.read_text(encoding="utf-8"))
             except (OSError, tomllib.TOMLDecodeError):

@@ -1245,10 +1245,24 @@ def test_nirnaya_p0_production_wiring_cli_build_engine_and_graph(tmp_path: Path)
     from src.runtime.graph_executor import TaskGraphExecutor
     from src.runtime.phase6_runtime import build_phase6_runtime
 
-    # 1. _bootstrap_ncp writes [experience].profile = "standard" for new repo ONLY.
+    # 1. _bootstrap_ncp writes [experience].profile = "standard" for new repo ONLY
+    #    when the installed NCP schema supports it (never on existing repos or pre-8A NCP).
+    unsupported_repo = tmp_path / "unsupported_repo"
+    unsupported_repo.mkdir()
+    with (
+        patch("subprocess.run", side_effect=FileNotFoundError("no ncp")),
+        patch("src.cli._ncp_supports_experience_profile", return_value=False),
+    ):
+        _bootstrap_ncp(unsupported_repo, step_label="[1/1]")
+    unsupported_cfg = tomllib.loads((unsupported_repo / ".ncp" / "config.toml").read_text(encoding="utf-8"))
+    assert "experience" not in unsupported_cfg
+
     new_repo = tmp_path / "new_repo"
     new_repo.mkdir()
-    with patch("subprocess.run", side_effect=FileNotFoundError("no ncp")):
+    with (
+        patch("subprocess.run", side_effect=FileNotFoundError("no ncp")),
+        patch("src.cli._ncp_supports_experience_profile", return_value=True),
+    ):
         _bootstrap_ncp(new_repo, step_label="[1/1]")
     new_cfg = tomllib.loads((new_repo / ".ncp" / "config.toml").read_text(encoding="utf-8"))
     assert new_cfg["experience"]["profile"] == "standard"
@@ -1256,7 +1270,10 @@ def test_nirnaya_p0_production_wiring_cli_build_engine_and_graph(tmp_path: Path)
     existing_repo = tmp_path / "existing_repo"
     (existing_repo / ".ncp").mkdir(parents=True)
     (existing_repo / ".ncp" / "config.toml").write_text('[tools]\nprofile = "minimal"\n', encoding="utf-8")
-    with patch("subprocess.run", side_effect=FileNotFoundError("no ncp")):
+    with (
+        patch("subprocess.run", side_effect=FileNotFoundError("no ncp")),
+        patch("src.cli._ncp_supports_experience_profile", return_value=True),
+    ):
         _bootstrap_ncp(existing_repo, step_label="[1/1]")
     ex_cfg = tomllib.loads((existing_repo / ".ncp" / "config.toml").read_text(encoding="utf-8"))
     assert "experience" not in ex_cfg

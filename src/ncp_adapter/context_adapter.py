@@ -19,6 +19,27 @@ from .intelligence_v1 import (
 )
 
 
+# NCP refuses a longer query. A goal says what it is about well before that.
+_MAX_QUERY_CHARS = 1000
+
+
+def search_query(*texts: Any) -> dict[str, str]:
+    """The ``query_text`` argument for ``get_context``: what the work is about, in words.
+
+    NCP searches for ``task`` and ``slot`` if there is no query. Those are names without spaces, such as a
+    node id, which hardly ever occur in a chunk. Empty when there is nothing to say, so that this stays so.
+    """
+    words = " ".join(dict.fromkeys(t for t in (" ".join(str(x or "").split()) for x in texts) if t))
+    if len(words) > _MAX_QUERY_CHARS:
+        words = words[: _MAX_QUERY_CHARS + 1].rsplit(" ", 1)[0][:_MAX_QUERY_CHARS]
+    return {"query_text": words} if words else {}
+
+
+def without_spaces(texts: Any) -> list[str]:
+    """Free text as NCP takes it in the lists of an agent's state, where whitespace is refused."""
+    return ["_".join(str(text).split()) for text in texts or () if str(text).strip()]
+
+
 class NCPContextAdapter(NCPTransportMixin):
     """Adapts Sarathi ContextCompiler calls to NCP ncp_get_context.
 
@@ -93,6 +114,7 @@ class NCPContextAdapter(NCPTransportMixin):
             "task": task_id,
             "slot": "TaskTracking",
             "intent": f"track_task:{task_id}",
+            **search_query(task_packet.get("goal") or subtask.get("title"), task.get("title")),
         }
         ctx = self._call_get_context(args)
         return self._map_to_context_pack(ctx, role, "TaskTracking", task_packet, token_budget)
@@ -109,16 +131,18 @@ class NCPContextAdapter(NCPTransportMixin):
         """Compile a graph-node ContextPack from NCP context."""
         role = node.get("role", "Pravaha")
         node_id = node.get("id", "")
-        task_packet = node.get("task_packet", {})
+        title = node.get("title")
+        task_packet = node.get("task_packet") or {}
 
         args = {
             "agent_id": f"s.{role.lower()}",
             "role": role,
-            "owns": task_packet.get("review_criteria", []),
+            "owns": without_spaces(task_packet.get("review_criteria")),
             "must_not": [],
             "task": node_id,
             "slot": phase,
             "intent": f"execute_node:{node_id}",
+            **search_query(task_packet.get("goal") or (title if title != node_id else "")),
         }
         if token_budget is not None:
             args["token_budget"] = token_budget

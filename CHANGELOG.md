@@ -52,6 +52,12 @@ All notable changes to Sarathi are documented here.
 
 ### Fixed
 
+- NCP context is asked for in words: the goal or title of the work goes along as
+  `query_text` (over MCP this needs an NCP that knows the argument; an older one
+  ignores it). Before, NCP searched for task and node ids, which match nothing,
+  and filled the context by trust and age. The Build phase, and graph nodes with
+  spaces in their review criteria, got no NCP context at all, because NCP
+  refuses whitespace in names. Build prompts now include that context.
 - Usage records of Claude count cached input, hold one call only when a session
   is resumed, include subagents, and are `reported` instead of an estimate, so
   a live run can have a measured `outcome.v1`. The cost of resumed calls is no

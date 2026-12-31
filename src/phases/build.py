@@ -15,6 +15,7 @@ try:
         next_retryable_failed_node,
         require_human_for_graph_node,
     )
+    from src.ncp_adapter.context_adapter import search_query
     from src.runtime import EscalationBundleBuilder, GraphExecutionPolicy, TaskGraphExecutor
     from src.runtime.workflow_patterns import WorkflowPatternsPolicy
 except ImportError:
@@ -24,6 +25,7 @@ except ImportError:
         next_retryable_failed_node,
         require_human_for_graph_node,
     )
+    from ncp_adapter.context_adapter import search_query
     from runtime import EscalationBundleBuilder, GraphExecutionPolicy, TaskGraphExecutor
     from runtime.workflow_patterns import WorkflowPatternsPolicy
 
@@ -51,9 +53,11 @@ def _ncp_build_context(
         "role": "builder",
         "owns": [task.task_id],
         "must_not": [],
-        "task": task.description,
+        # NCP refuses whitespace here, so the description is the query and not the task.
+        "task": task.task_id,
         "slot": "Build",
         "intent": f"build:{task.task_id}",
+        **search_query(task.description),
     }
     pipeline_id = getattr(task, "pipeline_id", None)
     if pipeline_id:

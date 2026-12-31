@@ -3,7 +3,8 @@
 A repeatable comparison of NCP's fixed context budget with the `candidate` budget that NCP learns from
 calibration, on 30 held-out reviews of small pull requests, with SQLite. **No paid call has been made.**
 Both protocols are proposals until their owner approves them.
-**`DECISION.md` proposes to close the phase without paid runs**, because none can reach the limits.
+**`DECISION.md` defers the paid runs for this workload**: savings from context alone are projected to stay below the
+limit, if answers are equally long and equally many cases are solved.
 
 | Protocol | Budget | Stages | Ceiling | Offline evidence |
 |---|---|---|---|---|
@@ -13,7 +14,8 @@ Both protocols are proposals until their owner approves them.
 The experiment differs from the baseline in its budget and nothing else, names the baseline by its digest, and
 has limits of its own that no approval can go past. Its state folder cannot be used with the other protocol.
 
-**Read this first: neither budget can reach the proposed saving of 15 %.** NCP 1.9.7 never cuts the room for
+**Read this first: with equally long answers and equally many solved cases, neither budget is projected to reach the
+proposed saving of 15 %.** NCP 1.9.7 never cuts the room for
 optional context below about half, whatever the calibration finds. On the held-out cases, a candidate that needs
 nothing optional at all comes to this many tokens per review:
 
@@ -24,7 +26,8 @@ nothing optional at all comes to this many tokens per review:
 | 6,000 | 10,024 | 10,815 | 10,714 | saves 0.9 % | costs 6.9 % more |
 
 A candidate of 840 tokens saves at most 4 to 8 % against the fixed 840. Input is estimated at three characters
-to a token; the contexts are the ones NCP serves. Only more solved cases could make up the rest.
+to a token; the contexts are the ones NCP serves. Only shorter answers, fewer
+retries or more solved cases could make up the rest, and none of these was measured.
 
 Nothing here is imported by Sarathi, and no NCP that somebody uses is ever opened. The one change to `src/` is
 opt-in and in an evaluation-only module: `PairedReplayRunner(distinct_run_ids=True)`, and provider and model
@@ -96,7 +99,7 @@ budget leaves out. NCP serves the candidate's contexts for this in a copy, for n
 
 ## What this found
 
-- **NCP's candidate cannot save 15 % here, at any budget that was tried** (840, 1,200, 2,000 and 4,000 tokens).
+- **From context alone, NCP's candidate is not projected to save 15 % here, at any budget that was tried** (840, 1,200, 2,000 and 4,000 tokens).
   See the table above. An earlier version of this page gave 9 to 27 % as the most that could be saved. That was
   the share of all optional context, and no candidate drops all of it.
 - **Sarathi's own usage record could not serve as a measurement for Claude.** See

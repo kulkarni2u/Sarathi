@@ -93,6 +93,8 @@ class TaskBudget:
     def add_usage(self, usage: dict[str, Any] | None) -> None:
         """Accumulate ``total_tokens`` from a usage artifact dict, less what was read from the cache.
 
+        Cache counts that cannot be right give no discount.
+
         Defensive: anything that isn't a dict with a usable
         ``total_tokens`` value is silently ignored.
         """
@@ -100,7 +102,10 @@ class TaskBudget:
             return
         try:
             tokens = budget_tokens(
-                int(usage.get("total_tokens", 0) or 0), int(usage.get("cache_read_tokens", 0) or 0)
+                input_tokens=int(usage.get("input_tokens", 0) or 0),
+                total_tokens=int(usage.get("total_tokens", 0) or 0),
+                cache_read=usage.get("cache_read_tokens"),
+                cache_write=usage.get("cache_write_tokens"),
             )
         except (TypeError, ValueError):
             return

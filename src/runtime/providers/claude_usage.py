@@ -6,8 +6,11 @@ The envelope counts twice, and neither count alone is the usage of a call that r
 - ``modelUsage`` and ``total_cost_usd`` have the subagents, but cover the session from its start.
 
 So a resumed call is the difference to the total the session had before it. That total is known if this
-process made the earlier call. If not, ``usage`` is the best there is: it is marked ``mixed``, because it may
-be too low, and the cost of the call is unknown.
+process made the earlier call. If it is not, or if the envelope has no ``modelUsage``, ``usage`` is the best
+there is. It is marked ``mixed``, because what subagents used may be missing.
+
+The cost is a matter of its own. It is known if ``total_cost_usd`` is there and, for a resumed call, the total
+before it; that the tokens are complete does not follow from it, nor the other way round.
 """
 
 from __future__ import annotations
@@ -75,9 +78,10 @@ def _call(raw: Any, now: SessionTotal, *, resumed: bool, before: SessionTotal | 
     own = _own(usage)
     if own is None or now.tokens is None:
         # Nothing to compare with, as from an older CLI.
-        if not resumed:
-            return CallUsage(usage, now.cost_usd)
-        return CallUsage(usage, _cost_since(now, before))
+        return CallUsage(
+            None if usage is None else {**usage, "usage_source": "mixed"},
+            _cost_since(now, before) if resumed else now.cost_usd,
+        )
     known = before is not None and before.tokens is not None
     if resumed and before is not None and before.tokens is not None:
         since = {key: now.tokens[key] - before.tokens[key] for key in own}

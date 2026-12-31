@@ -31,6 +31,11 @@ from .intelligence_v1 import (
     redact_trace,
 )
 
+try:
+    from ..runtime.contracts import checked_cache_counts
+except ImportError:
+    from runtime.contracts import checked_cache_counts
+
 __all__ = [
     "AttemptOutcomeLedger",
     "NCPOutcomeLedger",
@@ -532,21 +537,32 @@ def derive_usage_breakdown(
             return
         if inp < 0 or out < 0 or tot < 0:
             return
-        estimated_flag = bool(usage.get("estimated", False)) or str(
-            usage.get("usage_source") or ""
-        ).lower() in ("estimated", "heuristic")
+        cache_read, cache_write, consistent = checked_cache_counts(
+            input_tokens=inp,
+            total_tokens=tot,
+            cache_read=usage.get("cache_read_tokens"),
+            cache_write=usage.get("cache_write_tokens"),
+        )
+        estimated_flag = (
+            bool(usage.get("estimated", False))
+            or not consistent
+            or str(usage.get("usage_source") or "").lower() in ("estimated", "heuristic", "mixed")
+        )
         if estimated_flag:
             has_estimated = True
             if estimate_method is None:
-                estimate_method = str(usage.get("estimate_method") or usage.get("usage_source") or "estimated")
+                estimate_method = (
+                    str(usage.get("estimate_method") or usage.get("usage_source") or "estimated")
+                    if consistent
+                    else "inconsistent_cache_counts"
+                )
         else:
             has_measured = True
         input_total += inp
         output_total += out
         total += tot
-        for name in ("cache_read_tokens", "cache_write_tokens"):
-            cached = usage.get(name)
-            if type(cached) is int and cached >= 0:
+        for name, cached in (("cache_read_tokens", cache_read), ("cache_write_tokens", cache_write)):
+            if cached is not None:
                 cache_totals[name] = cache_totals.get(name, 0) + cached
         if phase_label in planning_phases:
             planning_total += tot

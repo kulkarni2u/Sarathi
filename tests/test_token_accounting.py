@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-from src.ncp_adapter.outcome import derive_usage_breakdown
+from src.ncp_adapter.intelligence_v1 import EnvelopeScope
+from src.ncp_adapter.outcome import NCPOutcomeLedger, NCPOutcomeReporter, derive_usage_breakdown
 from src.runtime import DispatchRequest
 from src.runtime.budget import TaskBudget
 from src.runtime.contracts import UsageRecord, build_usage_record
@@ -78,6 +79,67 @@ def test_budgets_count_all_but_cache_reads() -> None:
     # Records stored before the field was there count as they did.
     budget.add_usage({"total_tokens": 100})
     assert budget.consumed_tokens == 3_612
+
+
+def _normalized(read: Any, write: Any = None) -> dict[str, Any]:
+    usage = {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60, "usage_source": "reported", "estimated": False}
+    return {**usage, "cache_read_tokens": read, "cache_write_tokens": write}
+
+
+VALID = [(None, None, 60), (0, 0, 60), (40, None, 20), (40, 10, 20), (50, None, 10), (None, 50, 60)]
+INVALID = [(70, None), (40, 11), (None, 51), (-1, None), (40, -1), ("many", None), (1.5, None), (True, None)]
+
+
+@pytest.mark.parametrize(("read", "write", "charged"), VALID)
+def test_cache_reads_that_fit_are_not_charged(read: Any, write: Any, charged: int) -> None:
+    record = _record(_normalized(read, write), budget_limit=100)
+    assert (record.budget_tokens, record.budget_remaining) == (charged, 100 - charged)
+    assert (record.cache_inconsistent, record.usage_source, record.estimated) == (False, "reported", False)
+    assert UsageRecord.from_mapping(record.to_artifact()) == record
+    budget = TaskBudget(max_total_tokens=100, enabled=True)
+    budget.add_usage(_normalized(read, write))
+    assert budget.consumed_tokens == charged
+
+
+@pytest.mark.parametrize(("read", "write"), INVALID)
+def test_impossible_cache_counts_give_no_discount_and_are_flagged(read: Any, write: Any) -> None:
+    usage = _normalized(read, write)
+    # As an older version stored it: with the discount in what is left of the budget.
+    stored = {
+        **usage, "provider_id": "p", "provider_family": "p", "dispatch_id": "t",
+        "budget_limit": 60, "budget_remaining": 60, "budget_state": "ok",
+    }
+    restored = UsageRecord.from_mapping(stored)
+    assert restored is not None
+    for record in (_record(usage, budget_limit=60), _record(stored), restored):
+        assert (record.total_tokens, record.budget_tokens) == (60, 60)
+        assert (record.budget_remaining, record.budget_state) == (0, "exhausted")
+        assert (record.cache_inconsistent, record.usage_source, record.estimated) == (True, "mixed", True)
+        assert (record.cache_read_tokens, record.cache_write_tokens) == (None, None)
+        again = UsageRecord.from_mapping(record.to_artifact())
+        assert again == record and again.cache_inconsistent
+    budget = TaskBudget(max_total_tokens=100, enabled=True)
+    budget.add_usage(usage)
+    assert budget.consumed_tokens == 60
+
+
+def test_no_discount_larger_than_the_total_or_without_the_input() -> None:
+    budget = TaskBudget(max_total_tokens=1_000, enabled=True)
+    budget.add_usage({"input_tokens": 100, "total_tokens": 50, "cache_read_tokens": 80})
+    assert budget.consumed_tokens == 50
+    budget.add_usage({"total_tokens": 50, "cache_read_tokens": 30})
+    assert budget.consumed_tokens == 100
+
+
+def test_cache_tokens_of_claude_are_beside_its_input() -> None:
+    raw = {"input_tokens": 50, "output_tokens": 10, "cache_read_input_tokens": 70, "cache_creation_input_tokens": 5}
+    record = _record(raw)
+    assert (record.input_tokens, record.total_tokens, record.budget_tokens) == (125, 135, 65)
+    assert (record.cache_read_tokens, record.cache_write_tokens) == (70, 5)
+    assert (record.cache_inconsistent, record.usage_source) == (False, "reported")
+    wrong = _record({**raw, "cache_read_input_tokens": -70})
+    assert (wrong.total_tokens, wrong.budget_tokens) == (65, 65)
+    assert wrong.cache_inconsistent and wrong.usage_source == "mixed"
 
 
 def test_cached_input_has_its_own_price_or_that_of_input() -> None:
@@ -157,11 +219,55 @@ def test_a_cli_that_counts_each_call_from_zero(claude: Any) -> None:
     assert response.artifacts["total_cost_usd"] == 0.06
 
 
-def test_a_cli_that_reports_no_models(claude: Any) -> None:
-    claude(_envelope(100, None, 0.10))
-    response = claude(_envelope(70, None, 0.16), resume="s")
-    assert (response.usage.input_tokens, response.usage.usage_source) == (70, "reported")
-    assert response.artifacts["total_cost_usd"] == pytest.approx(0.06)
+def test_a_cli_that_reports_no_models_has_a_known_cost_and_incomplete_tokens(claude: Any) -> None:
+    first = claude(_envelope(100, None, 0.10))
+    second = claude(_envelope(70, None, 0.16), resume="s")
+    assert [r.usage.input_tokens for r in (first, second)] == [100, 70]
+    # What subagents used is not in there.
+    assert [(r.usage.usage_source, r.usage.estimated) for r in (first, second)] == [("mixed", True)] * 2
+    assert [r.artifacts["total_cost_usd"] for r in (first, second)] == pytest.approx([0.10, 0.06])
+
+
+def _written_outcome(response: Any) -> dict[str, Any]:
+    """The usage in the ``outcome.v1`` record that Phase 7 sends to NCP for a phase with this response."""
+    phase = SimpleNamespace(phase="Build", artifacts={"dispatch_usage": response.usage.to_artifact()})
+    sent: list[dict[str, Any]] = []
+
+    def report(payload: dict[str, Any]) -> dict[str, Any]:
+        sent.append(payload["record"])
+        return {"status": "accepted"}
+
+    summary = NCPOutcomeReporter(mode="direct", ledger=NCPOutcomeLedger()).emit_attempt_outcome(
+        record_id="out_1",
+        scope=EnvelopeScope(workspace_id="w", project_id="p", pipeline_id="pl", task_id="t", run_id="r"),
+        retrieval_ids=["rtr_1"], task_class="c", variant="fixed", attempt_id="a1", result="success",
+        used_ids=None, verified_ids=None, retries=0, corrections=0, elapsed_ms=1.0,
+        usage=derive_usage_breakdown([phase]), report_fn=report,
+    )
+    assert summary["delivered"]
+    return dict(sent[0]["payload"]["usage"])
+
+
+def test_a_resumed_call_without_any_total_is_no_measured_outcome(claude: Any) -> None:
+    """A fresh process, no earlier total and no modelUsage: 50 in and 10 out are known, subagents are not."""
+    envelope = {
+        "type": "result", "result": "done", "session_id": "s", "total_cost_usd": 0.2,
+        "usage": {"input_tokens": 50, "output_tokens": 10},
+    }
+    response = claude(envelope, resume="s")
+    assert (response.usage.input_tokens, response.usage.output_tokens) == (50, 10)
+    assert (response.usage.usage_source, response.usage.estimated) == ("mixed", True)
+    assert response.usage.cost_usd is None and "total_cost_usd" not in response.artifacts
+    assert response.artifacts["claude_session_cost_usd"] == 0.2
+    assert _written_outcome(response) == {
+        "mode": "estimated", "input_tokens": 50, "output_tokens": 10, "estimate_method": "mixed",
+    }
+
+
+def test_a_resumed_call_with_both_totals_is_a_measured_outcome(claude: Any) -> None:
+    claude(_envelope(100, {"main": 100, "sub": 40}, 0.10))
+    written = _written_outcome(claude(_envelope(70, {"main": 170, "sub": 60}, 0.16), resume="s"))
+    assert (written["mode"], written["input_tokens"], written["output_tokens"]) == ("measured", 90, 90)
 
 
 def test_calls_side_by_side_resume_from_the_same_total() -> None:
@@ -201,3 +307,11 @@ def test_claude_phases_make_a_measured_outcome() -> None:
 
 def test_one_estimated_phase_keeps_the_outcome_an_estimate() -> None:
     assert derive_usage_breakdown([_phase(_record(CACHED)), _phase(_record(None))]).mode == "estimated"
+
+
+@pytest.mark.parametrize("usage", [_normalized(70), {**_normalized(None), "usage_source": "mixed"}])
+def test_a_doubtful_stored_record_is_no_measured_outcome(usage: dict[str, Any]) -> None:
+    phase = SimpleNamespace(phase="Build", artifacts={"dispatch_usage": usage})
+    breakdown = derive_usage_breakdown([_phase(_record(CACHED)), phase])
+    assert (breakdown.mode, breakdown.input_tokens) == ("estimated", 18_062)
+    assert (breakdown.cache_read_tokens, breakdown.cache_write_tokens) == (15_000, 3_000)

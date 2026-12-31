@@ -705,7 +705,7 @@ def test_bound_says_what_would_have_to_be_true_for_the_limit() -> None:
     assert large["more_cases_it_must_solve_than_24_of_30"]["3000"] == 0
 
 
-def test_no_calibration_can_reach_the_limit_of_the_protocol() -> None:
+def test_projected_saving_stays_below_the_limit_of_the_protocol() -> None:
     """DECISION.md rests on this. If a new verdict.json fails here, the decision has to be made again."""
     found = json.loads((PROTOCOL.parent / "results" / "verdict.json").read_text())
     assert found["limit"] == json.loads(PROTOCOL.read_text())["limits"]["min_saving"]

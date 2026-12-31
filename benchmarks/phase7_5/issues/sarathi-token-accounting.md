@@ -40,6 +40,11 @@ against a local stand-in for the API, without any model.
 - `src/runtime/providers/claude_usage.py` takes tokens and cost of a resumed call as the difference to the total
   that the session had before it. So subagents count, and nothing counts twice. If another process made the
   earlier call, the total is not known: the record is `mixed`, not measured, and has no reported cost.
+- **An envelope without `modelUsage` is `mixed` too**, for a new session as well: `usage` leaves subagents out, so
+  the count may be too low. The cost is judged on its own and can be known all the same.
+- Cache counts that cannot be right (negative, no number, or more than the input) give no discount: the budget is
+  charged the full total, and the record is flagged `cache_inconsistent` and is `mixed`. The same goes for stored
+  records, `TaskBudget.add_usage` and `outcome.v1`.
 - The provider's own count goes before one that the model wrote into its answer.
 - A price table may have `cache_read_per_mtok` and `cache_write_per_mtok`.
 

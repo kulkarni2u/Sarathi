@@ -1,10 +1,10 @@
-"""Can any calibration change the answer of the pilot? Calls no model and changes nothing.
+"""What a smaller context alone can save on the frozen cases. Calls no model and changes nothing.
 
 python -m benchmarks.phase7_5.verdict --ncp PATH
 
 For each fixed budget: the saving if the candidate dropped everything optional, which no policy can beat, and if
-it dropped all that NCP lets it drop. Both arms are taken to write equally long answers and to solve equally many
-cases. The input leaves out what the provider's own program adds, which would only make the shares smaller.
+it dropped all that NCP lets it drop. It is a projection: both arms are taken to write equally long answers, to need
+equally many retries and to solve equally many cases, and none of that was measured. The input leaves out what the provider's own program adds, which would only make the shares smaller.
 """
 
 from __future__ import annotations

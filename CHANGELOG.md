@@ -60,9 +60,13 @@ All notable changes to Sarathi are documented here.
   refuses whitespace in names. Build prompts now include that context.
 - Usage records of Claude count cached input, hold one call only when a session
   is resumed, include subagents, and are `reported` instead of an estimate, so
-  a live run can have a measured `outcome.v1`. The cost of resumed calls is no
+  a live run can have a measured `outcome.v1`. A call whose subagents are not
+  known (no `modelUsage`, or a session from another process) is `mixed` and never
+  measured, also if its cost is known. The cost of resumed calls is no
   longer counted again with every phase. New: `cache_read_tokens` and
-  `cache_write_tokens` on usage records, and prices for them. **Upgrade note:**
+  `cache_write_tokens` on usage records, and prices for them. Cache counts that
+  cannot be right give no discount on a budget and are flagged
+  (`cache_inconsistent`). **Upgrade note:**
   `budget.max_total_tokens` now counts real tokens, less cache reads, and may
   pause a task earlier than the old guess did; `token_cost` of Claude tasks
   rises, which the learn-evolve loop reports as a change until its window of

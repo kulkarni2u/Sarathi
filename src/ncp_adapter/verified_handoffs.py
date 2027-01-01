@@ -2050,7 +2050,17 @@ class RepositoryEvidence:
         head = self.revision()
         if not head:
             return {}
-        return {src.source_id: head for src in finding.sources if src.kind == "file"}
+        # A commit that leaves the file as it was does not make the evidence older.
+        return {src.source_id: src.revision if self._same_file(src.ref, src.revision, head) else head
+                for src in finding.sources if src.kind == "file"}
+
+    def _same_file(self, ref: str | None, before: str | None, after: str) -> bool:
+        if not ref or not before or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", before):
+            return False
+        try:
+            return self._git("rev-parse", f"{before}:{ref}") == self._git("rev-parse", f"{after}:{ref}")
+        except (OSError, subprocess.SubprocessError):
+            return False
 
     def check(self, finding: FindingV1) -> LocalCheckResult:
         unknown = LocalCheckResult("unresolved", (), "unsupported_local_evidence")
@@ -2080,7 +2090,9 @@ class RepositoryEvidence:
                         or not path.is_file() or path.stat().st_size > 262144):
                     return unknown
                 data = path.read_bytes()
-                if src.revision != self.revision() or self._git("cat-file", "blob", f"{src.revision}:{ref}") != data:
+                head = self.revision()
+                if (not head or not self._same_file(ref, src.revision, head)
+                        or self._git("cat-file", "blob", f"{src.revision}:{ref}") != data):
                     return unknown
                 doc = tomllib.loads(data.decode("utf-8"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):

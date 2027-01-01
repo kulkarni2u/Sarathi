@@ -1774,6 +1774,15 @@ class Engine:
                 )
                 new_accepted.discard(raw_fid)
                 continue
+            # A rejection disputes the finding for every agent. Only send one that
+            # read the evidence and contradicts the claim: that this checkout has
+            # another version, or that this run may not verify, says nothing about it.
+            if ver.decision == "rejected" and (
+                not ver.evidence_refs or ver.reason == "source_revision_mismatch"
+            ):
+                statuses[raw_fid] = ver.reason
+                new_accepted.discard(raw_fid)
+                continue
 
             # Submit strict verification.v1 to NCP (never fake acceptance).
             verify_resp = lc.verify_finding(

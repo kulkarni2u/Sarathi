@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -52,6 +53,7 @@ from src.ncp_adapter.intelligence_v1 import (
 )
 from src.ncp_adapter.verified_handoffs import (
     LocalCheckResult,
+    RepositoryEvidence,
     VerifiedFindingCache,
     require_usable_finding,
     verify_finding_locally,
@@ -461,8 +463,12 @@ def _pgvector_available() -> bool:
     )
 
 
-@pytest.mark.parametrize("backend", ["sqlite", "pgvector_redis"])
-def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: str, monkeypatch, record_property):
+@contextmanager
+def _real_ncp_repository(tmp_path: Path, backend: str, *, partitions: int = 250):
+    """A bound repository with real NCP, in which harness A has recorded that there are 250 partitions.
+
+    Yields ``(repo_root, rev, pack_dir, svc, finding_id)``.
+    """
     if not _ncp_has_findings_lifecycle():
         pytest.skip("Installed NCP does not yet include Phase 8A ResolveFinding/VerifyFinding")
     if backend == "pgvector_redis" and not _pgvector_available():
@@ -470,13 +476,12 @@ def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: st
 
     from ncp.config import load_config
     from ncp.lifecycle import LifecycleService
-    from ncp.lifecycle.review import Review
     from ncp.lifecycle.setup import set_up
     from ncp.principals import hash_token
     from ncp.stores.factory import create_store
 
     repo_root = tmp_path / f"repo_{backend}"
-    rev = _init_git_repo(repo_root, {"config/topics.toml": "events_partitions = 250\n"})
+    rev = _init_git_repo(repo_root, {"config/topics.toml": f"events_partitions = {partitions}\n"})
     pack_dir = _write_minimal_policy_pack(repo_root)
 
     extra_store = ""
@@ -554,6 +559,28 @@ def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: st
         )
         assert saved_a["status"] == "ok", saved_a
         finding_id = saved_a["result"]["findings"][0]["item_id"]
+
+        yield repo_root, rev, pack_dir, svc, finding_id
+    finally:
+        if pg_schema and pg_dsn and redis_url:
+            import psycopg
+            import redis
+
+            rclient = redis.Redis.from_url(redis_url)
+            try:
+                with psycopg.connect(pg_dsn, autocommit=True) as conn:
+                    conn.execute(f"DROP SCHEMA IF EXISTS {pg_schema} CASCADE")
+                for key in rclient.scan_iter(f"*{pg_schema}*"):
+                    rclient.delete(key)
+            finally:
+                rclient.close()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "pgvector_redis"])
+def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: str, monkeypatch, record_property):
+    with _real_ncp_repository(tmp_path, backend) as (repo_root, rev, pack_dir, svc, finding_id):
+        from ncp.lifecycle import LifecycleService
+        from ncp.lifecycle.review import Review
 
         # Record all lifecycle events sent by Engine.run_task as harness-b.
         trace: list[dict[str, Any]] = []
@@ -656,19 +683,69 @@ def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: st
                 "events": [e["event"] for e in trace], "reason": denied[0]["error"]["code"],
                 "paused": True, "blocked": 1, "dispatches": len(provider.calls), "dependent_writes": 0,
             }))
-    finally:
-        if pg_schema and pg_dsn and redis_url:
-            import psycopg
-            import redis
 
-            rclient = redis.Redis.from_url(redis_url)
-            try:
-                with psycopg.connect(pg_dsn, autocommit=True) as conn:
-                    conn.execute(f"DROP SCHEMA IF EXISTS {pg_schema} CASCADE")
-                for key in rclient.scan_iter(f"*{pg_schema}*"):
-                    rclient.delete(key)
-            finally:
-                rclient.close()
+
+@pytest.mark.parametrize("backend", ["sqlite", "pgvector_redis"])
+@pytest.mark.parametrize("case, sent_decisions, status, for_others", [
+    ("unrelated_commit", ["accepted"], "usable", "current"),
+    ("source_changed", [], None, "current"),
+    ("commit_not_here", [], "source_revision_mismatch", "current"),
+    ("claim_is_wrong", ["rejected"], "verified_rejected", "unresolved"),
+], ids=["unrelated_commit", "source_changed", "commit_not_here", "claim_is_wrong"])
+def test_only_contradicting_evidence_rejects_a_finding_for_everybody(
+    tmp_path: Path, backend: str, case: str, sent_decisions: list[str], status: str | None, for_others: str, monkeypatch
+):
+    """A rejection disputes a finding for every agent, so a new commit alone must not cause one."""
+    partitions = 500 if case == "claim_is_wrong" else 250
+    with _real_ncp_repository(tmp_path, backend, partitions=partitions) as (repo_root, rev, pack_dir, svc, finding_id):
+        from ncp.lifecycle import LifecycleService
+
+        changed = "config/topics.toml" if case == "source_changed" else "NOTES.md"
+        (repo_root / changed).write_text("events_partitions = 300\n", encoding="utf-8")
+        for args in (["add", changed], ["commit", "-q", "-m", "later"]):
+            subprocess.run(["git", *args], cwd=repo_root, check=True)
+        if case == "commit_not_here":  # as in a shallow clone
+            monkeypatch.setattr(RepositoryEvidence, "_same_file", lambda *_: False)
+
+        sent: list[dict[str, Any]] = []
+        original_handle = LifecycleService.handle
+
+        def observed_handle(service, req, **kwargs):
+            if req["event"] == "verify_finding":
+                sent.append(req["payload"]["record"]["payload"])
+            return original_handle(service, req, **kwargs)
+
+        monkeypatch.setattr(LifecycleService, "handle", observed_handle)
+        monkeypatch.chdir(repo_root)
+        monkeypatch.delenv("SARATHI_WORKDIR", raising=False)
+        engine = Engine(policy_pack_path=str(pack_dir), dispatcher=_FakeZeroToolDispatcher())
+        finished = engine.run_task(TaskContext(
+            task_id="PAY-204",
+            description="Add a consumer for events topic config/topics.toml",
+            complexity=Complexity.LOW,
+            task_class=TaskClass.ANALYSIS,
+        ))
+        assert finished.stop_reason is None
+        assert [record["decision"] for record in sent] == sent_decisions
+        assert finished.phase8_state["finding_statuses"].get(finding_id) == status
+        assert finished.phase8_state["accepted_finding_ids"] == ([finding_id] if status == "usable" else [])
+
+        def ask(event: str, payload: dict[str, Any]) -> dict[str, Any]:
+            resp = original_handle(svc, {
+                "version": "1.0", "event": event, "request_id": f"c-{event}", "payload": payload,
+            }, principal="harness-a")
+            assert resp["status"] == "ok", resp
+            return resp["result"]
+
+        # What another agent sees, which still works at the commit of the finding.
+        told = ask("on_task_start", {
+            "repository_id": "payments", "revision": rev, "task_id": "PAY-900", "run_id": "run-c",
+            "host": {"name": "harness-a", "capabilities": {"modify_input": True, "report_delivery": True}},
+        })
+        seen = ask("resolve_finding", {
+            "task_handle": told["task_handle"], "finding_id": finding_id, "workspace_id": "w1", "project_id": "demo",
+        })
+        assert seen["finding"]["payload"]["status"] == for_others
 
 
 def test_configured_workspace_missing_ledger_preserves_dependency(tmp_path, monkeypatch):

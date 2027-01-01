@@ -17,12 +17,15 @@ Implements Sarathi's Phase 8B slice aligned with `Phase_8_Shared_Architecture_v2
    - `preview_experience_migration()` previews legacy upgrades without modifying files or permissions.
 3. **Lifecycle delivery (`src/ncp_adapter/verified_handoffs.py`, `src/ncp_adapter/context_adapter.py`):**
    - `LifecycleClient` speaks NCP's Phase 7.6 v1 envelope (`1.0`) over an in-process callable or stdio subprocess.
-   - Registers once per `(host_name, repository_id, task_id)`, avoids duplicate assembly when NCP already owns the call, bounds context to the 840-token baseline unless configured otherwise, captures `delivered_ids` strictly post-truncation, never infers `used_ids`/`verified_ids` from delivery, falls back for optional reuse on `degraded`/`--no-ncp`/`legacy`, and blocks dispatch when required evidence is missing, over budget, inaccessible, or uncertain.
+   - Reuses a registration only while it is open and for the same host, repository, task, run, workspace and revision, avoids duplicate assembly when NCP already owns the call, bounds context to the 840-token baseline unless configured otherwise, captures `delivered_ids` strictly post-truncation, never infers `used_ids`/`verified_ids` from delivery, falls back for optional reuse on `degraded`/`--no-ncp`/`legacy`, and blocks dispatch when required evidence is missing, over budget, inaccessible, or uncertain.
 4. **Routing, local verification, conflicts, and resume (`src/ncp_adapter/whisper_router.py`, `src/runtime/resume_planner.py`, `src/runtime/phase6_runtime.py`):**
    - `NCPWhisperRouter.emit_finding_ref()` / `parse_finding_ref()` enforce opaque `finding_id` and minimal scope only (refusing transcripts, bodies, credentials, claims, or source metadata).
    - `VerifiedFindingCache` rechecks authorization, workspace/project scope, revocation, and expiry on every warm-cache hit with zero private metadata in denied responses.
    - `resolve_finding_conflict()` deduplicates same-source reports and requires proven authority, scope, **and** later effective time for supersession (otherwise preserves both findings and pauses high-impact decisions for human review).
    - `verify_finding_locally()` performs local checks with zero provider calls by default and returns `decision="unresolved"` when `additional_spend_required=True`.
+   - `RepositoryEvidence` checks integer facts against a clean, tracked TOML file. Evidence is the same while the file is the same, whatever was committed elsewhere.
+   - A rejection disputes a finding for every agent in NCP, so the engine sends one only if a local check read the evidence and it contradicts the claim. Another version of the file, a commit that is not in this clone, or a run that may not verify stays a local result.
+   - A finding that a task depends on and that is no longer usable stays blocked across restarts, and the task pauses before its next phase.
    - `CrossSurfaceAlertDeduplicator` persists SHA-256 alert keys atomically across CLI, web, and simulated Slack across retry and restart.
    - `Phase6Runtime` enforces recipient verification, conflict pauses, and `suspend_shared_reuse()` rollback while retaining every existing `protected_execution.py`, live input coverage, fresh `contract_set_id`, approval, and claim check.
 5. **Phase 8.5 metrics & rollback (`src/ncp_adapter/verified_handoffs.py`):**
@@ -30,5 +33,6 @@ Implements Sarathi's Phase 8B slice aligned with `Phase_8_Shared_Architecture_v2
 
 ## Post-8A Merge Checklist
 - [x] Pin both the package and fixtures to the merged NCP #100 commit.
-- [ ] Verify published `tests/fixtures/intelligence_v1/manifest.json` includes `finding.v1`, `verification.v1`, `F04`, and `F05`, and run them against SQLite and synchronous pgvector with Redis.
-- [ ] Rebase onto updated `main`, confirm CI passes with zero skips, then promote PR from draft and merge only after 8A is merged.
+- [x] Check that the published `tests/fixtures/intelligence_v1/manifest.json` has `finding.v1`, `verification.v1`, `F04` and `F05`, check the published F04 and F05 answers, and run the engine with the merged NCP on SQLite and on synchronous pgvector with Redis.
+- [x] Merge NCP #100 (8A) first.
+- [ ] Confirm that CI passes and that none of the tests it requires by name is skipped, then promote the PR from draft.

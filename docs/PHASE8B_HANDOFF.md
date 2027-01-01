@@ -4,7 +4,7 @@
 Implements Sarathi's Phase 8B slice aligned with `Phase_8_Shared_Architecture_v2.pdf` and `Phase_8B_Antigravity_Sarathi_v2.pdf`, keeping **Phase 9 (`proposal`, `decision`, `F06`) out of scope**.
 
 - **Base commit (Sarathi):** `81c578b3119fbed20b836fff8e022462576bc5d9`
-- **NCP baseline** — merged PR #100 at `1f78ccf96ce84142af2e247b13eded88d71fa707`. Both CI references use this revision.
+- **NCP baseline** — merged PR #101 at `97e16238ad83606888d9dd1f8e60bc8f5da36fbf`. Both CI references use this revision.
 
 ## What Was Added
 1. **Contracts (`src/ncp_adapter/intelligence_v1.py`):**
@@ -86,4 +86,5 @@ The record belongs to a workspace folder. Another clone or another machine has i
 - [x] Pin both the package and fixtures to the merged NCP #100 commit.
 - [x] Check that the published `tests/fixtures/intelligence_v1/manifest.json` has `finding.v1`, `verification.v1`, `F04` and `F05`, check the published F04 and F05 answers, and run the engine with the merged NCP on SQLite and on synchronous pgvector with Redis.
 - [x] Merge NCP #100 (8A) first.
+- [x] Merge NCP #101 (Phase 8.5 review fixes) and move both pins to its merge commit.
 - [ ] Confirm that CI passes and that none of the tests it requires by name is skipped, then promote the PR from draft.

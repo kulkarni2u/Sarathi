@@ -44,8 +44,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: kulkarni2u/neural-context-protocol
-          # Merged commit of NCP PR #100. Keep the package and fixtures in sync.
-          ref: 1f78ccf96ce84142af2e247b13eded88d71fa707
+          # Merged commit of NCP PR #101. Keep the package and fixtures in sync.
+          ref: 97e16238ad83606888d9dd1f8e60bc8f5da36fbf
           path: .ncp-fixtures
           sparse-checkout: |
             tests/fixtures/knowledge_changes_v1
@@ -60,7 +60,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@1f78ccf96ce84142af2e247b13eded88d71fa707"
+          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@97e16238ad83606888d9dd1f8e60bc8f5da36fbf"
           python -m pip install -e ".[tui]"
           python -c "import ncp.consistency, ncp.integration.service, ncp.intelligence.tracing, ncp.intelligence.records"
           python -m pip install pytest

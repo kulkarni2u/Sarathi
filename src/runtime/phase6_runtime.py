@@ -216,6 +216,8 @@ class Phase6Runtime:
         finding_status_fn: Callable[[], Mapping[str, str | bool | None]] | None = None,
         alert_deduplicator: Any = None,
         shared_reuse_enabled: bool = True,
+        reuse_suspended_fn: Callable[[], str | None] | None = None,
+        suspend_workspace_fn: Callable[[str], Any] | None = None,
     ) -> None:
         self.client = client
         self.store = store
@@ -236,6 +238,9 @@ class Phase6Runtime:
         self._finding_status_fn = finding_status_fn
         self._alert_deduplicator = alert_deduplicator
         self.shared_reuse_enabled = bool(shared_reuse_enabled)
+        # The record of the whole workspace. The file below only knows this task.
+        self._reuse_suspended_fn = reuse_suspended_fn
+        self._suspend_workspace_fn = suspend_workspace_fn
         self._verified_inputs: dict[str, dict[str, int | str]] = {}
         # Steps restored as completed have not been checked by this process yet.
         self._restored_steps_checked = False
@@ -586,7 +591,12 @@ class Phase6Runtime:
         return updated
 
     def suspend_shared_reuse(self, *, reason_code: str) -> dict[str, Any]:
-        """Rollback helper: disable shared reuse persistently, keep audit history, leave protected work paused."""
+        """Rollback helper: disable shared reuse persistently, keep audit history, leave protected work paused.
+
+        With ``suspend_workspace_fn`` this holds for every task of the workspace, not only for this one.
+        """
+        if self._suspend_workspace_fn is not None:
+            self._suspend_workspace_fn(reason_code)
         with self._lock:
             self.shared_reuse_enabled = False
             self._pending_recheck_triggered = True
@@ -722,6 +732,8 @@ class Phase6Runtime:
             suspended_history = bool(self._rollback_history)
         if not reuse_enabled and (suspended_history or self._finding_verifier_fn is not None):
             return False, "shared_reuse_suspended"
+        if self._reuse_suspended_fn is not None and (suspended := self._reuse_suspended_fn()):
+            return False, suspended
         if self._finding_conflicts_fn is not None:
             conflicts = self._finding_conflicts_fn()
             if conflicts.get(nid) is True:
@@ -812,6 +824,8 @@ def build_phase6_runtime(
     finding_status_fn: Callable[[], Mapping[str, str | bool | None]] | None = None,
     alert_deduplicator: Any = None,
     shared_reuse_enabled: bool = True,
+    reuse_suspended_fn: Callable[[], str | None] | None = None,
+    suspend_workspace_fn: Callable[[str], Any] | None = None,
 ) -> Phase6Runtime | None:
     """Construct a production ``Phase6Runtime`` for a protected task.
 
@@ -940,5 +954,7 @@ def build_phase6_runtime(
         finding_status_fn=finding_status_fn,
         alert_deduplicator=eff_alert_dedup,
         shared_reuse_enabled=shared_reuse_enabled,
+        reuse_suspended_fn=reuse_suspended_fn,
+        suspend_workspace_fn=suspend_workspace_fn,
     )
 

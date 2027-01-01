@@ -936,6 +936,8 @@ class ProtectedExecutionGate:
         self._default_mode = default_mode
         self._write_locks_guard = threading.Lock()
         self._write_locks: dict[tuple[str, str, str], threading.Lock] = {}
+        # Set by the engine: whether shared reuse is suspended for this workspace.
+        self.reuse_suspended_fn: Callable[[], str | None] | None = None
 
     def _get_write_lock(self, pipeline_id: str, task_id: str, key: str) -> threading.Lock:
         lock_key = (pipeline_id, task_id, key)
@@ -1017,6 +1019,17 @@ class ProtectedExecutionGate:
                 allowed=False,
                 reason_code="ambiguous_write_reconciliation_required",
                 next_step="Reconcile the pending target write before retrying or resuming.",
+                duration_ms=(time.monotonic() - start) * 1000.0,
+            )
+            self._apply_verdict(state, verdict, stage=stage, principal=principal)
+            return verdict
+
+        suspended = self.reuse_suspended_fn() if self.reuse_suspended_fn is not None else None
+        if suspended:
+            verdict = CheckVerdict(
+                allowed=False,
+                reason_code=suspended,
+                next_step="Look at `sarathi shared-reuse status`; a person ends it with `sarathi shared-reuse resume`.",
                 duration_ms=(time.monotonic() - start) * 1000.0,
             )
             self._apply_verdict(state, verdict, stage=stage, principal=principal)

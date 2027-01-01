@@ -6,6 +6,27 @@ All notable changes to Sarathi are documented here.
 
 ### Added
 
+- Checked findings now reach the model. Before, a finding was verified and nobody saw it. A
+  Build request, and a graph step that names the finding's source or subject, gets one
+  delimited block: the claim as quoted data, its source, the commit it was checked at and an
+  opaque citation. NCP and the source are asked again right before each send, also before a
+  retry or another provider. The block shares the context budget. A finding listed in
+  `phase8_state["required_finding_ids"]` pauses the task if it fails, is cut off or cannot be
+  confirmed in the final text; without one the task works it out itself. What was verified,
+  delivered and used is recorded separately, by ID and never with the claim.
+- A custom command provider gets checked findings only with `evidence_receipt: true`, and
+  they count as delivered only if it confirms, for that very attempt, that the prompt for its
+  model holds them (`docs/PHASE8B_HANDOFF.md`). Otherwise a task that needs one pauses before
+  the command is started. A fallback or a retry has to confirm for itself. Sarathi's own
+  bridge does all this.
+- `sarathi shared-reuse status|suspend|resume`, and a suspension for the whole workspace in
+  `.sarathi/shared_reuse.jsonl`. Confirmed wrong reuse, a usable answer that breaks NCP's own
+  rules, or a reviewer's decision against a delivered finding writes one. Every session obeys
+  it at delivery, on resume and before each dispatch or protected write, also for tasks that
+  are created later. Only `resume` with a reason ends it. Before, the rollback knew one task
+  and nothing in production called it.
+- `RepositoryEvidence` keeps what git says about a full commit ID. `HEAD` and the working file
+  are still read for every check.
 - Added the Phase 7.5 pilot (`benchmarks/phase7_5`): a repeatable comparison of
   NCP's fixed and candidate context budgets on 30 frozen small-PR reviews, with
   offline controls, a spending cap and an approval file without which no model
@@ -52,6 +73,8 @@ All notable changes to Sarathi are documented here.
 
 ### Fixed
 
+- A step of the task graph that has to stop, because evidence is missing or shared reuse is
+  suspended for example, pauses the task. Before, Build passed with the step still open.
 - NCP context is asked for in words: the goal or title of the work goes along as
   `query_text` (over MCP this needs an NCP that knows the argument; an older one
   ignores it). Before, NCP searched for task and node ids, which match nothing,

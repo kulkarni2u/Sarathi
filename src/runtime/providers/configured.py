@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
+from dataclasses import replace as _dc_replace
 import json
+import re
 import shlex
 import subprocess
 from typing import Any
+from uuid import uuid4
 
 try:
-    from ..contracts import DispatchRequest, DispatchResponse, build_usage_record
+    from ..contracts import DispatchRequest, DispatchResponse, OutboundRefused, build_usage_record
 except ImportError:
-    from runtime.contracts import DispatchRequest, DispatchResponse, build_usage_record
+    from runtime.contracts import DispatchRequest, DispatchResponse, OutboundRefused, build_usage_record
 
 from .base import ProviderAdapter, ProviderCapabilities
 from .anthropic_sdk import AnthropicSdkProviderAdapter
@@ -166,15 +169,30 @@ class ExternalProviderAdapter(ProviderAdapter):
         )
 
 
-class CommandProviderAdapter(ProviderAdapter):
-    """Provider adapter that delegates dispatch to a local command."""
+_OWN_BRIDGES = ("src.runtime.providers.cli_bridge", "runtime.providers.cli_bridge")
 
-    def __init__(self, name: str, command: str | Sequence[str], timeout_seconds: int = 60):
+
+class CommandProviderAdapter(ProviderAdapter):
+    """Provider adapter that delegates dispatch to a local command.
+
+    Only the command sees the prompt that its model gets. So it is given checked evidence only if it
+    is known to put it there and to answer with a receipt: Sarathi's own bridge, or a command for
+    which ``evidence_receipt`` says so. See "Evidence for a custom command" in docs/PHASE8B_HANDOFF.md.
+    """
+
+    def __init__(self, name: str, command: str | Sequence[str], timeout_seconds: int = 60,
+                 evidence_receipt: bool | None = None):
         if not name:
             raise ValueError("Provider name must be non-empty")
         self._name = name
         self.command = command
         self.timeout_seconds = timeout_seconds
+        self.evidence_receipt = evidence_receipt
+
+    def _gives_receipts(self, command: Sequence[str]) -> bool:
+        if self.evidence_receipt is not None:
+            return self.evidence_receipt
+        return any(flag == "-m" and module in _OWN_BRIDGES for flag, module in zip(command, command[1:]))
 
     @property
     def name(self) -> str:
@@ -191,8 +209,15 @@ class CommandProviderAdapter(ProviderAdapter):
 
     def dispatch(self, request: DispatchRequest) -> DispatchResponse:
         command = shlex.split(self.command) if isinstance(self.command, str) else list(self.command)
+        if request.evidence and not self._gives_receipts(command):
+            if request.evidence_required:
+                raise OutboundRefused("mandatory_evidence_unsupported_route")
+            request = _dc_replace(request, evidence=None)  # the model works it out itself
+        attempt = uuid4().hex  # a receipt for another attempt confirms nothing
         payload = json.dumps(
             {
+                **({"evidence": request.evidence, "evidence_required": request.evidence_required,
+                    "evidence_attempt": attempt} if request.evidence else {}),
                 "mode": request.mode,
                 "task_id": request.task_id,
                 "phase": request.phase,
@@ -202,6 +227,8 @@ class CommandProviderAdapter(ProviderAdapter):
                 "constraints": request.constraints,
             }
         )
+        # As the command reads it: in the JSON text the line breaks are escaped.
+        request.hand_over("\n".join(str(value) for value in json.loads(payload).values()), attempt)
         try:
             completed = subprocess.run(
                 command,
@@ -228,6 +255,14 @@ class CommandProviderAdapter(ProviderAdapter):
             )
         if not isinstance(parsed, dict):
             parsed = {}
+        artifacts = parsed["artifacts"] if isinstance(parsed.get("artifacts"), dict) else {}
+        if request.evidence:
+            refused = artifacts.get("outbound_refused")
+            if isinstance(refused, str) and refused:  # a code, and no text that would be kept with the task
+                raise OutboundRefused(refused if re.fullmatch(r"[a-z0-9_]{1,64}", refused) else "evidence_refused")
+            receipt = artifacts.get("evidence_receipt")
+            if isinstance(receipt, dict) and receipt.get("attempt") == attempt and receipt.get("in_prompt") is True:
+                request.confirm_delivery(attempt)
         usage = build_usage_record(
             provider_id=self.name,
             provider_family="command",
@@ -243,7 +278,7 @@ class CommandProviderAdapter(ProviderAdapter):
             artifacts={
                 "provider": self.name,
                 "command": command,
-                **(parsed.get("artifacts") if isinstance(parsed.get("artifacts"), dict) else {}),
+                **artifacts,
             },
             raw_transcript_ref=parsed.get("raw_transcript_ref") if isinstance(parsed.get("raw_transcript_ref"), str) else None,
             usage=usage,
@@ -302,8 +337,11 @@ class ConfiguredProviderAdapter(ProviderAdapter):
                 },
                 error=f"Provider '{provider_name}' is not configured",
             )
+        request.begin_attempt()
         try:
             return provider.dispatch(request)
+        except OutboundRefused:
+            raise  # not a failure of the provider: nothing was sent, and no other one may get it
         except Exception as exc:
             return DispatchResponse(
                 success=False,
@@ -380,6 +418,8 @@ class ConfiguredProviderAdapter(ProviderAdapter):
                     provider_name,
                     command,
                     timeout_seconds=int(provider_cfg.get("timeout_seconds", 60) or 60),
+                    evidence_receipt=(provider_cfg["evidence_receipt"] is True
+                                      if provider_cfg.get("evidence_receipt") is not None else None),
                 )
         if isinstance(provider_cfg, Mapping) and provider_cfg.get("type") == "gateway":
             base_url = provider_cfg.get("base_url")
@@ -437,6 +477,8 @@ def validate_provider_routing_config(config: Any) -> list[str]:
                 command = provider_cfg.get("command")
                 if not isinstance(command, (str, list, tuple)):
                     issues.append(f"model_routing.providers.{provider_name}.command must be a string or list")
+                if not isinstance(provider_cfg.get("evidence_receipt"), (bool, type(None))):
+                    issues.append(f"model_routing.providers.{provider_name}.evidence_receipt must be true or false")
             if isinstance(provider_cfg, Mapping) and provider_cfg.get("type") == "gateway":
                 base_url = provider_cfg.get("base_url")
                 if not isinstance(base_url, str) or not base_url:

@@ -19,7 +19,7 @@ from .base import ProviderAdapter, ProviderCapabilities, ProviderSession
 from .cli_bridge import (
     _ensure_structured_outputs,
     _parse_json_dict,
-    _provider_prompt,
+    outbound_prompt,
     dispatch_via_cli_bridge,
     ensure_provider_permissions,
 )
@@ -97,7 +97,7 @@ class OpenCodeSdkProviderAdapter(ProviderAdapter):
             "task_id": request.task_id,
             "phase": request.phase,
             "mode": request.mode,
-            "prompt": _provider_prompt("opencode", request),
+            "prompt": outbound_prompt("opencode", request),
             "title": f"Sarathi {request.phase} {request.task_id}",
             "timeout_seconds": request.timeout_seconds,
             "session_id": session.session_id,

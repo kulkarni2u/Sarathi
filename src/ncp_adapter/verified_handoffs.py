@@ -2033,6 +2033,9 @@ class RepositoryEvidence:
 
     def __init__(self, root: Path):
         self.root = root.resolve()
+        # What a full commit ID names never changes. HEAD and the working file are read every time.
+        self._blobs: dict[tuple[str, str], bytes] = {}
+        self._digests: dict[tuple[str, str], bytes] = {}
 
     def _git(self, *args: str) -> bytes:
         return subprocess.run(
@@ -2058,11 +2061,28 @@ class RepositoryEvidence:
         if not ref or not before or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", before):
             return False
         try:
-            return self._git("rev-parse", f"{before}:{ref}") == self._git("rev-parse", f"{after}:{ref}")
+            return self._blob(before, ref) == self._blob(after, ref)
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def check(self, finding: FindingV1) -> LocalCheckResult:
+    def _blob(self, revision: str, ref: str) -> bytes:
+        return self._kept(self._blobs, revision, ref, lambda: self._git("rev-parse", f"{revision}:{ref}"))
+
+    def _digest(self, revision: str, ref: str) -> bytes:
+        return self._kept(self._digests, revision, ref, lambda: hashlib.sha256(
+            self._git("cat-file", "blob", f"{revision}:{ref}")).digest())
+
+    @staticmethod
+    def _kept(known: dict[tuple[str, str], bytes], revision: str, ref: str, ask: Callable[[], bytes]) -> bytes:
+        """Only for a full commit ID, which both callers have checked. A failure is not kept."""
+        if (revision, ref) not in known:
+            if len(known) >= 512:
+                known.clear()
+            known[revision, ref] = ask()
+        return known[revision, ref]
+
+    def check(self, finding: FindingV1, head: str | None = None) -> LocalCheckResult:
+        """``head``: the commit that NCP was just asked about, so that both answers are about the same one."""
         unknown = LocalCheckResult("unresolved", (), "unsupported_local_evidence")
         # Never infer the meaning of free prose. Support exact assignment and
         # count statements only, with the key independently bound to subject.
@@ -2090,9 +2110,9 @@ class RepositoryEvidence:
                         or not path.is_file() or path.stat().st_size > 262144):
                     return unknown
                 data = path.read_bytes()
-                head = self.revision()
+                head = head or self.revision()
                 if (not head or not self._same_file(ref, src.revision, head)
-                        or self._git("cat-file", "blob", f"{src.revision}:{ref}") != data):
+                        or self._digest(src.revision, ref) != hashlib.sha256(data).digest()):
                     return unknown
                 doc = tomllib.loads(data.decode("utf-8"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):

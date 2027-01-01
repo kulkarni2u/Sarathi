@@ -31,6 +31,57 @@ Implements Sarathi's Phase 8B slice aligned with `Phase_8_Shared_Architecture_v2
 5. **Phase 8.5 metrics & rollback (`src/ncp_adapter/verified_handoffs.py`):**
    - `Phase8RunSample`, `summarize_phase8_metrics()`, and `Phase8RollbackState` separate measured vs estimated token usage and enforce zero unauthorized reuse, silent conflicts, duplicate effects, unapproved calls, wrong reuse, and skips.
 
+## Evidence in the request (`src/ncp_adapter/shared_reuse.py`)
+- Messages between hosts still hold an opaque reference and its scope. The recipient resolves it, and `Engine._phase8_recheck` asks NCP and reads the source right before the request is built.
+- `DispatchRequest.evidence` is a field of its own, so the claim is neither saved with the task nor cut with the context pack. `outbound_prompt()` renders it and hands the final text to `outbound_check`, which every provider calls before it sends. A provider that does not call it counts as not having delivered anything.
+- The command line providers run in a bridge process that builds the prompt itself. The bridge gets the block as JSON, checks its own prompt, and answers with a receipt; that answer counts, not what the caller saw. Custom commands have the same contract, see below.
+- Each provider, each fallback and each retry has to deliver by itself. `delivered` says that a model got the evidence, also one that failed afterwards; a task that cannot do without it goes on only if the model that answered got it.
+- A step of the task graph that has to stop stops the task, as the Build request does. It is done when the task is resumed.
+- A refused send (`OutboundRefused`) pauses the task. It is not a failure of the provider, and no fallback provider is tried.
+- The NCP handoff route sends no evidence. Optional evidence is left out there; mandatory evidence pauses the task.
+- `phase8_state["evidence"]` has one entry per request: `verified`, `delivered` and `used`. `used` is `null` unless the answer cites the evidence, because silence does not show that it was not used.
+
+### Evidence for a custom command
+Only the command sees the prompt that its model gets. So it is given evidence only if it is known to give receipts: Sarathi's own bridge (`-m src.runtime.providers.cli_bridge`), or a command with `evidence_receipt: true` in `model-routing.md`:
+
+```yaml
+providers:
+  mine:
+    type: command
+    command: "/path/to/my-agent"
+    evidence_receipt: true
+```
+
+For any other command, mandatory evidence pauses the task with `mandatory_evidence_unsupported_route` before the command is started, and optional evidence is left out and not credited.
+
+With evidence, the JSON on stdin has three more fields: `evidence`, `evidence_required` and `evidence_attempt`. The command
+1. puts `evidence` into the prompt for its model, word for word and once;
+2. looks for it in the final text, after anything that may shorten that text;
+3. answers with `"artifacts": {"evidence_receipt": {"attempt": <evidence_attempt>, "in_prompt": true}}`, or `false` if it is not there whole. To send nothing at all, it answers `"artifacts": {"outbound_refused": "<short_code>"}`, which pauses the task.
+
+Without `true` for this very attempt, nothing counts as delivered, and a task that cannot do without the evidence pauses with `mandatory_evidence_not_confirmed`. A receipt is the word of the command: set `evidence_receipt` only for one that does the above.
+
+## Suspension
+| What happens | Reason code |
+|---|---|
+| An accepted finding is contradicted by its own unchanged source | `confirmed_wrong_reuse` |
+| NCP calls a stale, superseded, conflicting or out-of-scope finding usable | `usable_answer_...` |
+| A reviewer decides against a finding that a model has worked with, and its source is the same | `delivered_finding_superseded` |
+| A request holds evidence that was not attached to it | `unauthorized_evidence_in_request` |
+| A person runs `sarathi shared-reuse suspend --reason CODE` | `CODE` |
+| The record cannot be read, or a line of it is malformed | `record_unreadable` |
+
+A malformed line, also one of a recovery, ends no suspension and stays in the file. `sarathi shared-reuse resume` adds a line that says it was looked at; only damage that is there by then is covered.
+
+While it lasts, tasks that depend on a finding and protected tasks pause. Others run without any shared item. `sarathi shared-reuse resume --reason "..."` ends it; a paused task checks its findings anew when it is resumed.
+
+The record belongs to a workspace folder. Another clone or another machine has its own and has to be suspended there. It covers verified handoffs; ordinary reads of NCP memory by an agent's own tools are not stopped by it.
+
+## Rollout
+- For this pilot, a suspension stays local.
+- A finding that is merely withdrawn pauses the tasks that depend on it. Confirmed wrong reuse or a broken safety rule suspends the workspace.
+- Before tasks on several hosts share findings, an incident has to reach all affected clients. That is not built yet.
+
 ## Post-8A Merge Checklist
 - [x] Pin both the package and fixtures to the merged NCP #100 commit.
 - [x] Check that the published `tests/fixtures/intelligence_v1/manifest.json` has `finding.v1`, `verification.v1`, `F04` and `F05`, check the published F04 and F05 answers, and run the engine with the merged NCP on SQLite and on synchronous pgvector with Redis.

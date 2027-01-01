@@ -130,6 +130,8 @@ class BuildHandler:
         finding_verifier_fn=None,
         finding_conflicts_fn=None,
         finding_status_fn=None,
+        reuse_suspended_fn=None,
+        suspend_workspace_fn=None,
     ):
         self.policy_pack = policy_pack
         self.dispatcher = dispatcher
@@ -139,6 +141,8 @@ class BuildHandler:
         self.finding_verifier_fn = finding_verifier_fn
         self.finding_conflicts_fn = finding_conflicts_fn
         self.finding_status_fn = finding_status_fn
+        self.reuse_suspended_fn = reuse_suspended_fn
+        self.suspend_workspace_fn = suspend_workspace_fn
         patterns_policy = WorkflowPatternsPolicy.from_policy_section(
             getattr(policy_pack, "workflow_patterns", {}) or {}
         )
@@ -314,6 +318,8 @@ class BuildHandler:
                 finding_verifier_fn=self.finding_verifier_fn,
                 finding_conflicts_fn=self.finding_conflicts_fn,
                 finding_status_fn=self.finding_status_fn,
+                reuse_suspended_fn=self.reuse_suspended_fn,
+                suspend_workspace_fn=self.suspend_workspace_fn,
             )
         graph_execution = (
             self.graph_executor.execute_some(
@@ -415,9 +421,23 @@ class BuildHandler:
         if dispatch_response is not None and dispatch_response.usage is not None:
             artifacts["dispatch_usage"] = dispatch_response.usage.to_artifact()
 
+        # A step that had to stop stops the task as the Build request itself does. Its node is still open.
+        paused_step = next((event for event in reversed(graph_execution.events) if event.action == "paused"),
+                           None) if graph_execution is not None else None
+        if paused_step is not None:
+            pause_reason = (paused_step.provider_result or {}).get("error") or "protected_execution_paused"
+            evidence["pause_reason"] = pause_reason
+            artifacts.update({
+                "pause_execution": True,
+                "pause_reason": pause_reason,
+                "stop_reason": "protected_execution_paused",
+                "next_phase_override": phase.value,
+            })
+
         return PhaseResult(
             phase=phase,
-            outcome="escalate" if failed_node is not None or human_attention_node is not None else "pass",
+            outcome="escalate" if failed_node is not None or human_attention_node is not None
+            or paused_step is not None else "pass",
             evidence=evidence,
             artifacts=artifacts,
         )

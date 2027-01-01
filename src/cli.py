@@ -1156,6 +1156,20 @@ def main() -> None:
         default=None,
         help="Workspace id or exact workspace name. Required only when multiple workspaces exist.",
     )
+    shared_parser = subparsers.add_parser(
+        "shared-reuse", help="Whether tasks here may use findings of other agents; stop or allow it again"
+    )
+    shared_subparsers = shared_parser.add_subparsers(dest="shared_reuse_command", required=True)
+    shared_subparsers.add_parser("status", help="Show what is suspended, and the history")
+    shared_suspend = shared_subparsers.add_parser(
+        "suspend", help="Stop it for every task and session of this workspace")
+    shared_suspend.add_argument("--reason", required=True, help="Why, as one short code (e.g. wrong_reuse)")
+    shared_suspend.add_argument("--finding", default=None, help="The ID of the finding that was wrong")
+    shared_resume = shared_subparsers.add_parser(
+        "resume", help="Allow it again. Paused tasks check their findings anew when they are resumed")
+    shared_resume.add_argument("--reason", required=True, help="What was found and why it is safe again")
+    shared_resume.add_argument("--event", action="append", default=[], help="Only this suspension (repeatable)")
+
     subparsers.add_parser("agents", help="Show Sarathi agent role names and phase mapping")
 
     autoresearch_parser = subparsers.add_parser(
@@ -1330,6 +1344,8 @@ def main() -> None:
         handle_proposals(args)
     elif args.command == "reuse":
         handle_reuse(args)
+    elif args.command == "shared-reuse":
+        handle_shared_reuse(args)
     elif args.command == "autoresearch":
         handle_autoresearch(args)
     elif args.command == "attach":
@@ -1346,6 +1362,32 @@ def main() -> None:
         handle_recipes(args)
     elif args.command == "index":
         handle_index(args)
+
+
+def handle_shared_reuse(args: argparse.Namespace) -> None:
+    """Show, suspend or resume the use of findings of other agents in this workspace."""
+    try:
+        from .ncp_adapter.shared_reuse import SharedReuseGate
+    except ImportError:
+        from ncp_adapter.shared_reuse import SharedReuseGate
+
+    gate = SharedReuseGate(os.environ.get("SARATHI_WORKDIR", os.getcwd()))
+    actor = f"cli:{getpass.getuser()}"
+    if args.shared_reuse_command == "suspend":
+        gate.suspend(scope=None, reason_code=args.reason, finding_id=args.finding, actor=actor)
+    elif args.shared_reuse_command == "resume":
+        if gate.recover(reason=args.reason, actor=actor, event_ids=args.event) is None:
+            print("Nothing to resume: no such suspension is in force.")
+            raise SystemExit(1)
+    active = gate.active()
+    print("Shared reuse: " + ("SUSPENDED" if active else "allowed"))
+    for event in active:
+        print(f"  {event['event_id']}  {event['reason_code']}  task={event.get('task_id') or '-'}"
+              f"  finding={event.get('finding_id') or '-'}  {event.get('recorded_at') or ''}".rstrip())
+    if args.shared_reuse_command == "status":
+        for event in gate.history():
+            why = event.get("reason_code") or event.get("reason")
+            print(f"  history: {event['recorded_at']} {event['event']} by {event['actor']}: {why}")
 
 
 def handle_index(args: argparse.Namespace) -> None:

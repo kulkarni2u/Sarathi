@@ -448,6 +448,10 @@ providers:
     timeout_seconds: 300
 ```
 
+A command of your own gets checked findings of other agents only if it confirms that they
+reached its model. See "Evidence for a custom command" in
+[docs/PHASE8B_HANDOFF.md](docs/PHASE8B_HANDOFF.md), and set `evidence_receipt: true`.
+
 Set a longer dispatch timeout for real provider calls when needed:
 
 ```bash

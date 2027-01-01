@@ -30,7 +30,7 @@ from .autoresearch import (
 from .artifacts import ArtifactStore
 from .budget import TaskBudget
 from .commands import CommandResult, CommandRunner
-from .contracts import DispatchRequest, DispatchResponse, GateResult, UsageRecord, build_usage_record
+from .contracts import DispatchRequest, DispatchResponse, GateResult, OutboundRefused, UsageRecord, build_usage_record
 from .context import AgentInputContract, AgentOutputContract, ContextCompiler, ContextPack
 from .dispatch_journal import DispatchJournal
 from .escalation import EscalationBundle, EscalationBundleBuilder
@@ -119,6 +119,7 @@ __all__ = [
     "ContextPack",
     "DispatchJournal",
     "DispatchRequest",
+    "OutboundRefused",
     "DispatchResponse",
     "UsageRecord",
     "build_usage_record",

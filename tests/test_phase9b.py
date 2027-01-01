@@ -531,3 +531,277 @@ enabled=false
         state = report.execution(draft["record"]["payload"]["scope"])
         assert state["policy_version"] == BASE and state["frozen"] is False
     s.db.close()
+
+
+class _FakeReporter:
+    """Minimal PolicySession double enforcing NCP #102 actor/refusal rules."""
+
+    def __init__(self, record):
+        self.record = record
+        self.owner = record["payload"]["owner"]
+        self.scope = record["payload"]["scope"]
+        self.approved_key = None
+        self.active = None
+        self.policy_version = BASE
+        self.frozen = False
+        self.reject_activation = None
+        self.received = []
+        self._prior = {}
+        self._on_receive = None
+
+    def proposal(self, proposal_id):
+        assert proposal_id == self.record["payload"]["proposal_id"]
+        return {
+            "status": "approved",
+            "eligible": True,
+            "content_digest": self.approved_key,
+            "record": self.record,
+        }
+
+    def execution(self, scope):
+        assert scope == self.scope
+        return {
+            "scope": self.scope,
+            "frozen": self.frozen,
+            "policy_version": self.policy_version,
+            "active": self.active,
+        }
+
+    def receive(self, event):
+        rid = event["record_id"]
+        self.received.append(event)
+        if self._on_receive is not None:
+            hook = self._on_receive
+            self._on_receive = None
+            return hook(event)
+        if rid in self._prior:
+            return {"status": "duplicate", "prior": self._prior[rid]}
+        p = event["payload"]
+        if event["kind"] == "decision":
+            ans = {"status": "accepted", "version": p["version"]}
+        elif p["event"] == "observed":
+            self.frozen = p["policy_version"] != self.policy_version
+            ans = {"status": "accepted", "version": p["version"]}
+        elif p["actor"] != self.owner:
+            self.frozen = True
+            ans = {"status": "rejected", "error": "actor_mismatch"}
+        elif p["event"] == "activated":
+            if self.reject_activation is not None:
+                self.frozen = True
+                ans = {"status": "rejected", "error": self.reject_activation}
+            else:
+                self.policy_version = p["policy_version"]
+                self.active = {
+                    "proposal_id": p["proposal_id"],
+                    "version": p["version"],
+                    "content_digest": p["content_digest"],
+                    "decision_record_id": p["decision_record_id"],
+                }
+                ans = {"status": "accepted", "version": p["version"]}
+        elif p["event"] in ("rolled_back", "retired"):
+            if self.active is None:
+                self.frozen = True
+                ans = {"status": "rejected", "error": "invalid_transition"}
+            else:
+                self.policy_version = p["policy_version"]
+                self.active = None
+                self.frozen = False
+                ans = {"status": "accepted", "version": p["version"]}
+        else:
+            raise AssertionError(p["event"])
+        self._prior[rid] = ans
+        return ans
+
+
+def _connected_fake(f06, tmp_path):
+    reporter = _FakeReporter(f06["record"])
+    owner = _FakeReporter(f06["record"])
+    db_path = tmp_path / "fake-connected.db"
+
+    def open_pilot():
+        return SyntheticPilot(
+            db_path, f06["scope"], WORKERS, f06["sessions"].get, reporter=reporter
+        )
+
+    s = open_pilot()
+    key = s.ingest(f06["record"])
+    reporter.approved_key = key
+    rid = s.replay(key, TOKEN, f06["cases"])["replay_id"]
+    s.decide(key, TOKEN, rid, "approve")
+    s.sync(TOKEN, "service", owner)
+    s.activate(key, TOKEN, rid)
+    return s, key, owner, reporter, open_pilot
+
+
+def test_connected_automatic_recovery_awaits_owner_rollback(f06, tmp_path):
+    s, key, owner, reporter, reopen = _connected_fake(f06, tmp_path)
+    s.sync(TOKEN, "service", owner)
+    assert s.version(A, TOKEN) == key
+    assert reporter.policy_version == "pol_8"
+
+    saved_grant = f06["sessions"][TOKEN]
+    f06["sessions"][TOKEN] = replace(saved_grant, suspended=True)
+    s.reconcile(TOKEN)
+    s._verify_workers(BASE)
+    assert s._pilot()["state"] == "frozen"
+    with pytest.raises(PermissionError):
+        s.version(A, TOKEN)
+    with pytest.raises(PermissionError):
+        s.rollback(key, TOKEN)
+    # Repeated reconcile is idempotent and does not duplicate recovery events.
+    s.reconcile(TOKEN)
+    local_rows = s.db.execute(
+        "SELECT action, delivered, raw FROM events WHERE action='recovery_rollback'"
+    ).fetchall()
+    assert len(local_rows) == 1
+    assert local_rows[0]["delivered"] == -1
+    assert json.loads(local_rows[0]["raw"])["payload"]["actor"] == "recovery"
+    s.db.close()
+
+    other = reopen()
+    try:
+        # Must not send actor="recovery" or stall the outbox.
+        other.sync(TOKEN, "service", owner)
+        assert [e["payload"]["event"] for e in reporter.received] == ["activated"]
+        assert not reporter.frozen
+
+        # Once the owner regains authority, explicit rollback mirrors with the owner actor.
+        f06["sessions"][TOKEN] = saved_grant
+        other.rollback(key, TOKEN)
+        other.sync(TOKEN, "service", owner)
+        assert reporter.policy_version == BASE
+        assert reporter.active is None
+        assert not reporter.frozen
+        assert other._pilot() is None
+        actions = [
+            (r["action"], r["delivered"])
+            for r in other.db.execute("SELECT action, delivered FROM events ORDER BY seq")
+        ]
+        assert actions == [
+            ("approve", 1),
+            ("activate", 1),
+            ("recovery_rollback", -1),
+            ("rollback", 1),
+        ]
+    finally:
+        other.db.close()
+
+
+def test_rollback_before_refused_activation_syncs_observed(f06, tmp_path):
+    s, key, owner, reporter, reopen = _connected_fake(f06, tmp_path)
+    reporter.reject_activation = "stale_version"
+    s.rollback(key, TOKEN)
+    s._verify_workers(BASE)
+    with pytest.raises(RuntimeError, match="queued observed"):
+        s.sync(TOKEN, "service", owner)
+    assert reporter.frozen is True
+    rows = [
+        (r["action"], r["delivered"])
+        for r in s.db.execute("SELECT action, delivered FROM events ORDER BY seq")
+    ]
+    assert rows == [
+        ("approve", 1),
+        ("activate", -2),
+        ("rollback", -1),
+        ("observed", 0),
+    ]
+    s.db.close()
+
+    other = reopen()
+    try:
+        other.sync(TOKEN, "service", owner)
+        assert [e["payload"]["event"] for e in reporter.received] == [
+            "activated",
+            "observed",
+        ]
+        assert reporter.policy_version == BASE
+        assert reporter.frozen is False
+        # Repeating sync must not resend anything.
+        other.sync(TOKEN, "service", owner)
+        assert len(reporter.received) == 2
+    finally:
+        other.db.close()
+
+
+def test_refused_activation_after_rollback_keeps_freeze_on_ambiguous_workers(
+    f06, tmp_path
+):
+    s, key, owner, reporter, _ = _connected_fake(f06, tmp_path)
+    reporter.reject_activation = "stale_version"
+    s.rollback(key, TOKEN)
+    s.db.execute("UPDATE workers SET version=? WHERE name='one'", (key,))
+    with pytest.raises(RuntimeError, match="worker reload unconfirmed"):
+        s.sync(TOKEN, "service", owner)
+    rows = [
+        (r["action"], r["delivered"])
+        for r in s.db.execute("SELECT action, delivered FROM events ORDER BY seq")
+    ]
+    assert rows == [
+        ("approve", 1),
+        ("activate", 0),
+        ("rollback", 0),
+    ]
+    assert reporter.frozen is True
+    s.db.close()
+
+
+def test_lost_activation_ack_retries_original_id_before_observing(f06, tmp_path):
+    s, key, owner, reporter, _ = _connected_fake(f06, tmp_path)
+
+    def lose_ack(event):
+        reporter._prior[event["record_id"]] = {
+            "status": "accepted",
+            "version": event["payload"]["version"],
+        }
+        reporter.policy_version = event["payload"]["policy_version"]
+        reporter.active = {
+            "proposal_id": event["payload"]["proposal_id"],
+            "version": event["payload"]["version"],
+            "content_digest": event["payload"]["content_digest"],
+            "decision_record_id": event["payload"]["decision_record_id"],
+        }
+        return {"status": "unknown"}
+
+    reporter._on_receive = lose_ack
+    with pytest.raises(RuntimeError, match="NCP refused policy record"):
+        s.sync(TOKEN, "service", owner)
+    assert s._latest(key)["delivered"] == 0
+
+    s.sync(TOKEN, "service", owner)
+    assert len(reporter.received) == 2
+    assert reporter.received[0]["record_id"] == reporter.received[1]["record_id"]
+    assert s._latest(key)["delivered"] == 1
+    assert reporter.policy_version == "pol_8"
+    s.db.close()
+
+
+def test_auto_recovery_before_refused_activation_syncs_observed(f06, tmp_path):
+    s, _key, owner, reporter, reopen = _connected_fake(f06, tmp_path)
+    reporter.reject_activation = "stale_version"
+    f06["sessions"][TOKEN] = replace(f06["sessions"][TOKEN], suspended=True)
+    s.reconcile(TOKEN)
+    s._verify_workers(BASE)
+    assert s._pilot()["state"] == "frozen"
+    with pytest.raises(RuntimeError, match="queued observed"):
+        s.sync(TOKEN, "service", owner)
+    assert s._pilot() is None
+    rows = [
+        (r["action"], r["delivered"])
+        for r in s.db.execute("SELECT action, delivered FROM events ORDER BY seq")
+    ]
+    assert rows == [
+        ("approve", 1),
+        ("activate", -2),
+        ("recovery_rollback", -1),
+        ("observed", 0),
+    ]
+    s.db.close()
+
+    other = reopen()
+    try:
+        other.sync(TOKEN, "service", owner)
+        assert reporter.policy_version == BASE
+        assert reporter.frozen is False
+    finally:
+        other.db.close()
+

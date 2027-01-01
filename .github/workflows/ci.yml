@@ -63,7 +63,7 @@ jobs:
           python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@97e16238ad83606888d9dd1f8e60bc8f5da36fbf"
           python -m pip install -e ".[tui]"
           python -c "import ncp.consistency, ncp.integration.service, ncp.intelligence.tracing, ncp.intelligence.records"
-          python -m pip install pytest
+          python -m pip install pytest jsonschema
 
       - name: Verify pinned intelligence_v1 fixtures directory exists
         run: |
@@ -271,6 +271,20 @@ jobs:
                   for prop in case.findall("./properties/property"):
                       if prop.get("name") in {"restart_1", "restart_2"}:
                           print(case.get("name"), prop.get("name"), prop.get("value"))
+          sys.exit(bool(wanted - passed))
+          EOF
+
+      - name: Require the Phase 9B JSON schema test to have run
+        run: |
+          python - <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          wanted = {"test_v3_json_schemas"}
+          passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
+                    if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}
+          for name in sorted(wanted):
+              print("passed " if name in passed else "MISSING", name)
           sys.exit(bool(wanted - passed))
           EOF
 

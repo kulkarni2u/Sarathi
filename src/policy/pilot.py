@@ -482,12 +482,63 @@ class SyntheticPilot:
             self._restore(key, "recovery")
             raise
 
+    def _has_activate(self, key, rid):
+        return (
+            self.db.execute(
+                "SELECT 1 FROM events WHERE id=?",
+                (digest([key, rid, "activate"]),),
+            ).fetchone()
+            is not None
+        )
+
+    def _local_recovery_event(self, key, rid, actor):
+        record_id = digest([key, rid, "recovery_rollback"])
+        existing = self.db.execute(
+            "SELECT raw FROM events WHERE id=?", (record_id,)
+        ).fetchone()
+        if existing:
+            return json.loads(existing["raw"])
+        p = self._load(key)["payload"]
+        now = utc_now_iso()
+        event = dict(
+            kind="policy_event",
+            schema_version=1,
+            record_id=record_id,
+            **self.scope.to_dict(),
+            occurred_at=now,
+            payload={
+                "proposal_id": p["proposal_id"],
+                "version": p["version"],
+                "content_digest": key,
+                "scope": p["scope"],
+                "event": "rolled_back",
+                "decision_record_id": digest([key, rid, "approve"]),
+                "actor": actor,
+                "event_time": now,
+                "prior_version": CANDIDATE,
+                "policy_version": BASE,
+            },
+        )
+        self.db.execute(
+            "INSERT INTO events(id,hash,action,raw,revision,delivered) VALUES(?,?,?,?,?,-1)",
+            (record_id, key, "recovery_rollback", canonical(event), ""),
+        )
+        return event
+
     def _restore(self, key, actor, action="rollback"):
         with self._transaction():
             pilot = self._pilot()
             if not pilot or pilot["hash"] != key:
                 return
-            self.db.execute("UPDATE pilot SET state='restoring' WHERE id=1")
+            if (
+                pilot["state"] == "frozen"
+                and actor == "recovery"
+                and action == "rollback"
+                and self.reporter is not None
+            ):
+                return
+            if pilot["state"] != "frozen":
+                self.db.execute("UPDATE pilot SET state='restoring' WHERE id=1")
         with self._transaction():
             pilot = self._pilot()
             if not pilot or pilot["hash"] != key:
@@ -495,10 +546,23 @@ class SyntheticPilot:
             if pilot["prior"] != BASE:
                 raise RuntimeError("unknown rollback target")
             self._reload(BASE)
+            rid = pilot["replay"]
+            activated = self._has_activate(key, rid)
+            if (
+                self.reporter is not None
+                and actor == "recovery"
+                and action == "rollback"
+                and activated
+            ):
+                # Never attribute an automatic recovery to a human owner or queue
+                # actor="recovery" into the NCP outbox. Keep the pilot frozen at
+                # BASE until the owner explicitly rolls back or NCP refuses the
+                # pending activation.
+                self.db.execute("UPDATE pilot SET state='frozen' WHERE id=1")
+                return self._local_recovery_event(key, rid, actor)
             self.db.execute("DELETE FROM pilot WHERE id=1")
-            previous = self._latest(key)
-            result = self._event(key, pilot["replay"], action, actor, "")
-            if previous["action"] != "activate":
+            result = self._event(key, rid, action, actor, "")
+            if not activated:
                 # An interrupted switch was never declared active to NCP.
                 # Preserve the recovery receipt locally, outside the outbox.
                 self.db.execute(
@@ -629,23 +693,95 @@ class SyntheticPilot:
             self._active(pilot, session)
         return self._restore(key, grant.actor, "retire")
 
+    def _find_replay_id(self, key, activate_record_id):
+        for row in self.db.execute("SELECT id FROM replays WHERE hash=?", (key,)):
+            if digest([key, row["id"], "activate"]) == activate_record_id:
+                return row["id"]
+        return None
+
     def _refused_activation(self, event, reason):
         """An explicit refusal is distinct from a lost acknowledgement."""
         key = event["payload"]["content_digest"]
         with self._transaction():
-            current = self._pilot()
+            act_row = self.db.execute(
+                "SELECT seq,id,hash,action,raw,delivered FROM events WHERE id=?",
+                (event["record_id"],),
+            ).fetchone()
             if (
-                not current
-                or current["hash"] != key
-                or self._latest(key)["id"] != event["record_id"]
+                not act_row
+                or act_row["hash"] != key
+                or act_row["action"] != "activate"
+                or act_row["delivered"] != 0
+                or json.loads(act_row["raw"]) != event
             ):
                 raise RuntimeError("manual policy reconciliation required")
-            self._reload(BASE)
-            self.db.execute("DELETE FROM pilot WHERE id=1")
+            later = self.db.execute(
+                "SELECT seq,id,hash,action,delivered FROM events "
+                "WHERE hash=? AND seq>? ORDER BY seq",
+                (key, act_row["seq"]),
+            ).fetchall()
+            other_active = self.db.execute(
+                "SELECT 1 FROM events WHERE hash!=? AND seq>? "
+                "AND action IN ('activate','rollback','retire','recovery_rollback') LIMIT 1",
+                (key, act_row["seq"]),
+            ).fetchone()
+            if other_active is not None:
+                raise RuntimeError("manual policy reconciliation required")
+            current = self._pilot()
+            if current and current["hash"] == key and not later:
+                rid = current["replay"]
+                if act_row["id"] != digest([key, rid, "activate"]):
+                    raise RuntimeError("manual policy reconciliation required")
+                self._reload(BASE)
+                self.db.execute("DELETE FROM pilot WHERE id=1")
+            elif (
+                current
+                and current["hash"] == key
+                and current["state"] == "frozen"
+                and later
+                and all(row["action"] == "recovery_rollback" for row in later)
+            ):
+                rid = current["replay"]
+                if act_row["id"] != digest([key, rid, "activate"]) or any(
+                    row["id"] != digest([key, rid, row["action"]]) for row in later
+                ):
+                    raise RuntimeError("manual policy reconciliation required")
+                self._verify_workers(BASE)
+                self.db.execute("DELETE FROM pilot WHERE id=1")
+            elif not current and later:
+                rid = self._find_replay_id(key, act_row["id"])
+                if (
+                    rid is None
+                    or any(
+                        row["action"] not in ("rollback", "retire", "recovery_rollback")
+                        or row["id"] != digest([key, rid, row["action"]])
+                        for row in later
+                    )
+                    or later[-1]["action"] not in ("rollback", "retire")
+                ):
+                    raise RuntimeError("manual policy reconciliation required")
+                # Never clear NCP's freeze unless every worker is verified at BASE.
+                self._verify_workers(BASE)
+                for row in later:
+                    if row["delivered"] == 0:
+                        # NCP rejected the activation, so it has no activation to undo.
+                        # Preserve the local rollback/retire receipt outside the outbox.
+                        self.db.execute(
+                            "UPDATE events SET delivered=-1 WHERE id=?", (row["id"],)
+                        )
+            else:
+                raise RuntimeError("manual policy reconciliation required")
             self.db.execute(
                 "UPDATE events SET delivered=-2 WHERE id=?", (event["record_id"],)
             )
-            self._event(key, current["replay"], "observed", None, reason)
+            observed_id = digest([key, rid, "observed"])
+            if (
+                self.db.execute(
+                    "SELECT 1 FROM events WHERE id=?", (observed_id,)
+                ).fetchone()
+                is None
+            ):
+                self._event(key, rid, "observed", None, reason)
 
     def sync(self, owner_session, service_session, owner):
         """Receive through separately connected PolicySessions. Never retain an owner token."""

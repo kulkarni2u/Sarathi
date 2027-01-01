@@ -130,6 +130,8 @@ class BuildHandler:
         finding_verifier_fn=None,
         finding_conflicts_fn=None,
         finding_status_fn=None,
+        reuse_suspended_fn=None,
+        suspend_workspace_fn=None,
     ):
         self.policy_pack = policy_pack
         self.dispatcher = dispatcher
@@ -139,6 +141,8 @@ class BuildHandler:
         self.finding_verifier_fn = finding_verifier_fn
         self.finding_conflicts_fn = finding_conflicts_fn
         self.finding_status_fn = finding_status_fn
+        self.reuse_suspended_fn = reuse_suspended_fn
+        self.suspend_workspace_fn = suspend_workspace_fn
         patterns_policy = WorkflowPatternsPolicy.from_policy_section(
             getattr(policy_pack, "workflow_patterns", {}) or {}
         )
@@ -314,6 +318,8 @@ class BuildHandler:
                 finding_verifier_fn=self.finding_verifier_fn,
                 finding_conflicts_fn=self.finding_conflicts_fn,
                 finding_status_fn=self.finding_status_fn,
+                reuse_suspended_fn=self.reuse_suspended_fn,
+                suspend_workspace_fn=self.suspend_workspace_fn,
             )
         graph_execution = (
             self.graph_executor.execute_some(

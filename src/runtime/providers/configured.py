@@ -10,9 +10,9 @@ import subprocess
 from typing import Any
 
 try:
-    from ..contracts import DispatchRequest, DispatchResponse, build_usage_record
+    from ..contracts import DispatchRequest, DispatchResponse, OutboundRefused, build_usage_record
 except ImportError:
-    from runtime.contracts import DispatchRequest, DispatchResponse, build_usage_record
+    from runtime.contracts import DispatchRequest, DispatchResponse, OutboundRefused, build_usage_record
 
 from .base import ProviderAdapter, ProviderCapabilities
 from .anthropic_sdk import AnthropicSdkProviderAdapter
@@ -193,6 +193,9 @@ class CommandProviderAdapter(ProviderAdapter):
         command = shlex.split(self.command) if isinstance(self.command, str) else list(self.command)
         payload = json.dumps(
             {
+                **({"evidence": request.evidence,
+                    "evidence_required": bool(getattr(request.outbound_check, "required", False))}
+                   if request.evidence else {}),
                 "mode": request.mode,
                 "task_id": request.task_id,
                 "phase": request.phase,
@@ -202,6 +205,8 @@ class CommandProviderAdapter(ProviderAdapter):
                 "constraints": request.constraints,
             }
         )
+        # As the command reads it: in the JSON text the line breaks are escaped.
+        request.checked_outbound("\n".join(str(value) for value in json.loads(payload).values()))
         try:
             completed = subprocess.run(
                 command,
@@ -228,6 +233,9 @@ class CommandProviderAdapter(ProviderAdapter):
             )
         if not isinstance(parsed, dict):
             parsed = {}
+        refused = parsed["artifacts"].get("outbound_refused") if isinstance(parsed.get("artifacts"), dict) else None
+        if request.evidence and isinstance(refused, str) and refused:
+            raise OutboundRefused(refused)
         usage = build_usage_record(
             provider_id=self.name,
             provider_family="command",
@@ -304,6 +312,8 @@ class ConfiguredProviderAdapter(ProviderAdapter):
             )
         try:
             return provider.dispatch(request)
+        except OutboundRefused:
+            raise  # not a failure of the provider: nothing was sent, and no other one may get it
         except Exception as exc:
             return DispatchResponse(
                 success=False,

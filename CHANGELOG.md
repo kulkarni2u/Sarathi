@@ -6,6 +6,22 @@ All notable changes to Sarathi are documented here.
 
 ### Added
 
+- Checked findings now reach the model. Before, a finding was verified and nobody saw it. A
+  Build request, and a graph step that names the finding's source or subject, gets one
+  delimited block: the claim as quoted data, its source, the commit it was checked at and an
+  opaque citation. NCP and the source are asked again right before each send, also before a
+  retry or another provider. The block shares the context budget. A finding listed in
+  `phase8_state["required_finding_ids"]` pauses the task if it fails, is cut off or cannot be
+  confirmed in the final text; without one the task works it out itself. What was verified,
+  delivered and used is recorded separately, by ID and never with the claim.
+- `sarathi shared-reuse status|suspend|resume`, and a suspension for the whole workspace in
+  `.sarathi/shared_reuse.jsonl`. Confirmed wrong reuse, a usable answer that breaks NCP's own
+  rules, or a reviewer's decision against a delivered finding writes one. Every session obeys
+  it at delivery, on resume and before each dispatch or protected write, also for tasks that
+  are created later. Only `resume` with a reason ends it. Before, the rollback knew one task
+  and nothing in production called it.
+- `RepositoryEvidence` keeps what git says about a full commit ID. `HEAD` and the working file
+  are still read for every check.
 - Added the Phase 7.5 pilot (`benchmarks/phase7_5`): a repeatable comparison of
   NCP's fixed and candidate context budgets on 30 frozen small-PR reviews, with
   offline controls, a spending cap and an approval file without which no model

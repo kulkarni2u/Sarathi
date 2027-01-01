@@ -29,7 +29,7 @@ except ImportError:
     _yaml = None  # type: ignore[assignment]
 
 try:
-    from ..contracts import DispatchRequest, DispatchResponse, build_usage_record
+    from ..contracts import DispatchRequest, DispatchResponse, OutboundRefused, build_usage_record
     from ..agent_roles import PHASE_AGENT_ROLE_KEYS
     from ...permissions import PermissionMode
     from ..workspace_evidence import attach_workspace_evidence, snapshot_workspace
@@ -45,7 +45,7 @@ try:
         register_spec,
     )
 except ImportError:
-    from runtime.contracts import DispatchRequest, DispatchResponse, build_usage_record
+    from runtime.contracts import DispatchRequest, DispatchResponse, OutboundRefused, build_usage_record
     from runtime.agent_roles import PHASE_AGENT_ROLE_KEYS
     from permissions import PermissionMode
     from runtime.workspace_evidence import attach_workspace_evidence, snapshot_workspace
@@ -192,7 +192,7 @@ def _build_codex_command(
 
 
 def _run_codex(*, path: str, workspace_root: str, request: DispatchRequest) -> DispatchResponse:
-    prompt = _provider_prompt("codex", request, workspace_root)
+    prompt = outbound_prompt("codex", request, workspace_root)
     with tempfile.NamedTemporaryFile("w+", suffix="-sarathi-codex.txt", delete=False) as handle:
         output_path = Path(handle.name)
     raw_session_id = request.constraints.get("codex_session_id")
@@ -246,7 +246,7 @@ def _run_codex(*, path: str, workspace_root: str, request: DispatchRequest) -> D
 
 
 def _run_copilot(*, path: str, workspace_root: str, request: DispatchRequest) -> DispatchResponse:
-    prompt = _provider_prompt("copilot", request, workspace_root)
+    prompt = outbound_prompt("copilot", request, workspace_root)
     executable = Path(path).name
     if executable == "gh":
         command = [path, "copilot", "--", "-p", prompt]
@@ -289,7 +289,7 @@ def _run_claude(*, path: str, workspace_root: str, request: DispatchRequest) -> 
             workspace_root=workspace_root,
             request=request,
         )
-    prompt = _provider_prompt("claude", request, workspace_root)
+    prompt = outbound_prompt("claude", request, workspace_root)
     # Prompt goes over stdin: argv has a hard size limit (ARG_MAX) and the
     # prompt embeds the full context pack JSON.
     command = [
@@ -418,7 +418,7 @@ def _run_opencode(*, path: str, workspace_root: str, request: DispatchRequest) -
             workspace_root=workspace_root,
             request=request,
         )
-    prompt = _provider_prompt("opencode", request, workspace_root)
+    prompt = outbound_prompt("opencode", request, workspace_root)
     raw_session_id = request.constraints.get("opencode_session_id")
     session_id = raw_session_id if isinstance(raw_session_id, str) and raw_session_id else None
     command = _build_opencode_command(
@@ -952,6 +952,8 @@ def _run_ncp_handoff_dispatch(
     pipeline_id = str(request.constraints.get("ncp_pipeline_id") or f"sarathi_{request.task_id}")
     payload = _summarize_ncp_handoff_payload(provider, request)
     instruction = _provider_handoff_instruction(provider, request)
+    # This route carries no evidence block, so a request that has to have one stops here.
+    request.checked_outbound(instruction + payload)
     token_profile = _ncp_handoff_token_profile(
         provider=provider,
         request=request,
@@ -1239,6 +1241,11 @@ def _ncp_fetch_after_dispatch(
     return response
 
 
+def outbound_prompt(provider: str, request: DispatchRequest, workspace_root: str | None = None) -> str:
+    """The prompt to send now. Raises ``OutboundRefused`` if it must not be sent."""
+    return request.checked_outbound(_provider_prompt(provider, request, workspace_root))
+
+
 def _provider_prompt(provider: str, request: DispatchRequest, workspace_root: str | None = None) -> str:
     ncp_lines = _ncp_prompt_instructions(provider, request, workspace_root)
     evidence_keys = _PHASE_EVIDENCE_KEYS.get(request.phase, [])
@@ -1263,6 +1270,9 @@ def _provider_prompt(provider: str, request: DispatchRequest, workspace_root: st
         lines.append(EXTERNAL_INPUT_SECURITY_RULE)
         lines.append(f"Context Pack: {json.dumps(request.context_pack)}")
         lines.append("Use the context pack as the primary source of task truth instead of reconstructing history.")
+    if request.evidence:
+        lines.append(EXTERNAL_INPUT_SECURITY_RULE)
+        lines.append(request.evidence)
     if request.token_budget is not None:
         lines.append(f"Token Budget: {request.token_budget}")
         lines.append("Prefer concise reasoning and artifact references over verbose restatement.")
@@ -1709,6 +1719,24 @@ def _read_text(path: Path) -> str:
         return ""
 
 
+class _BridgeEvidenceCheck:
+    """In the bridge's own process: whether the prompt that the model gets still holds the evidence.
+
+    The caller has checked the evidence and sent it here as JSON. Only this process sees the prompt.
+    """
+
+    def __init__(self, evidence: str, required: bool) -> None:
+        self.evidence, self.required, self.in_prompt = evidence, required, False
+
+    def __call__(self, text: str) -> str | None:
+        self.in_prompt = text.count(self.evidence) == 1
+        if self.in_prompt:
+            return None
+        if self.required:
+            return "mandatory_evidence_truncated"
+        return "evidence_truncated" if self.evidence.splitlines()[0] in text else None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sarathi native provider bridge")
     parser.add_argument("--provider", required=True)
@@ -1718,6 +1746,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         payload = json.load(sys.stdin)
+        evidence = payload.get("evidence")
+        check = (_BridgeEvidenceCheck(evidence, payload.get("evidence_required") is True)
+                 if isinstance(evidence, str) and evidence else None)
         request = DispatchRequest(
             mode=payload["mode"],
             task_id=payload["task_id"],
@@ -1728,6 +1759,8 @@ def main(argv: list[str] | None = None) -> int:
             constraints=payload.get("constraints", {}),
             timeout_seconds=int(payload.get("timeout_seconds", 300) or 300),
             retry_budget=int(payload.get("retry_budget", 0) or 0),
+            evidence=check.evidence if check is not None else None,
+            outbound_check=check,
         )
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         # Emit a structured failure instead of a stack trace so the caller can
@@ -1740,12 +1773,21 @@ def main(argv: list[str] | None = None) -> int:
             "error": f"Invalid bridge payload on stdin: {type(exc).__name__}: {exc}",
         }))
         return 1
-    response = dispatch_via_cli_bridge(
-        provider=args.provider,
-        path=args.path,
-        workspace_root=args.workspace_root,
-        request=request,
-    )
+    try:
+        response = dispatch_via_cli_bridge(
+            provider=args.provider,
+            path=args.path,
+            workspace_root=args.workspace_root,
+            request=request,
+        )
+    except OutboundRefused as refused:
+        response = DispatchResponse(
+            success=False,
+            artifacts={"provider": args.provider, "outbound_refused": refused.reason_code},
+            error=refused.reason_code,
+        )
+    if check is not None:
+        response.artifacts["evidence_in_prompt"] = check.in_prompt
     print(
         json.dumps(
             {

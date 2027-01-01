@@ -3,11 +3,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import ceil
-from typing import Any, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 
 BudgetState = Literal["ok", "warning", "near_limit", "exhausted", "unknown"]
 UsageSource = Literal["reported", "estimated", "mixed"]
+
+
+class OutboundRefused(RuntimeError):
+    """The final text must not be sent. ``reason_code`` says why; the message holds no content."""
+
+    def __init__(self, reason_code: str) -> None:
+        super().__init__(reason_code)
+        self.reason_code = reason_code
 
 
 @dataclass
@@ -32,6 +40,18 @@ class DispatchRequest:
     # and backfilled by the engine's harness-aware dispatcher wrapper for
     # phase-level dispatch.
     harness_id: str | None = None
+    # Checked findings as one delimited block (see src/ncp_adapter/shared_reuse.py). A field
+    # of its own, so that it is neither kept with the inputs nor cut with the context pack.
+    evidence: str | None = field(default=None, repr=False)
+    # Sees the text that is really sent, each time. Returns why it must not be.
+    outbound_check: Callable[[str], str | None] | None = field(default=None, repr=False, compare=False)
+
+    def checked_outbound(self, text: str) -> str:
+        """Providers pass their final text through this right before they send it."""
+        reason = self.outbound_check(text) if self.outbound_check is not None else None
+        if reason:
+            raise OutboundRefused(reason)
+        return text
 
 
 @dataclass

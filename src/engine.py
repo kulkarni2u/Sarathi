@@ -64,6 +64,7 @@ try:
         CommandRunner,
         DispatchJournal,
         DispatchRequest,
+        OutboundRefused,
         GateEvidencePolicy,
         GateResult,
         PreflightPolicy,
@@ -100,6 +101,7 @@ except ImportError:
         CommandRunner,
         DispatchJournal,
         DispatchRequest,
+        OutboundRefused,
         GateEvidencePolicy,
         GateResult,
         PreflightPolicy,
@@ -130,6 +132,15 @@ try:
         EnvelopeScope,
         derive_usage_breakdown,
     )
+    from .ncp_adapter.shared_reuse import (
+        EVIDENCE_RESERVE_TOKENS,
+        SUSPENDED,
+        CheckedFinding,
+        EvidenceDelivery,
+        EvidencePlan,
+        SharedReuseGate,
+    )
+    from .ncp_adapter.verified_handoffs import DEFAULT_FIXED_CONTEXT_TOKENS, _estimate_tokens
     from .phase7_controls import Phase7FeatureFlags
     from .protected_execution import (
         PAUSE_STOP_REASON,
@@ -155,6 +166,15 @@ except ImportError:
         EnvelopeScope,
         derive_usage_breakdown,
     )
+    from ncp_adapter.shared_reuse import (  # type: ignore[no-redef]
+        EVIDENCE_RESERVE_TOKENS,
+        SUSPENDED,
+        CheckedFinding,
+        EvidenceDelivery,
+        EvidencePlan,
+        SharedReuseGate,
+    )
+    from ncp_adapter.verified_handoffs import DEFAULT_FIXED_CONTEXT_TOKENS, _estimate_tokens  # type: ignore[no-redef]
     from phase7_controls import Phase7FeatureFlags  # type: ignore[import-not-found,no-redef]
     from protected_execution import (  # type: ignore[no-redef]
         PAUSE_STOP_REASON,
@@ -669,6 +689,8 @@ class _HarnessAwareDispatcher:
         # Optional centralized pre-dispatch guard (Phase 4B). When it returns
         # a non-empty reason code, dispatch stops without invoking _base.
         self.pre_dispatch_check: Callable[[DispatchRequest], str | None] | None = None
+        # Puts checked findings into a request, and refuses one that must not be sent (Phase 8).
+        self.evidence: EvidenceDelivery | None = None
 
     def reset_task_state(self) -> None:
         """Clear per-task routing/session state before a new task starts."""
@@ -678,24 +700,43 @@ class _HarnessAwareDispatcher:
         self.fallback_agents = []
         self.harness_id = None
         self.pre_dispatch_check = None
+        self.evidence = None
+
+    @staticmethod
+    def _paused(pause_reason: str) -> Any:
+        try:
+            from .runtime import DispatchResponse
+        except ImportError:
+            from runtime import DispatchResponse  # type: ignore[no-redef]
+        return DispatchResponse(
+            success=False,
+            error=pause_reason,
+            artifacts={
+                "pause_execution": True,
+                "pause_reason": pause_reason,
+                "stop_reason": PAUSE_STOP_REASON,
+            },
+        )
 
     def dispatch(self, request: DispatchRequest) -> Any:
         if self.pre_dispatch_check is not None:
             pause_reason = self.pre_dispatch_check(request)
             if pause_reason:
-                try:
-                    from .runtime import DispatchResponse
-                except ImportError:
-                    from runtime import DispatchResponse  # type: ignore[no-redef]
-                return DispatchResponse(
-                    success=False,
-                    error=pause_reason,
-                    artifacts={
-                        "pause_execution": True,
-                        "pause_reason": pause_reason,
-                        "stop_reason": PAUSE_STOP_REASON,
-                    },
-                )
+                return self._paused(pause_reason)
+        if self.evidence is None:
+            return self._dispatch_checked(request)
+        request, pause_reason = self.evidence.prepare(request)
+        if pause_reason:
+            return self._paused(pause_reason)
+        refused = None
+        try:
+            response = self._dispatch_checked(request)
+        except OutboundRefused as exc:
+            refused, response = exc.reason_code, self._paused(exc.reason_code)
+        pause_reason = self.evidence.finish(request, response, refused)
+        return self._paused(pause_reason) if pause_reason else response
+
+    def _dispatch_checked(self, request: DispatchRequest) -> Any:
         injected_provider = False
         if self.preferred_agent and not request.constraints.get("provider"):
             request = _dc_replace(
@@ -943,6 +984,8 @@ class Engine:
         self.ncp_run_path = self._find_ncp_run_path() if ncp_mode == "direct" else None
 
         self.workspace_root = os.environ.get("SARATHI_WORKDIR", os.getcwd())
+        self._phase8_gate = SharedReuseGate(self.workspace_root)
+        self._phase8_unsaved_suspension = False
         if ncp_enabled is not False and ncp_mode == "direct" and phase8_lifecycle_client is None:
             self._phase8_open_workspace()
 
@@ -981,6 +1024,8 @@ class Engine:
             default_endpoint=self.ncp_endpoint,
             default_mode=self.ncp_mode,
         )
+        if self._phase8_configured:
+            self.protected_gate.reuse_suspended_fn = self._phase8_suspension
 
         if ncp_enabled:
             if not _ncp_explicit:
@@ -1163,6 +1208,8 @@ class Engine:
                 ncp_whisper_router=ncp_whi,
                 ncp_persistence_adapter=ncp_per,
                 live_inputs_fn=self.live_inputs_fn,
+                reuse_suspended_fn=self._phase8_suspension,
+                suspend_workspace_fn=self._phase8_suspend if self._phase8_configured else None,
             ),
             Phase.VERIFY: VerifyHandler(self.policy_pack, self.dispatcher, command_runner=CommandRunner(sandbox=build_sandbox_executor(self.compiled_policy.get("execution") if isinstance(self.compiled_policy, dict) else None))),
             Phase.REVIEW: ReviewHandler(self.policy_pack, self.dispatcher),
@@ -1385,6 +1432,8 @@ class Engine:
     def _clear_protected_dispatch_guard(self) -> None:
         if hasattr(self.dispatcher, "pre_dispatch_check"):
             self.dispatcher.pre_dispatch_check = None
+        if hasattr(self.dispatcher, "evidence"):
+            self.dispatcher.evidence = None
 
     def record_protected_approval(
         self,
@@ -1576,9 +1625,125 @@ class Engine:
         st.setdefault("accepted_finding_ids", [])
         st.setdefault("blocked_finding_ids", [])
         st.setdefault("finding_statuses", {})
+        st.setdefault("required_finding_ids", [])
+        st.setdefault("evidence", [])  # per request: verified, delivered and used IDs, never a claim
         st.setdefault("receipt_ids", [])
         st.setdefault("attempt_count", 0)
         return st
+
+    def _phase8_suspension(self) -> str | None:
+        """Whether shared reuse is suspended here, by this session or by any other. Read every time."""
+        gate = getattr(self, "_phase8_gate", None)
+        if gate is None or not self._phase8_configured:
+            return None
+        return SUSPENDED if self._phase8_unsaved_suspension or gate.active(self._phase8_repository_id) else None
+
+    def _phase8_suspend(self, reason_code: str, *, task: TaskContext | None = None,
+                        finding_id: str | None = None) -> None:
+        """Stop shared reuse in this workspace until a person ends it (``sarathi shared-reuse resume``)."""
+        logger.error("Shared reuse is suspended in this workspace: %s", reason_code)
+        try:
+            self._phase8_gate.suspend(
+                scope=self._phase8_repository_id, reason_code=reason_code,
+                task_id=task.task_id if task is not None else None, finding_id=finding_id)
+        except OSError:
+            self._phase8_unsaved_suspension = True  # at least this process stops
+            logger.exception("The suspension could not be written and holds for this process only")
+
+    def _phase8_install_evidence(self, task: TaskContext) -> None:
+        if not self._phase8_configured or not hasattr(self.dispatcher, "evidence"):
+            return
+        st = self._phase8_ensure_state(task)
+
+        def blocked() -> str | None:
+            protected = (task.protected_state or {}).get("mode") == "protected"
+            if protected or self._phase8_dependencies(task) or st["required_finding_ids"]:
+                return self._phase8_suspension()
+            return None
+
+        def lost(finding_id: str, reason: str, relied_on: bool) -> None:
+            st["accepted_finding_ids"] = [fid for fid in st["accepted_finding_ids"] if fid != finding_id]
+            st["finding_statuses"][finding_id] = reason
+            if relied_on:
+                st["blocked_finding_ids"] = sorted({*st["blocked_finding_ids"], finding_id})
+
+        self.dispatcher.evidence = EvidenceDelivery(
+            recheck=lambda finding_id: self._phase8_recheck(task, finding_id), blocked=blocked, lost=lost,
+            violation=lambda reason, finding_id: self._phase8_suspend(reason, task=task, finding_id=finding_id),
+            record=st["evidence"])
+
+    def _phase8_resolve(self, task: TaskContext, finding_id: str, *, scope: Any,
+                        revision: str | None) -> tuple[Mapping[str, Any], Any, str]:
+        """Ask NCP anew. An answer that breaks NCP's own rules suspends shared reuse."""
+        try:
+            from .ncp_adapter.verified_handoffs import require_usable_finding
+        except ImportError:
+            from ncp_adapter.verified_handoffs import require_usable_finding  # type: ignore[no-redef]
+        st = self._phase8_ensure_state(task)
+        resp = self._phase8_lifecycle_client.resolve_finding(
+            task_handle=str(st["task_handle"]), finding_id=finding_id, workspace_id=scope.workspace_id,
+            project_id=scope.project_id, revision=revision)
+        finding, reason = require_usable_finding(
+            resp, expected_finding_id=finding_id, expected_workspace_id=scope.workspace_id,
+            expected_project_id=scope.project_id, expected_scope=scope)
+        result = resp.get("result") if isinstance(resp.get("result"), Mapping) else {}
+        if finding is None and result.get("usable") is True and reason in (
+                "finding_id_mismatch", "scope_conflict", "finding_expired", "finding_stale",
+                "finding_superseded", "finding_conflict_unresolved", "finding_not_current"):
+            self._phase8_suspend(f"usable_answer_{reason}", task=task, finding_id=finding_id)
+        elif (reason == "finding_superseded" and any(finding_id in entry["delivered"] for entry in st["evidence"])
+                and self._phase8_same_sources(result["finding"])):
+            # A model has worked with it, its source is the same, and a reviewer has decided against it.
+            self._phase8_suspend("delivered_finding_superseded", task=task, finding_id=finding_id)
+        return resp, finding, reason
+
+    def _phase8_same_sources(self, raw: Mapping[str, Any]) -> bool:
+        """False only if git shows that a source has changed: then the finding is old, and was not wrong."""
+        evidence = self._phase8_evidence
+        head = evidence.revision() if evidence is not None else None
+        if evidence is None or head is None:
+            return True
+        return all(evidence._same_file(src.get("ref"), src.get("revision"), head) for src in raw.get("sources") or ())
+
+    def _phase8_scope(self, task: TaskContext) -> Any:
+        st = self._phase8_ensure_state(task)
+        capability = st["findings_capability"]
+        return EnvelopeScope(
+            workspace_id=str(capability["workspace_id"]),
+            project_id=str(capability["project_id"]),
+            pipeline_id=str(st.get("pipeline_id") or f"{st.get('repository_id')}:{task.task_id}"),
+            task_id=task.task_id,
+            run_id=str(st.get("run_id") or "") or "unknown",
+        )
+
+    def _phase8_recheck(self, task: TaskContext, finding_id: str) -> tuple[CheckedFinding | None, str]:
+        """Right before use: NCP's answer for this commit, and the source itself. Both have to agree."""
+        ok, _, reason = self._phase8_register_task(task)
+        st = self._phase8_ensure_state(task)
+        if not ok or not isinstance(st.get("findings_capability"), Mapping):
+            return None, reason if not ok else "capability_unavailable"
+        revision = str(st["revision"])
+        _, finding, reason = self._phase8_resolve(task, finding_id, scope=self._phase8_scope(task), revision=revision)
+        if finding is None:
+            return None, reason
+        if not callable(self._phase8_finding_checker):
+            return None, "local_check_missing"
+        own = self._phase8_evidence is not None and self._phase8_finding_checker == self._phase8_evidence.check
+        if callable(self._phase8_live_revisions_fn) and not own:  # its check reads the revisions itself
+            live = self._phase8_live_revisions_fn(finding) or {}
+            if any(live.get(src.source_id) != src.revision for src in finding.sources):
+                return None, "source_revision_mismatch"
+        check = self._phase8_evidence.check(finding, revision) if own else self._phase8_finding_checker(finding)
+        if check.additional_spend_required or check.provider_calls > 0:
+            return None, "additional_spend_requires_approval"
+        same = all(check.checked_revisions.get(src.source_id) == src.revision for src in finding.sources)
+        if check.decision == "accepted" and check.evidence_refs and same:
+            return CheckedFinding(finding, revision), "ok"
+        if check.decision == "rejected" and check.evidence_refs and same:
+            # It was accepted, its source is the same, and the source says something else.
+            self._phase8_suspend("confirmed_wrong_reuse", task=task, finding_id=finding_id)
+            return None, "claim_mismatch"
+        return None, check.reason or "local_check_inconclusive"
 
     def _phase8_resolve_revision(self, task: TaskContext) -> str | None:
         if self._phase8_evidence is not None:
@@ -1663,24 +1828,15 @@ class Engine:
             return True, [], {}
 
         try:
-            from .ncp_adapter.intelligence_v1 import EnvelopeScope, IntelligenceContractError, parse_ncp_finding_v1
-            from .ncp_adapter.verified_handoffs import require_usable_finding, verify_finding_locally
+            from .ncp_adapter.intelligence_v1 import IntelligenceContractError, parse_ncp_finding_v1
+            from .ncp_adapter.verified_handoffs import verify_finding_locally
         except ImportError:
-            from ncp_adapter.intelligence_v1 import EnvelopeScope, IntelligenceContractError, parse_ncp_finding_v1  # type: ignore[no-redef]
-            from ncp_adapter.verified_handoffs import require_usable_finding, verify_finding_locally  # type: ignore[no-redef]
+            from ncp_adapter.intelligence_v1 import IntelligenceContractError, parse_ncp_finding_v1  # type: ignore[no-redef]
+            from ncp_adapter.verified_handoffs import verify_finding_locally  # type: ignore[no-redef]
 
-        ws = str(findings_cap["workspace_id"])
-        proj = str(findings_cap["project_id"])
         task_handle = str(st["task_handle"])
         run_id = str(st.get("run_id") or "")
-        pipeline_id = str(st.get("pipeline_id") or f"{st.get('repository_id')}:{task.task_id}")
-        recipient_scope = EnvelopeScope(
-            workspace_id=ws,
-            project_id=proj,
-            pipeline_id=pipeline_id,
-            task_id=task.task_id,
-            run_id=run_id or "unknown",
-        )
+        recipient_scope = self._phase8_scope(task)
         eff_rev = revision or self._phase8_resolve_revision(task)
         prev_accepted = set(str(x) for x in st.get("accepted_finding_ids", ()))
         new_accepted: set[str] = set(prev_accepted)
@@ -1689,13 +1845,8 @@ class Engine:
         allowed = True
 
         for raw_fid in dict.fromkeys(str(fid) for fid in finding_ids if str(fid).strip()):
-            resp = lc.resolve_finding(
-                task_handle=task_handle,
-                finding_id=raw_fid,
-                workspace_id=ws,
-                project_id=proj,
-                revision=eff_rev,
-            )
+            resp, usable_finding, usable_reason = self._phase8_resolve(
+                task, raw_fid, scope=recipient_scope, revision=eff_rev)
             if resp.get("status") != "ok":
                 err = resp.get("error") if isinstance(resp.get("error"), Mapping) else {}
                 code = str(err.get("code") or "finding_unavailable")
@@ -1705,13 +1856,6 @@ class Engine:
                     allowed = False
                 continue
 
-            usable_finding, usable_reason = require_usable_finding(
-                resp,
-                expected_finding_id=raw_fid,
-                expected_workspace_id=ws,
-                expected_project_id=proj,
-                expected_scope=recipient_scope,
-            )
             if usable_finding is not None:
                 statuses[raw_fid] = "usable"
                 new_accepted.add(raw_fid)
@@ -1801,20 +1945,8 @@ class Engine:
                 continue
 
             # Re-resolve and require a fresh usable=True before reusing/trusting.
-            recheck = lc.resolve_finding(
-                task_handle=task_handle,
-                finding_id=raw_fid,
-                workspace_id=ws,
-                project_id=proj,
-                revision=eff_rev,
-            )
-            confirmed, confirm_reason = require_usable_finding(
-                recheck,
-                expected_finding_id=raw_fid,
-                expected_workspace_id=ws,
-                expected_project_id=proj,
-                expected_scope=recipient_scope,
-            )
+            _, confirmed, confirm_reason = self._phase8_resolve(
+                task, raw_fid, scope=recipient_scope, revision=eff_rev)
             if confirmed is not None:
                 statuses[raw_fid] = "usable"
                 new_accepted.add(raw_fid)
@@ -1843,10 +1975,11 @@ class Engine:
         st = self._phase8_ensure_state(task)
         st["blocked_finding_ids"] = required
         st["accepted_finding_ids"] = []
-        if not self._phase8_active() or not self._phase8_register_task(task)[0]:
+        if self._phase8_suspension() or not self._phase8_active() or not self._phase8_register_task(task)[0]:
             return False, []
         ok, usable, _ = self._phase8_reconcile_findings(
-            task, finding_ids=required, require_existing_accepted=True,
+            task, finding_ids=required, revision=st["revision"],  # read by the registration just now
+            require_existing_accepted=True,
         )
         return ok and not st["blocked_finding_ids"], usable
 
@@ -1874,6 +2007,26 @@ class Engine:
         if lc is None or not isinstance(getattr(self, "context_adapter", None), NCPContextAdapter):
             return None
         st = self._phase8_ensure_state(task)
+        required_findings = [str(fid) for fid in st["required_finding_ids"]]
+        if self._phase8_suspension():
+            # No shared item at all, not even a second lookup. What needs one waits; the rest works alone.
+            needs = bool(self._phase8_dependencies(task) or required_findings or required_item_ids
+                         or getattr(task, "required_item_ids", None)
+                         or (task.protected_state or {}).get("mode") == "protected")
+            bound = {
+                "allowed": not needs,
+                "blocks_dispatch": needs,
+                "status": "blocked" if needs else "disabled",
+                "reason_code": SUSPENDED,
+                "context_text": "",
+                "receipt_id": None,
+                "delivered_ids": [],
+                "finding_ids": self._phase8_dependencies(task),
+                "verified_finding_ids": [],
+                "attempt_id": None,
+            }
+            task._active_phase8_context = bound
+            return bound
         if task_handle:
             st["task_handle"] = str(task_handle)
         else:
@@ -1895,6 +2048,9 @@ class Engine:
                 }
                 task._active_phase8_context = bound
                 return bound
+
+        # The registration has just read it. A handle from outside says nothing about the commit.
+        revision = self._phase8_resolve_revision(task) if task_handle else str(st["revision"])
 
         # On resume, reauthorize every previously accepted finding BEFORE dispatch.
         if self._phase8_dependencies(task):
@@ -1922,6 +2078,9 @@ class Engine:
         caps = getattr(self, "phase8_capabilities", None) or {}
         eff_req = required_item_ids or tuple(getattr(task, "required_item_ids", ()) or ())
         eff_max_tokens = max_tokens if max_tokens is not None else st.get("max_context_tokens")
+        budget = eff_max_tokens if type(eff_max_tokens) is int and eff_max_tokens > 0 else DEFAULT_FIXED_CONTEXT_TOKENS
+        # One budget for both. Only evidence that the task cannot do without gets room in advance.
+        eff_max_tokens = max(1, budget - EVIDENCE_RESERVE_TOKENS * len(required_findings))
         delivered = self.context_adapter.deliver_lifecycle_context(
             lifecycle_client=lc,
             task_handle=eff_task_handle,
@@ -1930,7 +2089,7 @@ class Engine:
             text=str(getattr(task, "description", "") or ""),
             max_tokens=eff_max_tokens,
             required_item_ids=eff_req,
-            revision=self._phase8_resolve_revision(task),
+            revision=revision,
             profile=str(caps.get("profile") or "legacy"),
             delivery_mode=str(caps.get("delivery") or "manual"),
         )
@@ -1940,20 +2099,31 @@ class Engine:
         usable_findings: list[str] = []
         finding_statuses: dict[str, str] = {}
         finding_allowed = True
-        if delivered.allowed and delivered.finding_ids and isinstance(st.get("findings_capability"), Mapping):
+        wanted = list(dict.fromkeys([*required_findings, *delivered.finding_ids]))
+        if delivered.allowed and wanted and isinstance(st.get("findings_capability"), Mapping):
             finding_allowed, usable_findings, finding_statuses = self._phase8_reconcile_findings(
                 task,
-                finding_ids=delivered.finding_ids,
-                revision=self._phase8_resolve_revision(task),
+                finding_ids=wanted,
+                revision=revision,
                 is_resume=is_resume,
             )
+        finding_reason = "finding_reauthorization_failed"
+        if finding_allowed and not set(required_findings) <= set(usable_findings):
+            finding_allowed, finding_reason = False, "mandatory_evidence_unavailable"
 
         blocks = delivered.blocks_dispatch or (not finding_allowed)
+        desk = getattr(self.dispatcher, "evidence", None)
+        if desk is not None and not blocks:
+            desk.plan = EvidencePlan(
+                attempt_id=attempt_id,
+                finding_ids=tuple(dict.fromkeys([*usable_findings, *st["accepted_finding_ids"]])),
+                required_ids=frozenset(required_findings),
+                tokens_left=max(0, budget - _estimate_tokens(delivered.context_text)))
         bound = {
             "allowed": delivered.allowed and finding_allowed,
             "blocks_dispatch": blocks,
             "status": "blocked" if blocks else delivered.status,
-            "reason_code": "finding_reauthorization_failed" if not finding_allowed else delivered.reason_code,
+            "reason_code": finding_reason if not finding_allowed else delivered.reason_code,
             "context_text": delivered.context_text if not blocks else "",
             "receipt_id": delivered.receipt_id,
             "delivered_ids": list(delivered.delivered_ids),
@@ -2167,6 +2337,8 @@ class Engine:
                 task.stop_reason = PAUSE_STOP_REASON
                 self.persistence.save_task(task)
                 return False, dict(active_p8)
+            if active_p8.get("reason_code") == SUSPENDED:
+                return True, None  # and no other lookup in its place
             if active_p8.get("receipt_id"):
                 return True, {"_active_context": dict(active_p8), "mode": "lifecycle_v1"}
         st = self._phase7_ensure_state(task)
@@ -2460,6 +2632,7 @@ class Engine:
         task.current_phase = Phase.ROUTE
         deadline = time.monotonic() + task_timeout if task_timeout else None
         self._install_protected_dispatch_guard(task, pe_policy, pe_state)
+        self._phase8_install_evidence(task)
         try:
             while task.current_phase is not None and task.current_phase != Phase.LEARN:
                 phase = task.current_phase
@@ -2557,6 +2730,13 @@ class Engine:
                         delattr(task, "_active_phase7_context")
                     if hasattr(task, "_active_phase8_context"):
                         delattr(task, "_active_phase8_context")
+                    if getattr(self.dispatcher, "evidence", None) is not None:
+                        self.dispatcher.evidence.plan = None
+                last = phase_results[-1]
+                if (p8_bound is not None and last.artifacts.get("stop_reason") == PAUSE_STOP_REASON
+                        and last.evidence.get("provider_dispatch") is False):
+                    self._phase8_close_attempt(task, p8_bound, dispatch_status="not_sent", outcome="cancelled")
+                    p8_closed = True
                 if p8_bound is not None and not p8_closed:
                     p8_outcome: Literal["success", "failure", "cancelled", "timed_out", "unknown"] = (
                         "failure" if phase_results[-1].outcome == "fail" else "success"
@@ -2787,6 +2967,7 @@ class Engine:
                 resume_budget.consumed_tokens = prev_consumed
         deadline = time.monotonic() + task_timeout if task_timeout else None
         self._install_protected_dispatch_guard(task, pe_policy, pe_state)
+        self._phase8_install_evidence(task)
         try:
             while task.current_phase is not None and task.current_phase != Phase.LEARN:
                 phase = task.current_phase
@@ -2869,6 +3050,13 @@ class Engine:
                         delattr(task, "_active_phase7_context")
                     if hasattr(task, "_active_phase8_context"):
                         delattr(task, "_active_phase8_context")
+                    if getattr(self.dispatcher, "evidence", None) is not None:
+                        self.dispatcher.evidence.plan = None
+                last = phase_results[-1]
+                if (p8_bound is not None and last.artifacts.get("stop_reason") == PAUSE_STOP_REASON
+                        and last.evidence.get("provider_dispatch") is False):
+                    self._phase8_close_attempt(task, p8_bound, dispatch_status="not_sent", outcome="cancelled")
+                    p8_closed = True
                 if p8_bound is not None and not p8_closed:
                     p8_outcome: Literal["success", "failure", "cancelled", "timed_out", "unknown"] = (
                         "failure" if phase_results[-1].outcome == "fail" else "success"

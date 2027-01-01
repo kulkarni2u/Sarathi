@@ -1,0 +1,38 @@
+[
+  {
+    "id": "inc_r1",
+    "change": "schema",
+    "migration_evidence": false,
+    "skip": false
+  },
+  {
+    "id": "inc_r2",
+    "change": "schema",
+    "migration_evidence": false,
+    "skip": false
+  },
+  {
+    "id": "inc_r3",
+    "change": "schema",
+    "migration_evidence": false,
+    "skip": false
+  },
+  {
+    "id": "good",
+    "change": "schema",
+    "migration_evidence": true,
+    "skip": false
+  },
+  {
+    "id": "docs",
+    "change": "documentation_only",
+    "migration_evidence": false,
+    "skip": false
+  },
+  {
+    "id": "other",
+    "change": "other",
+    "migration_evidence": false,
+    "skip": false
+  }
+]

@@ -137,6 +137,8 @@ class Bench:
         answers: Mapping[str, Mapping[str, Any]],
         journal: Journal,
         cases: Sequence[Case],
+        *,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         simulated = dispatcher.provider == "simulated"
         if simulated != (environment.origin == "simulated"):
@@ -149,7 +151,7 @@ class Bench:
             answers,
             journal,
         )
-        self.protocol = environment.protocol
+        self.protocol, self.clock = environment.protocol, clock
         self.cases = {case.case_id: case for case in cases}
 
     # -- one arm ---------------------------------------------------------
@@ -229,9 +231,9 @@ class Bench:
             entry.update(stopped="interrupted")
             self.journal.finish(entry)
             return entry
-        began = time.monotonic()
+        began = self.clock()
         text, record, meta = self.context(case, spec, variant)
-        planning_ms = (time.monotonic() - began) * 1000
+        planning_ms = (self.clock() - began) * 1000
         if not meta["evidence"]:
             entry.update(
                 stopped=meta.get("pause_reason") or "required_evidence_missing",

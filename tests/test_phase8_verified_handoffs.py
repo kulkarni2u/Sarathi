@@ -540,12 +540,33 @@ def test_f01_f02_f03_resume_and_verification_retry_dedup(tmp_path: Path):
     finding = parse_finding_v1(synth["f04_conflict_250_vs_500"]["finding_250"], expected_scope=scope)
     dedup_path = tmp_path / "ver_dedup.jsonl"
     dedup1 = EnvelopeDeduplicator(state_path=dedup_path)
+    # Matching revisions alone without local_check_fn MUST stay unresolved.
+    ver_nocheck, _ = verify_finding_locally(
+        finding=finding,
+        recipient_scope=scope,
+        verifier_run_id="ver_run_1",
+        finding_id=finding.finding_id,
+        live_source_revisions={"src_schema_cfg": "rev_10"},
+        verification_id="ver_nocheck",
+    )
+    assert ver_nocheck.decision == "unresolved"
+    assert ver_nocheck.reason == "local_check_missing"
+
+    def _local_ok(f):
+        return LocalCheckResult(
+            decision="accepted",
+            evidence_refs=("source:src_schema_cfg@rev_10",),
+            reason="local_evidence_verified",
+            checked_revisions={"src_schema_cfg": "rev_10"},
+        )
+
     ver1, status1 = verify_finding_locally(
         finding=finding,
         recipient_scope=scope,
         verifier_run_id="ver_run_1",
         finding_id=finding.finding_id,
         live_source_revisions={"src_schema_cfg": "rev_10"},
+        local_check_fn=_local_ok,
         deduplicator=dedup1,
         verification_id="ver_1",
         occurred_at="2026-12-31T12:00:00Z",
@@ -561,6 +582,7 @@ def test_f01_f02_f03_resume_and_verification_retry_dedup(tmp_path: Path):
         verifier_run_id="ver_run_1",
         finding_id=finding.finding_id,
         live_source_revisions={"src_schema_cfg": "rev_10"},
+        local_check_fn=_local_ok,
         deduplicator=dedup2,
         verification_id="ver_retry_new_id",
         retry_key=ver1.retry_key,

@@ -49,6 +49,8 @@ from .intelligence_v1 import (
     IntelligenceContractError,
     VerificationV1,
     build_verification_v1_envelope,
+    parse_ncp_finding_v1,
+    parse_ncp_verification_v1,
     redact_trace,
     utc_now_iso,
 )
@@ -551,6 +553,7 @@ class DeliveredContextResult:
     truncated: bool = False
     fallback_independent: bool = False
     replayed: bool = False
+    finding_ids: tuple[str, ...] = ()
 
     def sanitized_summary(self) -> dict[str, Any]:
         return {
@@ -738,10 +741,11 @@ class LifecycleClient:
         revision: str,
         task_id: str,
         host_name: str,
-        host_version: str = "0.3.0",
+        host_version: str | None = "0.3.0",
         modify_input: bool = True,
         report_delivery: bool = True,
         workspace: str | None = None,
+        run_id: str | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
         """Register once per ``(host_name, repository_id, task_id)`` via ``on_task_start``."""
@@ -751,26 +755,53 @@ class LifecycleClient:
             if existing is not None:
                 return {**existing, "reused_registration": True}
 
+        host_info: dict[str, Any] = {
+            "name": host_name,
+            "capabilities": {
+                "modify_input": bool(modify_input),
+                "report_delivery": bool(report_delivery),
+            },
+        }
+        if host_version:
+            host_info["version"] = host_version
         payload: dict[str, Any] = {
             "repository_id": repository_id,
             "revision": revision,
             "task_id": task_id,
-            "host": {
-                "name": host_name,
-                "version": host_version,
-                "capabilities": {
-                    "modify_input": bool(modify_input),
-                    "report_delivery": bool(report_delivery),
-                },
-            },
+            "host": host_info,
         }
         if workspace is not None:
             payload["workspace"] = workspace
+        if run_id is not None:
+            payload["run_id"] = run_id
         resp = self._call("on_task_start", payload, request_id=request_id)
         if resp.get("status") == "ok" and isinstance(resp.get("result"), dict):
             with self._lock:
                 self._registered_harnesses[reg_key] = resp
         return resp
+
+    @staticmethod
+    def findings_capability(start_response: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        """Extract negotiated ``capabilities.findings`` from an ``on_task_start`` response."""
+        if not isinstance(start_response, Mapping) or start_response.get("status") != "ok":
+            return None
+        result = start_response.get("result")
+        if not isinstance(result, Mapping):
+            return None
+        caps = result.get("capabilities")
+        if not isinstance(caps, Mapping):
+            return None
+        findings_cap = caps.get("findings")
+        if not isinstance(findings_cap, Mapping):
+            return None
+        if (
+            findings_cap.get("finding") != 1
+            or findings_cap.get("verification") != 1
+            or not findings_cap.get("workspace_id")
+            or not findings_cap.get("project_id")
+        ):
+            return None
+        return dict(findings_cap)
 
     def prepare_before_model_call(
         self,
@@ -944,6 +975,12 @@ class LifecycleClient:
         receipt_id = str(result["receipt_id"]) if result.get("receipt_id") else None
         status = str(result.get("status") or "empty")
         replayed = bool(resp.get("replayed", False))
+        raw_finding_ids = result.get("finding_ids")
+        finding_ids = (
+            tuple(dict.fromkeys(str(x) for x in raw_finding_ids if isinstance(x, str) and x.strip()))
+            if isinstance(raw_finding_ids, list)
+            else ()
+        )
 
         if status == "degraded":
             if has_required or ncp_explicitly_required:
@@ -958,6 +995,7 @@ class LifecycleClient:
                     blocks_dispatch=True,
                     token_budget=max_tokens,
                     replayed=replayed,
+                    finding_ids=finding_ids,
                 )
             return DeliveredContextResult(
                 allowed=True,
@@ -970,6 +1008,7 @@ class LifecycleClient:
                 token_budget=max_tokens,
                 fallback_independent=True,
                 replayed=replayed,
+                finding_ids=finding_ids,
             )
 
         raw_items = result.get("items")
@@ -1000,6 +1039,7 @@ class LifecycleClient:
                     token_budget=max_tokens,
                     truncated=True,
                     replayed=replayed,
+                    finding_ids=finding_ids,
                 )
             if missing_required:
                 return DeliveredContextResult(
@@ -1014,6 +1054,7 @@ class LifecycleClient:
                     token_budget=max_tokens,
                     truncated=truncated,
                     replayed=replayed,
+                    finding_ids=finding_ids,
                 )
             return DeliveredContextResult(
                 allowed=True,
@@ -1027,6 +1068,7 @@ class LifecycleClient:
                 estimated_tokens=_estimate_tokens(context_text),
                 truncated=truncated,
                 replayed=replayed,
+                finding_ids=finding_ids,
             )
 
         raw_context = str(result.get("context") or "")
@@ -1054,6 +1096,7 @@ class LifecycleClient:
                 blocks_dispatch=True,
                 token_budget=max_tokens,
                 replayed=replayed,
+                finding_ids=finding_ids,
             )
         return DeliveredContextResult(
             allowed=True,
@@ -1066,7 +1109,50 @@ class LifecycleClient:
             token_budget=max_tokens,
             estimated_tokens=_estimate_tokens(raw_context),
             replayed=replayed,
+            finding_ids=finding_ids,
         )
+
+    def resolve_finding(
+        self,
+        *,
+        task_handle: str,
+        finding_id: str,
+        workspace_id: str,
+        project_id: str,
+        revision: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a finding via NCP's ``resolve_finding`` lifecycle event."""
+        payload: dict[str, Any] = {
+            "task_handle": task_handle,
+            "finding_id": finding_id,
+            "workspace_id": workspace_id,
+            "project_id": project_id,
+        }
+        if revision is not None:
+            payload["revision"] = revision
+        return self._call("resolve_finding", payload, request_id=request_id)
+
+    def verify_finding(
+        self,
+        *,
+        task_handle: str,
+        record: VerificationV1 | Mapping[str, Any],
+        revision: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit a strictly validated NCP ``verification.v1`` record via ``verify_finding``."""
+        if isinstance(record, VerificationV1):
+            wire_record = record.to_ncp_record()
+        else:
+            wire_record = parse_ncp_verification_v1(record).to_ncp_record()
+        payload: dict[str, Any] = {
+            "task_handle": task_handle,
+            "record": wire_record,
+        }
+        if revision is not None:
+            payload["revision"] = revision
+        return self._call("verify_finding", payload, request_id=request_id)
 
     def report_after_model_call(
         self,
@@ -1180,8 +1266,61 @@ def sanitize_routing_ref(raw: Mapping[str, Any]) -> dict[str, str]:
     return out
 
 
+def require_usable_finding(
+    resolve_response: Mapping[str, Any] | None,
+    *,
+    expected_finding_id: str,
+    expected_workspace_id: str,
+    expected_project_id: str,
+    expected_scope: EnvelopeScope | None = None,
+) -> tuple[FindingV1 | None, str]:
+    """Validate a fresh NCP ``resolve_finding`` response and accept ONLY ``usable=True``.
+
+    Returns ``(finding, "ok")`` strictly when ``status == "ok"``,
+    ``result.usable is True``, ``result.verified == "accepted"``, the finding
+    matches the expected ID/scope, and its published status is ``"current"``
+    with a non-empty claim and no conflicts/supersession.
+    """
+    if not isinstance(resolve_response, Mapping):
+        return None, "finding_unavailable"
+    if resolve_response.get("status") != "ok":
+        err = resolve_response.get("error") if isinstance(resolve_response.get("error"), Mapping) else {}
+        code = str(err.get("code") or "finding_unavailable")
+        return None, code
+    result = resolve_response.get("result")
+    if not isinstance(result, Mapping):
+        return None, "finding_unavailable"
+    raw_finding = result.get("finding")
+    if not isinstance(raw_finding, Mapping):
+        return None, "finding_unavailable"
+    try:
+        finding = parse_ncp_finding_v1(raw_finding, expected_scope=expected_scope)
+    except IntelligenceContractError:
+        return None, "invalid_finding_record"
+    if finding.finding_id != expected_finding_id:
+        return None, "finding_id_mismatch"
+    if (
+        finding.scope.workspace_id != expected_workspace_id
+        or finding.scope.project_id != expected_project_id
+    ):
+        return None, "scope_conflict"
+    if finding.status == "expired":
+        return None, "finding_expired"
+    if finding.status == "stale":
+        return None, "finding_stale"
+    if finding.status == "superseded" or finding.superseded_by is not None:
+        return None, "finding_superseded"
+    if finding.status == "unresolved" or finding.conflicts_with:
+        return None, "finding_conflict_unresolved"
+    if finding.status != "current" or finding.claim is None or not finding.claim.strip():
+        return None, "finding_not_current"
+    if result.get("usable") is not True or result.get("verified") != "accepted":
+        return None, "finding_not_usable"
+    return finding, "ok"
+
+
 class VerifiedFindingCache:
-    """In-memory finding cache that ALWAYS rechecks auth, workspace, revocation, and expiry on hit."""
+    """In-memory finding cache that ALWAYS rechecks auth, workspace, revocation, expiry, and usable=true."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -1213,13 +1352,15 @@ class VerifiedFindingCache:
         recipient_project_id: str,
         authorized: bool = True,
         live_status_fn: Callable[[str, str], str | None] | None = None,
+        live_resolve_fn: Callable[[str, str, str], Mapping[str, Any]] | None = None,
+        require_usable: bool = False,
         now_iso: str | None = None,
     ) -> tuple[FindingV1 | None, str]:
         """Resolve a finding on a warm-cache hit, failing closed with zero private metadata.
 
         Always returns ``(None, reason_code)`` when denied, cross-workspace,
-        revoked, expired, disputed, superseded, or unavailable — revealing NO
-        claim, source, or private metadata.
+        revoked, expired, stale, pending, disputed, unresolved, uncertain,
+        superseded, not ``usable=true`` on a fresh resolve, or unavailable.
         """
         ref = sanitize_routing_ref(routing_ref)
         if not authorized:
@@ -1231,13 +1372,32 @@ class VerifiedFindingCache:
             if key in self._revoked:
                 return None, "finding_revoked"
             cached = self._entries.get(key)
+        if live_resolve_fn is not None:
+            fresh_resp = live_resolve_fn(ref["workspace_id"], ref["project_id"], ref["finding_id"])
+            fresh_finding, fresh_reason = require_usable_finding(
+                fresh_resp,
+                expected_finding_id=ref["finding_id"],
+                expected_workspace_id=recipient_workspace_id,
+                expected_project_id=recipient_project_id,
+            )
+            if fresh_finding is None:
+                if fresh_reason in ("finding_revoked", "finding_unavailable"):
+                    self.revoke(ref["workspace_id"], ref["finding_id"])
+                return None, fresh_reason
+            if fresh_finding.is_expired(now_iso=now_iso):
+                return None, "finding_expired"
+            self.put(fresh_finding)
+            return fresh_finding, "ok"
+        if require_usable:
+            return None, "fresh_resolve_required"
         if cached is None:
             return None, "finding_not_found"
         if cached.status == "revoked":
             self.revoke(ref["workspace_id"], ref["finding_id"])
             return None, "finding_revoked"
-        if cached.status in ("disputed", "superseded"):
-            return None, f"finding_{cached.status}"
+        eligible, elig_reason = cached.is_eligible_for_local_verification(now_iso=now_iso)
+        if not eligible:
+            return None, elig_reason
         if live_status_fn is not None:
             live_status = live_status_fn(ref["workspace_id"], ref["finding_id"])
             if live_status == "revoked":
@@ -1247,8 +1407,12 @@ class VerifiedFindingCache:
                 return None, "finding_expired"
             if live_status == "denied":
                 return None, "access_denied"
-            if live_status != "active":
-                return None, f"finding_{live_status}" if isinstance(live_status, str) and live_status else "finding_unavailable"
+            if live_status not in ("active", "current"):
+                return None, (
+                    f"finding_{live_status}"
+                    if isinstance(live_status, str) and live_status
+                    else "finding_unavailable"
+                )
         if cached.is_expired(now_iso=now_iso):
             return None, "finding_expired"
         return cached, "ok"
@@ -1285,13 +1449,19 @@ def verify_finding_locally(
 ) -> tuple[VerificationV1, str]:
     """Perform recipient-side local verification and return ``(verification.v1, dedup_status)``.
 
-    Never makes paid/provider calls by default. If ``local_check_fn`` signals
-    ``additional_spend_required=True``, returns ``decision="unresolved"`` to
-    seek explicit approval. Persists stable retry keys via ``deduplicator``.
+    Never accepts a finding on matching revisions alone:
+    - Requires a current/active eligible finding (rejects ``revoked``, ``expired``,
+      ``stale``, ``superseded``; pauses/returns ``unresolved`` on ``pending``,
+      ``disputed``, ``unresolved``, ``uncertain``, or ``conflicts_with``).
+    - Requires verifier independence (``origin_run_id != verifier_run_id``).
+    - Requires ``local_check_fn`` to independently check the claim and return
+      non-empty ``evidence_refs`` plus complete matching ``checked_revisions``.
+    - Missing proof stays ``unresolved``. Never makes paid/provider calls by default.
     """
     eff_revs: dict[str, str] = {}
     eff_refs: list[str] = []
     additional_spend = False
+    emit_ncp_v1 = bool(finding is not None and finding.wire_format == "ncp_v1")
 
     if not authorized:
         decision: Literal["accepted", "rejected", "unresolved"] = "rejected"
@@ -1312,73 +1482,117 @@ def verify_finding_locally(
         decision = "rejected"
         reason = "scope_conflict"
     elif any(
-        src.scope not in (recipient_scope.workspace_id, recipient_scope.project_id, recipient_scope.pipeline_id)
+        src.scope is not None
+        and src.scope not in (recipient_scope.workspace_id, recipient_scope.project_id, recipient_scope.pipeline_id)
         for src in finding.sources
     ):
         decision = "rejected"
         reason = "source_scope_conflict"
-    elif finding.is_expired(now_iso=now_iso):
+    elif finding.origin_run_id == verifier_run_id:
         decision = "rejected"
-        reason = "finding_expired"
-    elif live_source_revisions is None:
-        # Fail closed: cannot verify a finding without reading live source revisions.
-        decision = "unresolved"
-        reason = "source_revision_unavailable"
+        reason = "not_independent"
     else:
-        # Check live source revisions before accepting.
-        mismatch = False
-        missing_rev = False
-        for src in finding.sources:
-            if src.source_id not in live_source_revisions:
-                missing_rev = True
+        eligible, elig_reason = finding.is_eligible_for_local_verification(now_iso=now_iso)
+        if not eligible:
+            if elig_reason in ("finding_revoked", "finding_expired", "finding_stale", "finding_superseded"):
+                decision = "rejected"
             else:
-                live_rev = str(live_source_revisions[src.source_id])
-                eff_revs[src.source_id] = live_rev
-                if live_rev != src.revision:
-                    mismatch = True
-        if mismatch:
-            decision = "rejected"
-            reason = "source_revision_mismatch"
-        elif missing_rev:
+                decision = "unresolved"
+            reason = elig_reason
+        elif not finding.sources:
+            decision = "unresolved"
+            reason = "source_revision_unavailable"
+        elif live_source_revisions is None:
+            # Fail closed: cannot verify a finding without reading live source revisions.
             decision = "unresolved"
             reason = "source_revision_unavailable"
         else:
-            conflict_ok = True
-            if conflicting_findings:
-                conflict = resolve_finding_conflict([finding, *conflicting_findings], now_iso=now_iso)
-                if conflict.has_unresolved_conflict:
-                    decision = "unresolved"
-                    reason = "unresolved_conflict_human_review_required"
-                    conflict_ok = False
-                elif conflict.winning_finding_id != finding.finding_id:
-                    decision = "rejected"
-                    reason = "superseded_by_proven_finding"
-                    conflict_ok = False
+            mismatch = False
+            missing_rev = False
+            for src in finding.sources:
+                if src.source_id not in live_source_revisions:
+                    missing_rev = True
                 else:
-                    eff_refs.append(f"finding:{finding.finding_id}")
-
-            if conflict_ok:
-                if local_check_fn is not None:
-                    local = local_check_fn(finding)
-                    if local.additional_spend_required or local.provider_calls > 0:
+                    live_rev = str(live_source_revisions[src.source_id])
+                    eff_revs[src.source_id] = live_rev
+                    if live_rev != src.revision:
+                        mismatch = True
+            if mismatch:
+                decision = "rejected"
+                reason = "source_revision_mismatch"
+            elif missing_rev:
+                decision = "unresolved"
+                reason = "source_revision_unavailable"
+            else:
+                conflict_ok = True
+                if conflicting_findings:
+                    conflict = resolve_finding_conflict([finding, *conflicting_findings], now_iso=now_iso)
+                    if conflict.has_unresolved_conflict:
                         decision = "unresolved"
-                        reason = _sanitize_reason(
-                            local.reason or "additional_spend_requires_approval"
-                        )
-                        additional_spend = True
-                        eff_refs.extend(local.evidence_refs)
+                        reason = "unresolved_conflict_human_review_required"
+                        conflict_ok = False
+                    elif conflict.winning_finding_id != finding.finding_id:
+                        decision = "rejected"
+                        reason = "superseded_by_proven_finding"
+                        conflict_ok = False
                     else:
-                        decision = local.decision
-                        reason = _sanitize_reason(local.reason)
-                        eff_refs.extend(local.evidence_refs)
-                        if local.checked_revisions:
-                            eff_revs.update(local.checked_revisions)
-                else:
-                    decision = "accepted"
-                    reason = "supersession_proven" if conflicting_findings else "local_evidence_verified"
-                    eff_refs.extend(f"source:{s.source_id}@{s.revision}" for s in finding.sources)
+                        eff_refs.append(f"finding:{finding.finding_id}")
+
+                if conflict_ok:
+                    if local_check_fn is None:
+                        # Matching revisions alone never prove the claim.
+                        decision = "unresolved"
+                        reason = "local_check_missing"
+                    else:
+                        local = local_check_fn(finding)
+                        if local.additional_spend_required or local.provider_calls > 0:
+                            decision = "unresolved"
+                            reason = _sanitize_reason(
+                                local.reason or "additional_spend_requires_approval"
+                            )
+                            additional_spend = True
+                            eff_refs.extend(local.evidence_refs)
+                        else:
+                            if local.checked_revisions:
+                                for sid, rev in local.checked_revisions.items():
+                                    eff_revs[str(sid)] = str(rev)
+                            eff_refs.extend(local.evidence_refs)
+                            if local.decision == "accepted":
+                                # Verify complete matching checked revisions and non-empty proof.
+                                checked_mismatch = any(
+                                    src.source_id in local.checked_revisions
+                                    and str(local.checked_revisions[src.source_id]) != src.revision
+                                    for src in finding.sources
+                                ) or any(
+                                    str(live_source_revisions[src.source_id]) != eff_revs.get(src.source_id)
+                                    for src in finding.sources
+                                )
+                                if checked_mismatch:
+                                    decision = "rejected"
+                                    reason = "source_revision_mismatch"
+                                elif not any(str(r).strip() for r in local.evidence_refs):
+                                    decision = "unresolved"
+                                    reason = "missing_evidence_refs"
+                                elif any(src.source_id not in eff_revs for src in finding.sources):
+                                    decision = "unresolved"
+                                    reason = "source_revision_unavailable"
+                                else:
+                                    decision = "accepted"
+                                    reason = _sanitize_reason(local.reason or "local_evidence_verified")
+                            else:
+                                decision = local.decision
+                                reason = _sanitize_reason(local.reason or "local_check_inconclusive")
 
     eff_id = verification_id or f"ver_{uuid.uuid4().hex[:16]}"
+    use_ncp_wire = emit_ncp_v1 and not additional_spend
+    clean_reason = _sanitize_reason(reason)
+    if use_ncp_wire:
+        import re as _re
+
+        clean_reason = _re.sub(r"[^a-z0-9]+", "_", clean_reason.lower()).strip("_")
+        if not clean_reason or not clean_reason[0].isalpha():
+            clean_reason = "check_" + clean_reason
+        clean_reason = clean_reason[:64].rstrip("_") or "verification_checked"
     ver = build_verification_v1_envelope(
         verification_id=eff_id,
         scope=recipient_scope,
@@ -1386,11 +1600,12 @@ def verify_finding_locally(
         checked_revisions=eff_revs,
         verifier_run_id=verifier_run_id,
         evidence_refs=eff_refs,
-        reason=_sanitize_reason(reason),
+        reason=clean_reason,
         decision=decision,
         retry_key=retry_key,
         additional_spend_required=additional_spend,
         occurred_at=occurred_at,
+        wire_format="ncp_v1" if use_ncp_wire else "legacy_synthetic",
     )
     if deduplicator is not None:
         dedup = deduplicator.register(ver.envelope)
@@ -1431,7 +1646,7 @@ class ConflictResolution:
 def _typed_value_key(finding: FindingV1) -> tuple[str, Any]:
     if finding.value is not None:
         return (type(finding.value).__name__, finding.value)
-    return ("claim", finding.claim.strip())
+    return ("claim", (finding.claim or "").strip())
 
 
 def _proof_score(finding: FindingV1) -> tuple[int, int, int, str]:
@@ -1439,7 +1654,7 @@ def _proof_score(finding: FindingV1) -> tuple[int, int, int, str]:
         int(finding.authority_proven),
         int(finding.scope_proven),
         int(finding.effective_time_proven),
-        finding.effective_at,
+        finding.effective_at or "",
     )
 
 
@@ -1452,7 +1667,7 @@ def resolve_finding_conflict(
 
     - Rejects mixing findings across different ``workspace_id``/``project_id``
       or distinct non-empty ``subject_key``s.
-    - Excludes revoked, superseded, and expired findings from active consensus.
+    - Excludes revoked, superseded, stale, uncertain, and expired findings from active consensus.
     - Deduplicates reports sharing the same scoped source(s) & revision(s) via
       ``source_origin_key()``, preferring the highest-proven record.
     - Compares values with typed keys so ``True`` never equals ``1`` and
@@ -1467,7 +1682,7 @@ def resolve_finding_conflict(
     active = [
         f
         for f in findings
-        if f.status not in ("revoked", "superseded") and not f.is_expired(now_iso=now_iso)
+        if f.status not in ("revoked", "superseded", "stale", "uncertain") and not f.is_expired(now_iso=now_iso)
     ]
     if not active:
         return ConflictResolution(

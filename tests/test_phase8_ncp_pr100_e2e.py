@@ -51,7 +51,6 @@ from src.ncp_adapter.intelligence_v1 import (
     parse_phase8_record,
 )
 from src.ncp_adapter.verified_handoffs import (
-    LifecycleClient,
     LocalCheckResult,
     VerifiedFindingCache,
     require_usable_finding,
@@ -463,14 +462,14 @@ def _pgvector_available() -> bool:
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "pgvector_redis"])
-def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: str):
+def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: str, monkeypatch, record_property):
     if not _ncp_has_findings_lifecycle():
         pytest.skip("Installed NCP does not yet include Phase 8A ResolveFinding/VerifyFinding")
     if backend == "pgvector_redis" and not _pgvector_available():
         pytest.skip("Set SARATHI_NCP_PGVECTOR_DSN and SARATHI_NCP_REDIS_URL with psycopg/redis installed")
 
     from ncp.config import load_config
-    from ncp.lifecycle import Ledger, LifecycleService
+    from ncp.lifecycle import LifecycleService
     from ncp.lifecycle.review import Review
     from ncp.lifecycle.setup import set_up
     from ncp.principals import hash_token
@@ -498,7 +497,7 @@ def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: st
             f"{extra_store}"
             '[embedding]\nenabled = false\n'
             '[experience]\nprofile = "standard"\n'
-            '[lifecycle]\nenabled = true\nrepository_id = "payments"\nprincipal = "harness-a"\n'
+            '[lifecycle]\nenabled = true\nrepository_id = "payments"\nprincipal = "harness-b"\n'
             'verified_findings = true\n'
             '[intelligence]\nenabled = true\nworkspace_id = "w1"\nproject_id = "demo"\n'
             '[principals.harness-a]\nagent_id = "harness-a"\n'
@@ -559,44 +558,20 @@ def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: st
         # Record all lifecycle events sent by Engine.run_task as harness-b.
         trace: list[dict[str, Any]] = []
 
-        def _harness_b_handler(req: dict[str, Any]) -> dict[str, Any]:
-            resp = svc.handle(req, principal="harness-b")
+        # Observe actual SDK calls without supplying a client, revision, or evidence callbacks.
+        original_handle = LifecycleService.handle
+
+        def observed_handle(service, req, **kwargs):
+            resp = original_handle(service, req, **kwargs)
             trace.append({"event": req["event"], "request": req, "response": resp})
             return resp
 
+        monkeypatch.setattr(LifecycleService, "handle", observed_handle)
+        monkeypatch.chdir(repo_root)
+        monkeypatch.delenv("SARATHI_WORKDIR", raising=False)
         fake_disp = _FakeZeroToolDispatcher()
-        lc_client = LifecycleClient(handler=_harness_b_handler)
-
-        def _live_revs(finding: Any) -> dict[str, str]:
-            return {src.source_id: rev for src in finding.sources}
-
-        def _local_check(finding: Any) -> LocalCheckResult:
-            text = (repo_root / "config/topics.toml").read_text(encoding="utf-8")
-            ok = "events_partitions = 250" in text
-            return LocalCheckResult(
-                decision="accepted" if ok else "rejected",
-                evidence_refs=("file:config/topics.toml",),
-                reason="source_read" if ok else "claim_mismatch",
-                checked_revisions={src.source_id: rev for src in finding.sources},
-            )
-
-        engine = Engine(
-            policy_pack_path=str(pack_dir),
-            dispatcher=fake_disp,
-            ncp_enabled=True,
-            ncp_mode="mcp",
-            phase8_lifecycle_client=lc_client,
-            phase8_repository_id="payments",
-            phase8_revision=rev,
-            phase8_finding_checker=_local_check,
-            phase8_live_revisions_fn=_live_revs,
-            phase8_host_name="sarathi-b",
-        )
-        from src.engine import PersistenceManager
-
-        task_dir = tmp_path / f"tasks_{backend}"
-        engine.persistence = PersistenceManager(storage_path=task_dir)
-        engine.workspace_root = str(repo_root)
+        engine = Engine(policy_pack_path=str(pack_dir), dispatcher=fake_disp)
+        assert engine.phase8_capabilities["delivery"] == "automatic"
         # Normal Engine.run_task executes ROUTE -> BUILD -> VERIFY -> LEARN.
         task = TaskContext(
             task_id="PAY-204",
@@ -604,14 +579,14 @@ def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: st
             complexity=Complexity.LOW,
             task_class=TaskClass.BUILD if hasattr(TaskClass, "BUILD") else TaskClass.ANALYSIS,
         )
-        # Force BUILD phase execution in the normal Engine.run_task loop.
-        engine._should_skip_phase = lambda _t, _p: False  # type: ignore[method-assign]
         finished = engine.run_task(task)
         assert finished.stop_reason is None
         assert finished.current_phase is None
 
         events = [e["event"] for e in trace]
         assert events[0] == "on_task_start"
+        assert trace[0]["request"]["payload"]["revision"] == rev
+        assert trace[0]["response"]["result"]["principal"] == "harness-b"
         assert trace[0]["response"]["result"]["capabilities"]["findings"]["finding"] == 1
         # Exactly one before_model_call delivery for BUILD.
         assert events.count("before_model_call") == 1
@@ -650,42 +625,37 @@ def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: st
         review = Review(svc.knowledge, "rita")
         review.revoke(finding_id)
 
-        store2 = create_store(config)
-        svc2 = LifecycleService(config, store2)
-        trace2: list[dict[str, Any]] = []
+        for attempt in (1, 2):
+            trace.clear()
+            provider = _FakeZeroToolDispatcher()
+            restarted = Engine(policy_pack_path=str(pack_dir), dispatcher=provider)
+            reloaded = restarted.persistence.load_task("PAY-204")
+            assert reloaded is not None
+            if attempt == 1:
+                reloaded.current_phase = Phase.BUILD
+                reloaded.phase_results = [pr for pr in reloaded.phase_results if pr.phase == Phase.ROUTE]
+            else:
+                assert reloaded.phase8_state["blocked_finding_ids"] == [finding_id]
 
-        def _handler_after_restart(req: dict[str, Any]) -> dict[str, Any]:
-            resp = svc2.handle(req, principal="harness-b")
-            trace2.append({"event": req["event"], "request": req, "response": resp})
-            return resp
+            # Any dependent phase (including a write) would pass this boundary.
+            def forbidden_phase(*args, **kwargs):
+                pytest.fail("revoked dependency reached phase execution")
 
-        engine2 = Engine(
-            policy_pack_path=str(pack_dir),
-            dispatcher=_FakeZeroToolDispatcher(),
-            ncp_enabled=True,
-            ncp_mode="mcp",
-            phase8_lifecycle_client=LifecycleClient(handler=_handler_after_restart),
-            phase8_repository_id="payments",
-            phase8_revision=rev,
-            phase8_finding_checker=None,  # No fresh check!
-            phase8_live_revisions_fn=None,
-            phase8_host_name="sarathi-b",
-        )
-        engine2.persistence = PersistenceManager(storage_path=task_dir)
-        engine2.workspace_root = str(repo_root)
-        reloaded = engine2.persistence.load_task("PAY-204")
-        assert reloaded is not None
-        reloaded.current_phase = Phase.BUILD
-        reloaded.phase_results = [pr for pr in reloaded.phase_results if pr.phase == Phase.ROUTE]
-        paused = engine2.resume_task(reloaded)
-        assert paused.stop_reason == PAUSE_STOP_REASON
-        assert finding_id not in (paused.phase8_state or {}).get("accepted_finding_ids", [])
-        assert any(e["event"] == "resolve_finding" for e in trace2)
-        resolve_after_revoke = next(e["response"] for e in trace2 if e["event"] == "resolve_finding")
-        assert resolve_after_revoke["status"] == "error"
-        assert resolve_after_revoke["error"]["code"] == "finding_unavailable"
-        # No acceptance without a fresh check!
-        assert not any(e["event"] == "verify_finding" for e in trace2)
+            monkeypatch.setattr(restarted, "_execute_phase", forbidden_phase)
+            monkeypatch.setattr(restarted, "_execute_phase_with_recovery", forbidden_phase)
+            paused = restarted.resume_task(reloaded)
+            assert paused.stop_reason == PAUSE_STOP_REASON
+            assert paused.phase8_state["accepted_finding_ids"] == []
+            assert paused.phase8_state["blocked_finding_ids"] == [finding_id]
+            assert provider.calls == []
+            assert all(e["event"] in ("on_task_start", "resolve_finding") for e in trace)
+            denied = [e["response"] for e in trace if e["event"] == "resolve_finding"]
+            assert len(denied) == 1 and denied[0]["status"] == "error"
+            assert denied[0]["error"]["code"] == "finding_unavailable"
+            record_property(f"restart_{attempt}", json.dumps({
+                "events": [e["event"] for e in trace], "reason": denied[0]["error"]["code"],
+                "paused": True, "blocked": 1, "dispatches": len(provider.calls), "dependent_writes": 0,
+            }))
     finally:
         if pg_schema and pg_dsn and redis_url:
             import psycopg
@@ -699,3 +669,32 @@ def test_engine_run_task_real_ncp_full_lifecycle_e2e(tmp_path: Path, backend: st
                     rclient.delete(key)
             finally:
                 rclient.close()
+
+
+def test_configured_workspace_missing_ledger_preserves_dependency(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SARATHI_WORKDIR", raising=False)
+    pack = _write_minimal_policy_pack(tmp_path)
+    config = tmp_path / ".ncp" / "config.toml"
+    config.parent.mkdir()
+    standard = (
+        '[experience]\nprofile = "standard"\n[lifecycle]\nenabled = true\n'
+        'repository_id = "payments"\nprincipal = "harness-b"\n'
+    )
+    config.write_text(standard)
+    provider = _FakeZeroToolDispatcher()
+    engine = Engine(policy_pack_path=str(pack), dispatcher=provider)
+    assert engine.phase8_capabilities["reason_code"] == "lifecycle_unavailable"
+    task = TaskContext(task_id="blocked", description="needs prior evidence")
+    task.phase8_state = {"accepted_finding_ids": ["dependency"]}
+    engine.persistence.save_task(task)
+    for enabled in (None, False):
+        restarted = Engine(policy_pack_path=str(pack), dispatcher=provider, ncp_enabled=enabled)
+        saved = restarted.persistence.load_task("blocked")
+        assert restarted._phase8_pause_if_blocked(saved, Phase.BUILD)
+        assert saved.phase8_state["blocked_finding_ids"] == ["dependency"]
+        assert saved.phase8_state["accepted_finding_ids"] == []
+    assert not provider.calls
+    assert config.read_text() == standard
+    config.write_text(standard.replace("standard", "legacy"))
+    assert not Engine(policy_pack_path=str(pack), dispatcher=provider)._phase8_active()

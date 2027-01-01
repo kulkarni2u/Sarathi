@@ -1385,3 +1385,33 @@ def test_nirnaya_p0_production_wiring_cli_build_engine_and_graph(tmp_path: Path)
     assert rt.shared_reuse_enabled is False
     assert isinstance(rt._alert_deduplicator, CrossSurfaceAlertDeduplicator)
 
+
+
+def test_lifecycle_registration_only_reuses_active_matching_runs():
+    starts = []
+
+    def handler(req):
+        if req["event"] == "on_task_complete":
+            return {"status": "ok", "result": {}}
+        assert req["event"] == "on_task_start"
+        starts.append(req["payload"])
+        return {"status": "ok", "result": {"task_handle": f"handle-{len(starts)}"}}
+
+    client = LifecycleClient(handler=handler)
+
+    def register(run_id, revision, workspace="/repo"):
+        result = client.register_harness(
+            repository_id="repo", task_id="same", host_name="sarathi",
+            run_id=run_id, revision=revision * 40, workspace=workspace,
+        )
+        return result["result"]["task_handle"]
+
+    assert register("A", "a") == register("A", "a") == "handle-1"
+    client.complete_task(task_handle="handle-1", outcome="success")
+    assert register("B", "b") == "handle-2"
+    assert register("B", "c") == register("B", "c") == "handle-3"
+    assert register("B", "c", "/other") == "handle-4"
+    assert register("C", "c", "/other") == "handle-5"
+    assert register(None, "c") == register(None, "c") == "handle-6"
+    client.complete_task(task_handle="handle-6", outcome="success")
+    assert register(None, "c") == "handle-7"

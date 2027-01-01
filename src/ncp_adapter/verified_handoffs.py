@@ -31,6 +31,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import tomllib
 import subprocess
 import tempfile
 import threading
@@ -658,7 +660,7 @@ class LifecycleClient:
         self._stdio_command = list(stdio_command) if stdio_command else None
         self.timeout_seconds = max(0.1, float(timeout_seconds))
         self._lock = threading.Lock()
-        self._registered_harnesses: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._registered_harnesses: dict[tuple[Any, ...], dict[str, Any]] = {}
 
     def _call(self, event: str, payload: dict[str, Any], *, request_id: str | None = None) -> dict[str, Any]:
         req = {
@@ -748,13 +750,9 @@ class LifecycleClient:
         run_id: str | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
-        """Register once per ``(host_name, repository_id, task_id)`` via ``on_task_start``."""
-        reg_key = (host_name, repository_id, task_id)
-        with self._lock:
-            existing = self._registered_harnesses.get(reg_key)
-            if existing is not None:
-                return {**existing, "reused_registration": True}
-
+        """Reuse only an active registration with identical run and binding."""
+        reg_key = (host_name, repository_id, task_id, run_id, workspace, revision,
+                   host_version, modify_input, report_delivery)
         host_info: dict[str, Any] = {
             "name": host_name,
             "capabilities": {
@@ -774,11 +772,18 @@ class LifecycleClient:
             payload["workspace"] = workspace
         if run_id is not None:
             payload["run_id"] = run_id
-        resp = self._call("on_task_start", payload, request_id=request_id)
-        if resp.get("status") == "ok" and isinstance(resp.get("result"), dict):
-            with self._lock:
+        with self._lock:
+            existing = self._registered_harnesses.get(reg_key)
+            if existing is not None:
+                return {**existing, "reused_registration": True}
+            resp = self._call("on_task_start", payload, request_id=request_id)
+            if resp.get("status") == "ok" and isinstance(resp.get("result"), dict):
+                # Rebinding the same run retires its previous registration.
+                for key in list(self._registered_harnesses):
+                    if key[:4] == reg_key[:4]:
+                        del self._registered_harnesses[key]
                 self._registered_harnesses[reg_key] = resp
-        return resp
+            return resp
 
     @staticmethod
     def findings_capability(start_response: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -1197,15 +1202,16 @@ class LifecycleClient:
         request_id: str | None = None,
     ) -> dict[str, Any]:
         """Emit ``on_task_complete`` with bounded, redacted findings."""
-        return self._call(
-            "on_task_complete",
-            {
-                "task_handle": task_handle,
-                "outcome": outcome,
-                "findings": [dict(f) for f in findings],
-            },
-            request_id=request_id,
-        )
+        with self._lock:
+            # Even an ambiguous timeout may mean the server closed the handle.
+            for key, registration in list(self._registered_harnesses.items()):
+                if registration["result"].get("task_handle") == task_handle:
+                    del self._registered_harnesses[key]
+            return self._call(
+                "on_task_complete",
+                {"task_handle": task_handle, "outcome": outcome, "findings": [dict(f) for f in findings]},
+                request_id=request_id,
+            )
 
     def report_repository_change(
         self,
@@ -2020,3 +2026,76 @@ def summarize_phase8_metrics(
         "skips": skips,
         "passed": passed,
     }
+
+
+class RepositoryEvidence:
+    """Check integer TOML facts against a clean tracked file, without model calls."""
+
+    def __init__(self, root: Path):
+        self.root = root.resolve()
+
+    def _git(self, *args: str) -> bytes:
+        return subprocess.run(
+            ["git", *args], cwd=self.root, check=True, capture_output=True, timeout=5,
+        ).stdout
+
+    def revision(self) -> str | None:
+        try:
+            head = self._git("rev-parse", "--verify", "HEAD").decode("ascii").strip()
+            return head if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) else None
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return None
+
+    def live_revisions(self, finding: FindingV1) -> dict[str, str]:
+        head = self.revision()
+        if not head:
+            return {}
+        return {src.source_id: head for src in finding.sources if src.kind == "file"}
+
+    def check(self, finding: FindingV1) -> LocalCheckResult:
+        unknown = LocalCheckResult("unresolved", (), "unsupported_local_evidence")
+        # Never infer the meaning of free prose. Support exact assignment and
+        # count statements only, with the key independently bound to subject.
+        claim = finding.claim or ""
+        assignment = re.fullmatch(r"([a-zA-Z_]\w*(?:\.\w+)*) = ([0-9]{1,18})", claim)
+        count = re.fullmatch(r"The (\w+) topic has ([0-9]{1,18}) (\w+)\.", claim)
+        if assignment:
+            subject, expected = assignment.groups()
+        elif count:
+            topic, expected, field = count.groups()
+            subject = f"{topic}.{field}"
+        else:
+            return unknown
+        if subject != finding.subject or not finding.sources:
+            return unknown
+        refs = []
+        checked = {}
+        for src in finding.sources:
+            ref = src.ref or ""
+            if src.kind != "file" or not re.fullmatch(r"[\w./-]+\.toml", ref):
+                return unknown
+            path = self.root / ref
+            try:
+                if (Path(ref).is_absolute() or ".." in Path(ref).parts or path.resolve() != path
+                        or not path.is_file() or path.stat().st_size > 262144):
+                    return unknown
+                data = path.read_bytes()
+                if src.revision != self.revision() or self._git("cat-file", "blob", f"{src.revision}:{ref}") != data:
+                    return unknown
+                doc = tomllib.loads(data.decode("utf-8"))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return unknown
+            value = doc.get(subject.replace(".", "_"))
+            nested = doc
+            for key in subject.split("."):
+                nested = nested.get(key) if isinstance(nested, dict) else None
+            if nested is not None and value is not None and nested != value:
+                return unknown
+            actual = nested if nested is not None else value
+            if type(actual) is not int:
+                return unknown
+            refs.append(f"file:{ref}")
+            checked[src.source_id] = src.revision
+            if actual != int(expected):
+                return LocalCheckResult("rejected", tuple(refs), "claim_mismatch", checked)
+        return LocalCheckResult("accepted", tuple(refs), "source_read", checked)

@@ -4,13 +4,12 @@
 Implements Sarathi's Phase 8B slice aligned with `Phase_8_Shared_Architecture_v2.pdf` and `Phase_8B_Antigravity_Sarathi_v2.pdf`, keeping **Phase 9 (`proposal`, `decision`, `F06`) out of scope**.
 
 - **Base commit (Sarathi):** `81c578b3119fbed20b836fff8e022462576bc5d9`
-- **Observed NCP `main` commit:** `6963c3a` (Phase 8A has not merged yet; tests use synthetic fixtures in `tests/fixtures/sarathi_phase8_synthetic.json`, fake providers, and simulated Slack).
-- **CI pins in `.github/workflows/ci.yml`:** Still pinned to `a1ada7971e180e0aba1b8af70d270595b0f4c6fe` (NCP PR #96). Update **both** the fixture checkout `ref` and the `pip install` commit SHA to the exact merged Phase 8A SHA once 8A merges, then rebase and rerun.
+- **NCP baseline** — merged PR #100 at `1f78ccf96ce84142af2e247b13eded88d71fa707`. Both CI references use this revision.
 
 ## What Was Added
 1. **Contracts (`src/ncp_adapter/intelligence_v1.py`):**
    - Extended v1 envelope with `finding.v1` (`FindingSource`, `FindingV1`, `parse_finding_v1`, `build_finding_v1_envelope`) and `verification.v1` (`VerificationV1`, `parse_verification_v1`, `build_verification_v1_envelope`, `compute_verification_retry_key`).
-   - Preserved Phase 7B backward compatibility: `parse_record()` defaults to `allow_phase8=False` so pinned PR #96 `records.json`'s `reserved_kind` (`finding` -> `unknown_kind`) continues to pass. Phase 9 kinds (`proposal`, `decision`) remain rejected with `unknown_kind`.
+   - Preserved Phase 7B backward compatibility: `parse_record()` defaults to `allow_phase8=False` so the legacy parser still rejects findings. Phase 9 kinds (`proposal`, `decision`) remain rejected with `unknown_kind`.
    - Extended `EnvelopeDeduplicator` so `verification` retries bind to a stable `retry_key` and identical content across restarts (never counting repeated reports as a second origin), and `redact_trace` redacts `transcript` and `raw_body`.
 2. **Experience profiles & read-only detection (`src/ncp_adapter/verified_handoffs.py`, `src/ncp_adapter/knowledge_client.py`):**
    - Separate `[experience].profile` (`standard` | `legacy` | `advanced`) distinct from `[tools].profile`.
@@ -30,6 +29,6 @@ Implements Sarathi's Phase 8B slice aligned with `Phase_8_Shared_Architecture_v2
    - `Phase8RunSample`, `summarize_phase8_metrics()`, and `Phase8RollbackState` separate measured vs estimated token usage and enforce zero unauthorized reuse, silent conflicts, duplicate effects, unapproved calls, wrong reuse, and skips.
 
 ## Post-8A Merge Checklist
-- [ ] Replace both `a1ada7971e180e0aba1b8af70d270595b0f4c6fe` pins in `.github/workflows/ci.yml` with the exact merged Phase 8A commit SHA.
+- [x] Pin both the package and fixtures to the merged NCP #100 commit.
 - [ ] Verify published `tests/fixtures/intelligence_v1/manifest.json` includes `finding.v1`, `verification.v1`, `F04`, and `F05`, and run them against SQLite and synchronous pgvector with Redis.
 - [ ] Rebase onto updated `main`, confirm CI passes with zero skips, then promote PR from draft and merge only after 8A is merged.

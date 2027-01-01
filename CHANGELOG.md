@@ -73,6 +73,10 @@ All notable changes to Sarathi are documented here.
 
 ### Fixed
 
+- The offline controls of the Phase 7.5 pilot no longer measure real time. A slow moment on the
+  machine could push a made-up comparison over its 10% time limit and fail
+  `verdict_saves_enough`. Paid runs still use the real clock. A new control,
+  `verdict_is_too_slow`, checks that limit on purpose.
 - A step of the task graph that has to stop, because evidence is missing or shared reuse is
   suspended for example, pauses the task. Before, Build passed with the step still open.
 - NCP context is asked for in words: the goal or title of the work goes along as

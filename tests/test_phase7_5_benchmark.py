@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
+import itertools
 import json
 import random
 import stat
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +112,7 @@ def controls(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict[str, An
         "verdict_saves_enough",
         "verdict_saves_too_little",
         "verdict_loses_one_success",
+        "verdict_is_too_slow",
         "stops_at_the_approved_sum",
         "crashed_call_is_not_repeated",
         "rollback",
@@ -488,6 +492,29 @@ def test_calibration_and_comparison_refuse_each_others_cases(tmp_path: Path) -> 
         bench.calibrate(SYNTHETIC[:1], enough=lambda: False)
     with pytest.raises(ValueError):
         bench.compare(SYNTHETIC[-1:], replay_set="x")
+
+
+def test_an_attempt_lasts_as_long_as_its_context_and_its_answer(tmp_path: Path) -> None:
+    def elapsed(name: str, seconds: float) -> float:
+        environment = Environment(
+            tmp_path / name, origin="simulated", protocol=PROTOCOL_NOW, candidate=True
+        )
+        ticks = itertools.count(0.0, seconds)
+        bench = Bench(
+            environment,
+            SimulatedDispatcher(scripted(ANSWERS)),
+            ANSWERS,
+            Journal(tmp_path / f"{name}.jsonl", cap_usd=0),
+            SYNTHETIC,
+            clock=lambda: next(ticks),
+        )
+        entry = bench.calibrate(SYNTHETIC[30:31], enough=lambda: False)[0]
+        return float(entry["attempts"][0]["elapsed_ms"])
+
+    assert elapsed("slow", 0.25) - elapsed("instant", 0.0) == pytest.approx(250)
+    # A paid run passes no clock, so it gets the real one.
+    default = inspect.signature(Bench).parameters["clock"].default
+    assert default is time.monotonic
 
 
 def _calibrated(

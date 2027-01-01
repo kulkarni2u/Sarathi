@@ -100,6 +100,8 @@ def run_all(
             answers,
             Journal(folder / name / "journal.jsonl", cap_usd=cap),
             cases,
+            # A stopped clock: the reviewer's times are made up, and a busy machine must not decide a verdict.
+            clock=lambda: 0.0,
         )
 
     def teach(b: Bench) -> None:
@@ -322,36 +324,51 @@ def run_all(
     )
 
     # 9. Each verdict once, from numbers made up for it. This tests the rules, not the candidate.
-    for name, share, wrong, expected in (
+    for name, share, wrong, slower, expected in (
         (
             "saves_enough",
             {"fixed": 1, "candidate": 0.8},
             lambda run_id: False,
+            1.0,
             "meets the agreed limits",
         ),
         (
             "saves_too_little",
             {"fixed": 1, "candidate": 0.9},
             lambda run_id: False,
+            1.0,
             "misses the agreed limits",
         ),
         (
             "loses_one_success",
             {"fixed": 1, "candidate": 0.7},
             lambda run_id: run_id == f"control:{held_out[0].case_id}:candidate",
+            1.0,
+            "misses the agreed limits",
+        ),
+        (
+            "is_too_slow",
+            {"fixed": 1, "candidate": 0.8},
+            lambda run_id: False,
+            1.5,
             "misses the agreed limits",
         ),
     ):
         b = bench(
             f"verdict-{name}",
-            SimulatedDispatcher(scripted(answers, wrong=wrong), usage=measured(share)),
+            _Slower(
+                scripted(answers, wrong=wrong), usage=measured(share), factor=slower
+            ),
         )
         told = summary(b, *b.compare(held_out, replay_set="control"))
         note(
             f"verdict_{name}",
-            told["decision"].startswith(expected),
+            told["decision"].startswith(expected)
+            # The time limit alone decides the slow one, and none of the others.
+            and told["limits_met"]["relative_p95"] == (slower == 1.0),
             decision=told["decision"],
             saving=told["ncp"][0]["measured"]["saving"],
+            p95_ratio=told["p95_ratio"],
             uncertainty_95=told["uncertainty_95"],
         )
 
@@ -407,6 +424,22 @@ def run_all(
 
     found.update(rollback(folder / "pairs", held_out[0], protocol))
     return found
+
+
+class _Slower(SimulatedDispatcher):
+    """A simulated reviewer that takes ``factor`` times as long for the candidate."""
+
+    def __init__(self, *args: Any, factor: float, **more: Any) -> None:
+        super().__init__(*args, **more)
+        self.factor = factor
+
+    def __call__(self, system: str, user: str) -> Any:
+        from dataclasses import replace
+
+        answer = super().__call__(system, user)
+        if ":candidate." not in system.split("\n", 1)[0]:
+            return answer
+        return replace(answer, elapsed_ms=answer.elapsed_ms * self.factor)
 
 
 class _Priced:

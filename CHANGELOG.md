@@ -14,6 +14,11 @@ All notable changes to Sarathi are documented here.
   `phase8_state["required_finding_ids"]` pauses the task if it fails, is cut off or cannot be
   confirmed in the final text; without one the task works it out itself. What was verified,
   delivered and used is recorded separately, by ID and never with the claim.
+- A custom command provider gets checked findings only with `evidence_receipt: true`, and
+  they count as delivered only if it confirms, for that very attempt, that the prompt for its
+  model holds them (`docs/PHASE8B_HANDOFF.md`). Otherwise a task that needs one pauses before
+  the command is started. A fallback or a retry has to confirm for itself. Sarathi's own
+  bridge does all this.
 - `sarathi shared-reuse status|suspend|resume`, and a suspension for the whole workspace in
   `.sarathi/shared_reuse.jsonl`. Confirmed wrong reuse, a usable answer that breaks NCP's own
   rules, or a reviewer's decision against a delivered finding writes one. Every session obeys
@@ -68,6 +73,8 @@ All notable changes to Sarathi are documented here.
 
 ### Fixed
 
+- A step of the task graph that has to stop, because evidence is missing or shared reuse is
+  suspended for example, pauses the task. Before, Build passed with the step still open.
 - NCP context is asked for in words: the goal or title of the work goes along as
   `query_text` (over MCP this needs an NCP that knows the argument; an older one
   ignores it). Before, NCP searched for task and node ids, which match nothing,

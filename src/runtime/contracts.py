@@ -53,6 +53,33 @@ class DispatchRequest:
             raise OutboundRefused(reason)
         return text
 
+    @property
+    def evidence_required(self) -> bool:
+        return bool(getattr(self.outbound_check, "required", False))
+
+    def begin_attempt(self) -> None:
+        """Before each provider and each retry: what an earlier one delivered says nothing about this one."""
+        begin = getattr(self.outbound_check, "begin", None)
+        if begin is not None:
+            begin()
+
+    def hand_over(self, text: str, attempt: str) -> None:
+        """For a provider that gives the evidence to another process, which makes the prompt of it.
+
+        The same checks as ``checked_outbound``, but nothing counts as delivered: only that process
+        sees the prompt. It has to say so for this ``attempt``, see ``confirm_delivery``.
+        """
+        check = getattr(self.outbound_check, "hand_over", None)
+        if check is None:
+            self.checked_outbound(text)
+        elif reason := check(text, attempt):
+            raise OutboundRefused(reason)
+
+    def confirm_delivery(self, attempt: str) -> None:
+        confirm = getattr(self.outbound_check, "confirm", None)
+        if confirm is not None:
+            confirm(attempt)
+
 
 @dataclass
 class UsageRecord:

@@ -233,6 +233,24 @@ def test_a_claim_cannot_leave_its_line_or_end_the_block():
 ROUTES = ["codex", "copilot", "claude", "opencode", "anthropic_sdk", "openai_sdk", "opencode_sdk", "gateway", "command"]
 
 
+# A command of somebody's own: it reads ``asked``, makes ``final``, the prompt for its model, and sets ``artifacts``.
+AWARE = """
+final = asked["prompt"] + "\\n" + asked.get("evidence", "")
+if "evidence" in asked:
+    artifacts["evidence_receipt"] = {"attempt": asked["evidence_attempt"], "in_prompt": asked["evidence"] in final}
+"""
+PROMPT_ONLY = "final = asked['prompt']"
+
+
+def own_command(folder: Path, log: Path, body: str) -> list[str]:
+    program = folder / "own_command.py"
+    program.write_text(
+        "import json, sys\nasked, artifacts, success = json.load(sys.stdin), {}, True\n" + body
+        + f"\nopen({str(log)!r}, 'a').write(final + '\\n')\nprint(json.dumps("
+          "{'success': success, 'outputs': {'summary': 'ok'}, 'evidence': {}, 'artifacts': artifacts}))\n")
+    return [sys.executable, str(program)]
+
+
 @pytest.fixture
 def route(request, tmp_path, monkeypatch):
     """A real adapter in front of something that only notes what it is sent."""
@@ -260,15 +278,18 @@ def route(request, tmp_path, monkeypatch):
         from src.runtime.providers.configured import CommandProviderAdapter
         from src.service.providers import _provider_dispatch_command
 
+        if name == "command":
+            command = own_command(tmp_path, log, AWARE)
+            return SimpleNamespace(name=name, adapter=CommandProviderAdapter(name, command, evidence_receipt=True),
+                                   text=lambda: log.read_text() if log.exists() else "")
         (tmp_path / "bin").mkdir()
         program = tmp_path / "bin" / name
         program.write_text(
             f"#!{sys.executable}\nimport json, sys\nread = '' if sys.stdin.isatty() else sys.stdin.read()\n"
-            + ("read = '\\n'.join(str(v) for v in json.loads(read).values())\n" if name == "command" else "")
             + f"open({str(log)!r}, 'a').write('\\n'.join(sys.argv[1:]) + read + '\\n')\nprint({json.dumps(answer)!r})\n")
         program.chmod(0o755)
         command = _provider_dispatch_command(provider_id=name, path=str(program), workspace_root=str(tmp_path))
-        assert ("src.runtime.providers.cli_bridge" in command) == (name != "command")
+        assert "src.runtime.providers.cli_bridge" in command
         monkeypatch.setenv("PYTHONPATH", str(Path(cli.__file__).resolve().parents[1]))
         adapter = CommandProviderAdapter(name, command)
     return SimpleNamespace(name=name, adapter=adapter, text=lambda: log.read_text() if log.exists() else "")
@@ -319,11 +340,199 @@ def test_a_bridge_that_loses_the_evidence_is_believed_over_the_caller(world, rou
                       "raise SystemExit(b.main(sys.argv[1:]))\n".replace("b._dc_replace", "__import__('dataclasses').replace"))
     at = route.adapter.command.index("-m")
     route.adapter.command = [*route.adapter.command[:at], str(broken), *route.adapter.command[at + 2:]]
+    route.adapter.evidence_receipt = True  # it is not run as a module any more
     done = world.start(configured(route.adapter)).run_task(job(required=[world.finding] if required else None))
     assert CLAIM not in route.text()
     assert done.phase8_state["evidence"][0]["verified"] == [world.finding]
     assert done.phase8_state["evidence"][0]["delivered"] == []
     assert done.stop_reason == (PAUSE_STOP_REASON if required else None)
+
+
+# -- a command of somebody's own: only it sees what its model gets
+
+
+@pytest.fixture
+def own(world, tmp_path):
+    """Runs a task with such a command. ``log`` holds what its model was sent."""
+    from src.runtime.providers.configured import CommandProviderAdapter
+
+    log = tmp_path / "model.log"
+
+    def run(body: str, *, required: bool = True, **options: Any) -> SimpleNamespace:
+        adapter = CommandProviderAdapter("own", own_command(tmp_path, log, body), **options)
+        done = world.start(configured(adapter)).run_task(job(required=[world.finding] if required else None))
+        sent = log.read_text() if log.exists() else ""
+        return SimpleNamespace(done=done, sent=sent, entries=done.phase8_state["evidence"])
+
+    return run
+
+
+only_sqlite = pytest.mark.parametrize("world", ["sqlite"], indirect=True)
+
+
+@only_sqlite
+@pytest.mark.parametrize("options", [{}, {"evidence_receipt": False}], ids=["default", "declared"])
+@pytest.mark.parametrize("body", [PROMPT_ONLY, AWARE], ids=["prompt_only", "aware"])
+def test_a_command_that_is_not_known_to_give_receipts_gets_no_mandatory_work(own, world, body, options):
+    ran = own(f"{body}\nif asked['phase'] == 'Build': raise SystemExit('it was called')", **options)
+    assert ran.done.stop_reason == PAUSE_STOP_REASON
+    assert CLAIM not in ran.sent and "VERIFIED EVIDENCE" not in ran.sent
+    assert [(entry["verified"], entry["delivered"], entry["sends"]) for entry in ran.entries] == [
+        ([world.finding], [], 0)]  # refused before the command was started
+    assert "mandatory_evidence_unsupported_route" in json.dumps(ran.done.phase_results, default=str)
+
+
+@only_sqlite
+def test_optional_work_goes_to_it_without_the_evidence(own, world):
+    ran = own("final = json.dumps(asked)", required=False)
+    assert ran.done.stop_reason is None
+    assert not any(word in ran.sent for word in (CLAIM, world.finding, "VERIFIED EVIDENCE", "evidence_attempt"))
+    assert ran.entries and all(
+        (entry["verified"], entry["delivered"], entry["used"]) == ([world.finding], [], None) for entry in ran.entries)
+
+
+NO_RECEIPTS = {
+    "prompt_only": PROMPT_ONLY,
+    "no_acknowledgement": "final = asked['prompt'] + asked.get('evidence', '')",
+    "success_is_no_receipt": PROMPT_ONLY + "\nartifacts.update(evidence_in_prompt=True, evidence=asked.get('evidence'))",
+    "it_says_no": AWARE.replace('asked["evidence"] in final', "False"),
+    "it_was_cut_off": AWARE.replace('asked.get("evidence", "")', 'asked.get("evidence", "")[:150]'),
+    "no_attempt": PROMPT_ONLY + "\nartifacts['evidence_receipt'] = {'in_prompt': True}",
+    "another_attempt": PROMPT_ONLY + "\nartifacts['evidence_receipt'] = {'attempt': '0' * 32, 'in_prompt': True}",
+    "not_a_yes": PROMPT_ONLY + "\nartifacts['evidence_receipt'] = {"
+                 "'attempt': asked.get('evidence_attempt'), 'in_prompt': 'true'}",
+    "not_a_receipt": PROMPT_ONLY + "\nartifacts['evidence_receipt'] = [asked.get('evidence_attempt'), True]",
+}
+
+
+@only_sqlite
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize("case", NO_RECEIPTS)
+def test_without_a_receipt_for_this_attempt_nothing_was_delivered(own, world, case, required):
+    ran = own(NO_RECEIPTS[case], required=required, evidence_receipt=True)
+    assert ran.entries[0]["verified"] == [world.finding] and ran.entries[0]["sends"] == 1
+    assert ran.entries[0]["delivered"] == [] and ran.entries[0]["used"] is None
+    assert ran.done.stop_reason == (PAUSE_STOP_REASON if required else None)
+    if case not in ("no_acknowledgement", "it_says_no"):
+        assert CLAIM not in ran.sent
+
+
+@only_sqlite
+@pytest.mark.parametrize("code, kept", [("no_room_for_evidence", "no_room_for_evidence"), (CLAIM, "evidence_refused")])
+def test_a_command_may_refuse_and_its_words_are_not_kept(own, world, code, kept):
+    ran = own(f"final = asked['prompt']\nif 'evidence' in asked:\n    artifacts['outbound_refused'] = {code!r}",
+              evidence_receipt=True)
+    assert ran.done.stop_reason == PAUSE_STOP_REASON and ran.entries[0]["delivered"] == []
+    saved = next((world.root / ".sarathi" / "tasks").glob("PAY-204*.json")).read_text()
+    assert kept in saved and CLAIM not in saved
+
+
+@only_sqlite
+def test_a_command_that_confirms_has_sent_what_it_confirms(own, world):
+    ran = own(AWARE, evidence_receipt=True)
+    assert ran.done.stop_reason is None
+    assert len(BLOCK.findall(ran.sent)) == ran.sent.count(CLAIM) == len(ran.entries) >= 1
+    assert all(entry["delivered"] == [world.finding] for entry in ran.entries)
+
+
+RETRY = """
+from pathlib import Path
+count = Path(sys.argv[0] + ".count")
+if "evidence" in asked:
+    before = json.loads(count.read_text()) if count.exists() else []
+    count.write_text(json.dumps([*before, asked["evidence_attempt"]]))
+    if not before:
+        success = False
+        artifacts["timed_out"] = True
+    elif %s:
+        artifacts.pop("evidence_receipt")
+        final = asked["prompt"]
+    elif %s:
+        artifacts["evidence_receipt"]["attempt"] = before[0]
+"""
+
+
+@only_sqlite
+@pytest.mark.parametrize("second", ["confirms", "is_silent", "repeats_the_first_receipt"])
+def test_a_retry_needs_a_receipt_of_its_own(world, tmp_path, monkeypatch, second):
+    from src import dispatch
+    from src.runtime.providers.configured import CommandProviderAdapter
+
+    monkeypatch.setattr(dispatch, "_sleep", lambda _: None)
+    monkeypatch.setattr(dispatch, "_is_transient_failure",
+                        lambda response, exc: response is not None and bool(response.artifacts.get("timed_out")))
+    command = own_command(tmp_path, tmp_path / "model.log", AWARE + RETRY % (
+        second == "is_silent", second == "repeats_the_first_receipt"))
+    sends = configured(CommandProviderAdapter("own", command, evidence_receipt=True))
+    task = job(required=[world.finding])
+    done = world.start(dispatch.LocalDispatcher(provider=sends)).run_task(task)
+    attempts = json.loads((tmp_path / "own_command.py.count").read_text())
+    assert len(attempts) == len(set(attempts)) >= 2
+    entry = done.phase8_state["evidence"][0]
+    assert entry["sends"] == 2 and entry["delivered"] == [world.finding]  # the first model did get it
+    assert done.stop_reason == (None if second == "confirms" else PAUSE_STOP_REASON)
+
+
+@only_sqlite
+def test_what_one_provider_confirmed_does_not_count_for_the_next(world):
+    """The first one shows its text and fails. The second one answers, and shows nothing."""
+    from src.dispatch import LocalDispatcher
+    from src.runtime.providers.configured import ConfiguredProviderAdapter, ExternalProviderAdapter
+
+    class Fails(ExternalProviderAdapter):
+        def dispatch(self, request):
+            if request.phase == "Build":
+                outbound_prompt("gateway", request)
+                return DispatchResponse(success=False, error="connection reset", artifacts={"timed_out": True})
+            return super().dispatch(request)
+
+    both = ConfiguredProviderAdapter(
+        providers={"claude": Fails("claude"), "codex": ExternalProviderAdapter("codex")}, default_provider="claude")
+    engine = world.start(LocalDispatcher(provider=both))
+    dispatch, answered = engine.dispatcher._base.dispatch, []
+
+    def with_fallback(request):
+        response = dispatch(DispatchRequest(**{
+            **request.__dict__, "retry_budget": 0, "constraints": {**request.constraints, "fallback_providers": ["codex"]}}))
+        answered.append(response.artifacts.get("served_by_fallback"))
+        return response
+
+    engine.dispatcher._base.dispatch = with_fallback
+    done = engine.run_task(job(required=[world.finding]))
+    assert "codex" in answered and done.stop_reason == PAUSE_STOP_REASON
+    assert "mandatory_evidence_not_confirmed" in json.dumps(done.phase_results, default=str)
+
+
+@only_sqlite
+def test_a_step_without_a_receipt_stops_the_task_and_is_done_when_it_is_resumed(own, world):
+    """The Build request is confirmed. A step of the task graph after it is not."""
+    ran = own(AWARE + "if asked['task_id'] != 'PAY-204': artifacts.clear()", evidence_receipt=True)
+    assert ran.done.stop_reason == PAUSE_STOP_REASON and ran.done.current_phase.value == "Build"
+    assert [(entry["request"], entry["delivered"]) for entry in ran.entries] == [
+        ("PAY-204", [world.finding]), ("step-1", [])]
+    assert all(node["status"] != "completed" for node in ran.done.task_graph_state["nodes"])
+
+    provider = Provider()
+    engine = world.start(provider)
+    done = engine.resume_task(engine.persistence.load_task("PAY-204"))
+    assert done.stop_reason is None and provider.text().count(CLAIM) >= 1
+    assert all(node["status"] == "completed" for node in done.task_graph_state["nodes"])
+
+
+def test_what_is_configured_decides_which_command_gets_evidence():
+    from src.runtime.providers.configured import ConfiguredProviderAdapter, validate_provider_routing_config
+
+    bridge = "python3 -m src.runtime.providers.cli_bridge --provider codex --path codex --workspace-root ."
+
+    def known(**more: Any) -> bool:
+        one = ConfiguredProviderAdapter({"providers": {"x": {"type": "command", "command": "run", **more}}}).providers["x"]
+        return one._gives_receipts(one.command.split())
+
+    assert known(command=bridge) and known(evidence_receipt=True)
+    assert not known() and not known(evidence_receipt="yes") and not known(command=bridge, evidence_receipt=False)
+    assert validate_provider_routing_config(
+        {"providers": {"x": {"type": "command", "command": "run", "evidence_receipt": "yes"}}}) == [
+        "model_routing.providers.x.evidence_receipt must be true or false"]
 
 
 # -- suspension
@@ -459,6 +668,80 @@ def test_the_record_fails_closed_and_is_only_appended_to(tmp_path):
     assert gate.active() == [] and gate.path.read_bytes().startswith(before)
     with pytest.raises(ValueError):
         gate.recover(reason=" ", actor="me")
+
+
+RECOVERY = {"version": 1, "event": "recovered", "event_id": "r", "scope": "*", "covers": [], "reason": "ok",
+            "actor": "me", "recorded_at": "2027-01-01T00:00:00Z"}
+SUSPENSION = {"version": 1, "event": "suspended", "event_id": "s", "scope": "*", "reason_code": "wrong_reuse",
+              "actor": "me", "recorded_at": "2027-01-01T00:00:00Z"}
+MALFORMED = {
+    "covers_an_object": {**RECOVERY, "covers": [{}]},
+    "covers_a_list": {**RECOVERY, "covers": [["s"]]},
+    "covers_one_good_and_one_bad": {**RECOVERY, "covers": ["s", None]},
+    "covers_text": {**RECOVERY, "covers": "s"},
+    "covers_nothing_given": {key: value for key, value in RECOVERY.items() if key != "covers"},
+    "damage_is_text": {**RECOVERY, "covers": ["damaged"], "damaged_lines": "many"},
+    "damage_is_a_number_as_text": {**RECOVERY, "covers": ["damaged"], "damaged_lines": "1"},
+    "damage_is_negative": {**RECOVERY, "damaged_lines": -1},
+    "damage_is_true": {**RECOVERY, "damaged_lines": True},
+    "damage_is_a_fraction": {**RECOVERY, "damaged_lines": 0.5},
+    "damage_is_null": {**RECOVERY, "damaged_lines": None},
+    "damage_that_was_not_there": {**RECOVERY, "covers": ["damaged"], "damaged_lines": 1000},
+    "suspended_for_no_reason": {key: value for key, value in SUSPENSION.items() if key != "reason_code"},
+    "nobody_did_it": {key: value for key, value in RECOVERY.items() if key != "actor"},
+    "no_time": {key: value for key, value in SUSPENSION.items() if key != "recorded_at"},
+    "version_is_true": {**RECOVERY, "version": True},
+    "event_is_a_list": {**RECOVERY, "event": ["recovered"]},
+    "a_list": ["recovered"],
+    "a_number": 1,
+}
+
+
+@pytest.mark.parametrize("case", [*MALFORMED, "too_deep", "not_text"])
+def test_a_malformed_record_is_damage_and_ends_nothing(tmp_path, case):
+    line = {"too_deep": b"[" * 200_000, "not_text": b'{"version": \xff}'}.get(case) or json.dumps(MALFORMED[case]).encode()
+    gate = SharedReuseGate(tmp_path)
+    gate.path.parent.mkdir()
+    gate.path.write_bytes(json.dumps(SUSPENSION).encode() + b"\n" + line + b"\n")
+    for _ in range(2):  # and after a restart
+        assert [event["reason_code"] for event in SharedReuseGate(tmp_path).active("billing")] == [
+            "wrong_reuse", "record_unreadable"]
+    before = gate.path.read_bytes()
+    gate.recover(reason="looked at the file", actor="me")
+    assert gate.active() == [] and gate.path.read_bytes().startswith(before)  # nothing is taken away
+    with open(gate.path, "ab") as out:
+        out.write(line + b"\n")
+    assert [event["reason_code"] for event in gate.active()] == ["record_unreadable"]  # new damage is seen
+
+
+@only_sqlite
+@pytest.mark.parametrize("case", ["covers_an_object", "damage_is_text"])
+def test_a_malformed_record_suspends_the_workspace_and_breaks_no_command(world, capsys, case):
+    waiting = world.start(Provider(cut=120)).run_task(job(required=[world.finding]))
+    assert waiting.stop_reason == PAUSE_STOP_REASON and world.gate.active() == []
+    world.gate.path.write_text(json.dumps(MALFORMED[case]) + "\n")
+    before = world.gate.path.read_bytes()
+
+    sarathi("shared-reuse", "status")
+    said = capsys.readouterr().out
+    assert "Shared reuse: SUSPENDED" in said and "record_unreadable" in said
+
+    provider = Provider()  # a new process each time
+    done = world.start(provider).run_task(job("PAY-300"))
+    assert done.stop_reason is None and nothing_shared(provider, world)
+    provider = Provider()
+    assert world.start(provider).run_task(job("PAY-301", required=[world.finding])).stop_reason == PAUSE_STOP_REASON
+    assert nothing_shared(provider, world)
+    engine = world.start(Provider())
+    assert engine.resume_task(engine.persistence.load_task("PAY-204")).stop_reason == PAUSE_STOP_REASON
+    assert engine.dispatcher._base.sent == []
+    assert engine.protected_gate.reuse_suspended_fn() == SUSPENDED
+
+    sarathi("shared-reuse", "resume", "--reason", "looked at the file")
+    assert "Shared reuse: allowed" in capsys.readouterr().out
+    assert world.gate.path.read_bytes().startswith(before)
+    engine = world.start(Provider())
+    assert engine.resume_task(engine.persistence.load_task("PAY-204")).stop_reason is None
 
 
 # -- git

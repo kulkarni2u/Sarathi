@@ -421,9 +421,23 @@ class BuildHandler:
         if dispatch_response is not None and dispatch_response.usage is not None:
             artifacts["dispatch_usage"] = dispatch_response.usage.to_artifact()
 
+        # A step that had to stop stops the task as the Build request itself does. Its node is still open.
+        paused_step = next((event for event in reversed(graph_execution.events) if event.action == "paused"),
+                           None) if graph_execution is not None else None
+        if paused_step is not None:
+            pause_reason = (paused_step.provider_result or {}).get("error") or "protected_execution_paused"
+            evidence["pause_reason"] = pause_reason
+            artifacts.update({
+                "pause_execution": True,
+                "pause_reason": pause_reason,
+                "stop_reason": "protected_execution_paused",
+                "next_phase_override": phase.value,
+            })
+
         return PhaseResult(
             phase=phase,
-            outcome="escalate" if failed_node is not None or human_attention_node is not None else "pass",
+            outcome="escalate" if failed_node is not None or human_attention_node is not None
+            or paused_step is not None else "pass",
             evidence=evidence,
             artifacts=artifacts,
         )

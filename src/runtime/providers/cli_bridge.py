@@ -1787,7 +1787,8 @@ def main(argv: list[str] | None = None) -> int:
             error=refused.reason_code,
         )
     if check is not None:
-        response.artifacts["evidence_in_prompt"] = check.in_prompt
+        response.artifacts["evidence_receipt"] = {
+            "attempt": payload.get("evidence_attempt"), "in_prompt": check.in_prompt}
     print(
         json.dumps(
             {

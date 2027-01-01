@@ -58,15 +58,33 @@ class SharedReuseGate:
                 continue
             try:
                 event = json.loads(line)
-                if (event["version"] != 1 or event["event"] not in ("suspended", "recovered")
-                        or not isinstance(event["event_id"], str) or not isinstance(event["scope"], str)
-                        or (event["event"] == "recovered" and not isinstance(event["covers"], list))):
-                    raise ValueError
-            except (ValueError, KeyError, TypeError):
-                damaged += 1
-            else:
+            except (ValueError, RecursionError):
+                event = None
+            if self._well_formed(event, damaged):
                 events.append(event)
+            else:
+                damaged += 1
         return events, damaged
+
+    @staticmethod
+    def _well_formed(event: Any, damaged: int) -> bool:
+        """Whether this is a whole record. One that is not ends nothing, and counts as damage.
+
+        ``damaged`` is how many damaged lines there are before it: a recovery cannot have seen more.
+        """
+        if not isinstance(event, dict) or type(event.get("version")) is not int or event["version"] != 1:
+            return False
+        if not all(isinstance(event.get(key), str) for key in ("event_id", "scope", "actor", "recorded_at")):
+            return False
+        if event.get("event") == "suspended":
+            return isinstance(event.get("reason_code"), str) and all(
+                event.get(key) is None or isinstance(event[key], str) for key in ("task_id", "finding_id"))
+        if event.get("event") != "recovered":
+            return False
+        covers, seen = event.get("covers"), event.get("damaged_lines", 0)
+        return (isinstance(event.get("reason"), str)
+                and isinstance(covers, list) and all(isinstance(event_id, str) for event_id in covers)
+                and type(seen) is int and 0 <= seen <= damaged)
 
     @staticmethod
     def _open(events: Iterable[Mapping[str, Any]], damaged: int) -> list[dict[str, Any]]:
@@ -74,7 +92,7 @@ class SharedReuseGate:
         recovered = [event for event in events if event["event"] == "recovered"]
         covered = {event_id for event in recovered for event_id in event["covers"]}
         found = [dict(event) for event in events if event["event"] == "suspended" and event["event_id"] not in covered]
-        if damaged > max((int(event.get("damaged_lines") or 0) for event in recovered), default=0):
+        if damaged > max((event.get("damaged_lines", 0) for event in recovered), default=0):
             found.append({"event": "suspended", "event_id": "damaged", "scope": EVERYTHING,
                           "reason_code": "record_unreadable"})
         return found
@@ -194,12 +212,33 @@ class _Attachment:
     verified: tuple[str, ...] = ()
     required: bool = False
     sends: int = 0
-    delivered: bool = False
+    delivered: bool = False  # some model got it, perhaps one that failed afterwards
+    confirmed: bool = False  # the model of the last attempt got it
     refused: str | None = None  # of the last attempt to send
+    handed_over: str | None = None  # the attempt that another process has to confirm
+
+    def begin(self) -> None:
+        self.confirmed, self.handed_over = False, None
 
     def __call__(self, text: str) -> str | None:
+        """``text`` is what the model gets."""
+        self.begin()
         self.refused = self.desk._inspect(self, text)
+        if self.refused is None and self.block is not None and text.count(self.block) == 1:
+            self.delivered = self.confirmed = True
         return self.refused
+
+    def hand_over(self, text: str, attempt: str) -> str | None:
+        """``text`` is what the process gets that makes the prompt. What becomes of it is not known yet."""
+        self.begin()
+        self.refused = self.desk._inspect(self, text)
+        if self.refused is None:
+            self.handed_over = attempt
+        return self.refused
+
+    def confirm(self, attempt: str) -> None:
+        if self.block is not None and self.handed_over is not None and attempt == self.handed_over:
+            self.delivered = self.confirmed = True
 
 
 class EvidenceDelivery:
@@ -289,7 +328,6 @@ class EvidenceDelivery:
                         self._lost(finding_id, why, True)
                         return "finding_reauthorization_failed"
             if text.count(sent.block) == 1:
-                sent.delivered = True
                 return None
             if sent.required:
                 return "mandatory_evidence_truncated"
@@ -302,22 +340,19 @@ class EvidenceDelivery:
         sent = getattr(request, "outbound_check", None)
         if not isinstance(sent, _Attachment):
             return None
-        artifacts = getattr(response, "artifacts", None) or {}
-        if (refused and sent.refused is None) or artifacts.get("evidence_in_prompt") is False:
-            sent.delivered = False  # it left here whole, and the process that talks to the model left it out
         sent.refused = sent.refused or refused
         if not sent.verified:
             return sent.refused
         said = json.dumps([getattr(response, "outputs", None), getattr(response, "evidence", None)], default=str)
         with self._lock:
             delivered = sorted(sent.finding_ids) if sent.delivered else []
-            used = [finding_id for finding_id in delivered if sent.finding_ids[finding_id] in said]
+            used = [finding_id for finding_id in delivered if sent.confirmed and sent.finding_ids[finding_id] in said]
             self._record.append({
                 "attempt_id": self.plan.attempt_id if self.plan else None, "request": str(request.task_id),
                 "verified": sorted(sent.verified), "delivered": delivered,
                 "used": used or None,  # not cited is not the same as not used
                 "sends": sent.sends, "recorded_at": utc_now_iso()})
-        if sent.refused is None and sent.required and not sent.delivered and getattr(response, "success", False):
+        if sent.refused is None and sent.required and not sent.confirmed and getattr(response, "success", False):
             return "mandatory_evidence_not_confirmed"
         return sent.refused
 

@@ -41,8 +41,51 @@ INTELLIGENCE_SCHEMA_VERSION = 1
 
 KIND_RETRIEVAL = "retrieval"
 KIND_OUTCOME = "outcome"
+KIND_FINDING = "finding"
+KIND_VERIFICATION = "verification"
 SUPPORTED_KINDS: frozenset[str] = frozenset({KIND_RETRIEVAL, KIND_OUTCOME})
+PHASE8_KINDS: frozenset[str] = frozenset({KIND_FINDING, KIND_VERIFICATION})
+ALL_V1_KINDS: frozenset[str] = SUPPORTED_KINDS | PHASE8_KINDS
 RESERVED_KINDS: frozenset[str] = frozenset({"finding", "verification", "proposal", "decision"})
+PHASE9_RESERVED_KINDS: frozenset[str] = frozenset({"proposal", "decision"})
+
+VALID_NCP_FINDING_STATUSES: frozenset[str] = frozenset({
+    "current",
+    "stale",
+    "superseded",
+    "expired",
+    "uncertain",
+    "unresolved",
+})
+_NCP_STATUSES_WITH_CLAIM: frozenset[str] = frozenset({"current", "unresolved"})
+VALID_NCP_SOURCE_KINDS: frozenset[str] = frozenset({"test", "file", "commit"})
+VALID_NCP_VERIFICATION_METHODS: frozenset[str] = frozenset({
+    "test",
+    "source_read",
+    "commit",
+    "review",
+    "none",
+})
+VALID_NCP_INDEPENDENCE: frozenset[str] = frozenset({
+    "single",
+    "shared",
+    "independent",
+    "unknown",
+})
+VALID_LEGACY_FINDING_STATUSES: frozenset[str] = frozenset({
+    "active",
+    "pending",
+    "disputed",
+    "superseded",
+    "revoked",
+    "expired",
+})
+VALID_FINDING_STATUSES: frozenset[str] = VALID_NCP_FINDING_STATUSES | VALID_LEGACY_FINDING_STATUSES
+VALID_VERIFICATION_DECISIONS: frozenset[str] = frozenset({
+    "accepted",
+    "rejected",
+    "unresolved",
+})
 
 VALID_USAGE_MODES: frozenset[str] = frozenset({"measured", "estimated", "unavailable"})
 VALID_OUTCOME_RESULTS: frozenset[str] = frozenset({
@@ -58,11 +101,27 @@ VALID_SPLITS: frozenset[str] = frozenset({"train", "holdout"})
 
 UsageMode = Literal["measured", "estimated", "unavailable"]
 CacheState = Literal["cold", "warm", "unknown"]
+FindingStatus = Literal[
+    "current",
+    "stale",
+    "superseded",
+    "expired",
+    "uncertain",
+    "unresolved",
+    "active",
+    "pending",
+    "disputed",
+    "revoked",
+]
+FindingSourceKind = Literal["test", "file", "commit"]
+OriginIndependence = Literal["single", "shared", "independent", "unknown"]
+VerificationDecision = Literal["accepted", "rejected", "unresolved"]
 
 _MAX_SAFE_INT = 2**53 - 1
 _UTC_ISO_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 _REQUIRED_ENVELOPE_FIELDS: tuple[str, ...] = (
     "kind",
@@ -88,6 +147,8 @@ _SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     "private_reasoning",
     "chain_of_thought",
     "protected_payload",
+    "transcript",
+    "raw_body",
 )
 # Token-count fields are measurements, not credentials.
 _ALLOWED_TOKEN_COUNT_KEYS: frozenset[str] = frozenset({
@@ -307,24 +368,40 @@ class IntelligenceEnvelope:
         return (*self.scope.as_tuple(), self.kind, self.record_id)
 
     def attempt_key(self) -> tuple[str, ...] | None:
-        """Attempt identity key for outcomes: ``(scope, kind, attempt_id)``."""
-        if self.kind != KIND_OUTCOME:
-            return None
-        attempt_id = self.payload.get("attempt_id")
-        if not isinstance(attempt_id, str) or not attempt_id:
-            return None
-        return (*self.scope.as_tuple(), self.kind, "attempt", attempt_id)
+        """Attempt identity key for outcomes or stable retry key for verifications."""
+        if self.kind == KIND_OUTCOME:
+            attempt_id = self.payload.get("attempt_id")
+            if not isinstance(attempt_id, str) or not attempt_id:
+                return None
+            return (*self.scope.as_tuple(), self.kind, "attempt", attempt_id)
+        if self.kind == KIND_VERIFICATION:
+            retry_key = self.payload.get("retry_key")
+            if not isinstance(retry_key, str) or not retry_key:
+                return None
+            return (*self.scope.as_tuple(), self.kind, "retry", retry_key)
+        return None
 
     def digest(self) -> str:
         """SHA-256 digest of the canonical known fields (ignoring unknown extras)."""
         canonical_payload = dict(self.payload)
         if self.kind == KIND_OUTCOME:
-            # Canonical identity of an attempt does not depend on record_id.
+            # Canonical identity of an outcome attempt does not depend on record_id.
             canonical = _canonical_json({
                 "kind": self.kind,
                 "schema_version": self.schema_version,
                 **self.scope.to_dict(),
                 "occurred_at": self.occurred_at,
+                "payload": canonical_payload,
+            })
+        elif self.kind == KIND_VERIFICATION:
+            # Retries of an identical verification decision must deduplicate across
+            # restarts even when generated with a fresh occurred_at or record_id.
+            # Any content change (decision, reason, checked_revisions, evidence_refs,
+            # additional_spend_required) changes this digest and is quarantined.
+            canonical = _canonical_json({
+                "kind": self.kind,
+                "schema_version": self.schema_version,
+                **self.scope.to_dict(),
                 "payload": canonical_payload,
             })
         else:
@@ -366,17 +443,22 @@ def parse_envelope(
     *,
     expected_kind: str | None = None,
     expected_scope: EnvelopeScope | ConnectionScope | None = None,
+    allowed_kinds: frozenset[str] | None = None,
 ) -> IntelligenceEnvelope:
     """Validate and parse a common v1 envelope.
 
     Checks ``kind`` and ``schema_version`` first (matching NCP PR #96's
     ``parse_record`` order). Unknown additive fields are ignored and dropped.
+    Defaults ``allowed_kinds`` to ``SUPPORTED_KINDS`` (Phase 7B compatibility)
+    so ``finding``/``verification`` are rejected by legacy callers until Phase 8A
+    updates the published ``records.json``.
     """
     if not isinstance(raw, Mapping):
         raise IntelligenceContractError("invalid_record", "envelope must be a mapping")
 
+    valid_kinds = SUPPORTED_KINDS if allowed_kinds is None else allowed_kinds
     kind = raw.get("kind")
-    if not isinstance(kind, str) or kind not in SUPPORTED_KINDS:
+    if not isinstance(kind, str) or kind not in valid_kinds:
         raise IntelligenceContractError("unknown_kind")
     if expected_kind is not None and kind != expected_kind:
         raise IntelligenceContractError("invalid_record", f"expected {expected_kind}")
@@ -821,12 +903,27 @@ def parse_record(
     raw: Mapping[str, Any],
     *,
     expected_scope: EnvelopeScope | ConnectionScope | None = None,
-) -> RetrievalV1 | OutcomeV1:
-    """Parse either a ``retrieval.v1`` or ``outcome.v1`` record strictly."""
-    envelope = parse_envelope(raw, expected_scope=expected_scope)
+    allow_phase8: bool = False,
+) -> RetrievalV1 | OutcomeV1 | FindingV1 | VerificationV1:
+    """Parse a v1 record strictly (``retrieval``/``outcome`` by default; ``finding``/``verification`` when ``allow_phase8=True``)."""
+    allowed = ALL_V1_KINDS if allow_phase8 else SUPPORTED_KINDS
+    envelope = parse_envelope(raw, expected_scope=expected_scope, allowed_kinds=allowed)
     if envelope.kind == KIND_RETRIEVAL:
         return parse_retrieval_v1(raw, expected_scope=expected_scope)
-    return parse_outcome_v1(raw, expected_scope=expected_scope)
+    if envelope.kind == KIND_OUTCOME:
+        return parse_outcome_v1(raw, expected_scope=expected_scope)
+    if envelope.kind == KIND_FINDING:
+        return parse_finding_v1(raw, expected_scope=expected_scope)
+    return parse_verification_v1(raw, expected_scope=expected_scope)
+
+
+def parse_phase8_record(
+    raw: Mapping[str, Any],
+    *,
+    expected_scope: EnvelopeScope | ConnectionScope | None = None,
+) -> RetrievalV1 | OutcomeV1 | FindingV1 | VerificationV1:
+    """Parse any v1 record including Phase 8 ``finding.v1`` and ``verification.v1``."""
+    return parse_record(raw, expected_scope=expected_scope, allow_phase8=True)
 
 
 def build_outcome_v1_envelope(
@@ -1022,8 +1119,15 @@ class EnvelopeDeduplicator:
         self._accepted: dict[tuple[str, ...], tuple[str, IntelligenceEnvelope]] = {}
         self._by_attempt: dict[tuple[str, ...], tuple[str, IntelligenceEnvelope]] = {}
         self._quarantined: list[dict[str, Any]] = []
+        self._corrupt_lines: int = 0
         if self._state_path is not None and self._state_path.exists():
             self._load()
+
+    @property
+    def corrupt_line_count(self) -> int:
+        """Number of corrupt or unparseable JSONL lines encountered during reload."""
+        with self._lock:
+            return self._corrupt_lines
 
     def register(self, envelope: IntelligenceEnvelope) -> DedupResult:
         key = envelope.dedup_key()
@@ -1099,12 +1203,17 @@ class EnvelopeDeduplicator:
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:
+                self._corrupt_lines += 1
+                continue
+            if not isinstance(entry, dict):
+                self._corrupt_lines += 1
                 continue
             status = entry.get("status")
             if status == "accepted" and isinstance(entry.get("envelope"), dict):
                 try:
-                    env = parse_envelope(entry["envelope"])
+                    env = parse_envelope(entry["envelope"], allowed_kinds=ALL_V1_KINDS)
                 except IntelligenceContractError:
+                    self._corrupt_lines += 1
                     continue
                 digest = str(entry.get("digest") or env.digest())
                 self._accepted[env.dedup_key()] = (digest, env)
@@ -1113,3 +1222,1064 @@ class EnvelopeDeduplicator:
                     self._by_attempt[attempt_key] = (digest, env)
             elif status == "quarantined" and isinstance(entry.get("conflict"), dict):
                 self._quarantined.append(dict(entry["conflict"]))
+            else:
+                self._corrupt_lines += 1
+
+
+# ---------------------------------------------------------------------------
+# Phase 8B: finding.v1 and verification.v1 contracts (v1 envelope extension)
+# ---------------------------------------------------------------------------
+
+
+def _require_short_text(value: Any, field_name: str, *, max_length: int = 2000) -> str:
+    if not isinstance(value, str):
+        raise IntelligenceContractError("invalid_record", field_name)
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > max_length or _CONTROL_CHAR_RE.search(cleaned):
+        raise IntelligenceContractError("invalid_record", field_name)
+    return cleaned
+
+
+def _require_sha_revision(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or _SHA_RE.fullmatch(value) is None:
+        raise IntelligenceContractError("invalid_record", field_name)
+    return value
+
+
+@dataclass(frozen=True)
+class FindingOrigins:
+    """Published NCP ``finding.v1`` origin count and independence metadata."""
+
+    count: int
+    independence: OriginIndependence
+
+    def __post_init__(self) -> None:
+        if type(self.count) is not int or self.count < 1 or self.count > _MAX_SAFE_INT:
+            raise IntelligenceContractError("invalid_record", "payload.origins.count")
+        if self.independence not in VALID_NCP_INDEPENDENCE:
+            raise IntelligenceContractError("invalid_record", "payload.origins.independence")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"count": self.count, "independence": self.independence}
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> FindingOrigins:
+        if not isinstance(raw, Mapping):
+            raise IntelligenceContractError("invalid_record", "payload.origins")
+        return cls(
+            count=raw.get("count"),  # type: ignore[arg-type]
+            independence=raw.get("independence"),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True)
+class FindingSource:
+    """Scoped source reference and revision cited by a ``finding.v1`` record.
+
+    Supports both the published NCP #100 wire format (``source_id``, ``kind``,
+    ``ref``, ``revision``) and the earlier synthetic format (``source_id``,
+    ``scope``, ``revision``, optional ``authority``).
+    """
+
+    source_id: str
+    revision: str
+    scope: str | None = None
+    kind: FindingSourceKind | None = None
+    ref: str | None = None
+    authority: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_opaque_str(self.source_id, "source.source_id", max_length=512)
+        _require_opaque_str(self.revision, "source.revision", max_length=1024)
+        is_ncp = self.kind is not None or self.ref is not None
+        if is_ncp:
+            if self.kind not in VALID_NCP_SOURCE_KINDS:
+                raise IntelligenceContractError("invalid_record", "source.kind")
+            _require_opaque_str(self.ref, "source.ref", max_length=512)
+            _require_sha_revision(self.revision, "source.revision")
+        if self.scope is not None:
+            _require_opaque_str(self.scope, "source.scope")
+        if not is_ncp and self.scope is None:
+            raise IntelligenceContractError("invalid_record", "source.scope")
+        if self.authority is not None:
+            _require_opaque_str(self.authority, "source.authority", max_length=128)
+
+    def canonical_identity(self) -> tuple[str, str, str, str, str]:
+        """Deduplication identity of one source claim origin (ignores duplicate deliveries)."""
+        return (self.scope or "", self.kind or "", self.ref or "", self.source_id, self.revision)
+
+    def to_ncp_dict(self) -> dict[str, Any]:
+        if self.kind not in VALID_NCP_SOURCE_KINDS or self.ref is None:
+            raise IntelligenceContractError("invalid_record", "source.kind")
+        _require_sha_revision(self.revision, "source.revision")
+        return {
+            "source_id": self.source_id,
+            "kind": self.kind,
+            "ref": self.ref,
+            "revision": self.revision,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.kind is not None and self.ref is not None and self.scope is None:
+            return self.to_ncp_dict()
+        out: dict[str, Any] = {
+            "source_id": self.source_id,
+            "scope": self.scope,
+            "revision": self.revision,
+        }
+        if self.kind is not None:
+            out["kind"] = self.kind
+        if self.ref is not None:
+            out["ref"] = self.ref
+        if self.authority is not None:
+            out["authority"] = self.authority
+        return out
+
+    @classmethod
+    def from_ncp_dict(cls, raw: Mapping[str, Any]) -> FindingSource:
+        if not isinstance(raw, Mapping):
+            raise IntelligenceContractError("invalid_record", "payload.sources[]")
+        kind = raw.get("kind")
+        if not isinstance(kind, str) or kind not in VALID_NCP_SOURCE_KINDS:
+            raise IntelligenceContractError("invalid_record", "payload.sources[].kind")
+        return cls(
+            source_id=_require_opaque_str(raw.get("source_id"), "payload.sources[].source_id", max_length=512),
+            kind=kind,  # type: ignore[arg-type]
+            ref=_require_opaque_str(raw.get("ref"), "payload.sources[].ref", max_length=512),
+            revision=_require_sha_revision(raw.get("revision"), "payload.sources[].revision"),
+            scope=None,
+        )
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> FindingSource:
+        if not isinstance(raw, Mapping):
+            raise IntelligenceContractError("invalid_record", "payload.sources[]")
+        if "kind" in raw or "ref" in raw:
+            return cls.from_ncp_dict(raw)
+        raw_auth = raw.get("authority")
+        return cls(
+            source_id=_require_opaque_str(raw.get("source_id"), "payload.sources[].source_id"),
+            scope=_require_opaque_str(raw.get("scope"), "payload.sources[].scope"),
+            revision=_require_opaque_str(raw.get("revision"), "payload.sources[].revision", max_length=1024),
+            authority=(
+                _require_opaque_str(raw_auth, "payload.sources[].authority", max_length=128)
+                if raw_auth is not None
+                else None
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class FindingV1:
+    """Parsed ``finding.v1`` record (uses envelope ``record_id`` as ``finding_id``).
+
+    Resolved payload fields (``claim``, ``sources``, etc.) are only returned on
+    an authorized read. Across agents, transmit ``to_routing_ref()`` only.
+    """
+
+    envelope: IntelligenceEnvelope
+    claim: str | None
+    sources: tuple[FindingSource, ...]
+    origin_run_id: str
+    effective_at: str | None
+    valid_until: str | None
+    verification_method: str
+    status: FindingStatus
+    subject_key: str | None = None
+    value: str | int | float | bool | None = None
+    supersedes_finding_id: str | None = None
+    authority_proven: bool = False
+    scope_proven: bool = False
+    effective_time_proven: bool = False
+    derived_from: tuple[str, ...] = ()
+    high_impact: bool = False
+    subject: str | None = None
+    superseded_by: str | None = None
+    conflicts_with: tuple[str, ...] = ()
+    origins: FindingOrigins | None = None
+    wire_format: Literal["ncp_v1", "legacy_synthetic"] = "legacy_synthetic"
+
+    @property
+    def finding_id(self) -> str:
+        return self.envelope.record_id
+
+    @property
+    def scope(self) -> EnvelopeScope:
+        return self.envelope.scope
+
+    def source_origin_key(self) -> str:
+        """Origin identity based strictly on scoped source(s) and revision(s).
+
+        Two reports from the same scoped source(s) and revision(s) count as ONE
+        origin even if worded differently.
+        """
+        canon_sources = sorted(
+            (
+                {
+                    "scope": s.scope or self.scope.workspace_id,
+                    "kind": s.kind or "",
+                    "ref": s.ref or "",
+                    "source_id": s.source_id,
+                    "revision": s.revision,
+                }
+                for s in self.sources
+            ),
+            key=lambda item: (item["scope"], item["kind"], item["ref"], item["source_id"], item["revision"]),
+        )
+        blob = _canonical_json({
+            "workspace_id": self.scope.workspace_id,
+            "project_id": self.scope.project_id,
+            "sources": canon_sources,
+        })
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def origin_fingerprint(self) -> str:
+        """Stable fingerprint of the finding's origin source(s) and claim.
+
+        Two reports citing the same scoped source(s), revision(s), and claim
+        share this fingerprint and MUST count once rather than as two origins.
+        """
+        canon_sources = sorted(
+            (
+                {
+                    "scope": s.scope or self.scope.workspace_id,
+                    "kind": s.kind or "",
+                    "ref": s.ref or "",
+                    "source_id": s.source_id,
+                    "revision": s.revision,
+                }
+                for s in self.sources
+            ),
+            key=lambda item: (item["scope"], item["kind"], item["ref"], item["source_id"], item["revision"]),
+        )
+        blob = _canonical_json({
+            "workspace_id": self.scope.workspace_id,
+            "project_id": self.scope.project_id,
+            "subject_key": self.subject_key or self.subject,
+            "value": self.value,
+            "claim": self.claim,
+            "sources": canon_sources,
+        })
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def is_expired(self, now_iso: str | None = None) -> bool:
+        if self.status == "expired":
+            return True
+        if self.valid_until is None:
+            return False
+        ref_dt = datetime.fromisoformat(now_iso or utc_now_iso())
+        until_dt = datetime.fromisoformat(self.valid_until)
+        return ref_dt >= until_dt
+
+    def is_eligible_for_local_verification(self, now_iso: str | None = None) -> tuple[bool, str]:
+        """Return ``(eligible, reason_code)`` based strictly on status and effective window."""
+        if self.status == "revoked":
+            return False, "finding_revoked"
+        if self.status == "expired" or self.is_expired(now_iso=now_iso):
+            return False, "finding_expired"
+        if self.status == "stale":
+            return False, "finding_stale"
+        if self.status == "superseded" or self.superseded_by is not None:
+            return False, "finding_superseded"
+        if self.status in ("disputed", "unresolved") or self.conflicts_with:
+            return (
+                False,
+                "unresolved_conflict_human_review_required"
+                if self.high_impact
+                else "finding_conflict_unresolved",
+            )
+        if self.status in ("pending", "uncertain"):
+            return False, "finding_not_current"
+        if self.status not in ("current", "active"):
+            return False, "finding_not_current"
+        if self.claim is None or not self.claim.strip():
+            return False, "finding_claim_unavailable"
+        if self.effective_at is not None:
+            ref_dt = datetime.fromisoformat(now_iso or utc_now_iso())
+            eff_dt = datetime.fromisoformat(self.effective_at)
+            if eff_dt > ref_dt:
+                return False, "finding_not_yet_effective"
+        return True, "ok"
+
+    def to_routing_ref(self) -> dict[str, str]:
+        """Minimal routing reference sent across agents (opaque ID + scope only).
+
+        Never includes ``claim``, ``sources``, transcripts, bodies, or credentials.
+        """
+        return {
+            "finding_id": self.finding_id,
+            "workspace_id": self.scope.workspace_id,
+            "project_id": self.scope.project_id,
+            "pipeline_id": self.scope.pipeline_id,
+            "task_id": self.scope.task_id,
+        }
+
+    def to_ncp_dict(self) -> dict[str, Any]:
+        """Serialize strictly to NCP #100's published ``finding.v1`` schema."""
+        if self.status not in VALID_NCP_FINDING_STATUSES:
+            raise IntelligenceContractError("invalid_record", "payload.status")
+        if self.verification_method not in VALID_NCP_VERIFICATION_METHODS:
+            raise IntelligenceContractError("invalid_record", "payload.verification_method")
+        if (self.claim is not None) != (self.status in _NCP_STATUSES_WITH_CLAIM):
+            raise IntelligenceContractError("invalid_record", "payload.claim")
+        if self.origins is None:
+            raise IntelligenceContractError("invalid_record", "payload.origins")
+        return {
+            "schema_version": INTELLIGENCE_SCHEMA_VERSION,
+            "record_id": self.finding_id,
+            **self.scope.to_dict(),
+            "occurred_at": self.envelope.occurred_at,
+            "kind": KIND_FINDING,
+            "payload": {
+                "status": self.status,
+                "claim": self.claim,
+                "subject": self.subject if self.subject is not None else self.subject_key,
+                "sources": [s.to_ncp_dict() for s in self.sources],
+                "origin_run_id": self.origin_run_id,
+                "verification_method": self.verification_method,
+                "effective_at": self.effective_at,
+                "valid_until": self.valid_until,
+                "superseded_by": self.superseded_by,
+                "conflicts_with": list(self.conflicts_with),
+                "origins": self.origins.to_dict(),
+            },
+        }
+
+    def to_envelope_dict(self) -> dict[str, Any]:
+        if self.wire_format == "ncp_v1":
+            return self.to_ncp_dict()
+        return self.envelope.to_dict()
+
+
+def build_finding_v1_envelope(
+    *,
+    finding_id: str,
+    scope: EnvelopeScope,
+    claim: str | None,
+    sources: Sequence[FindingSource | Mapping[str, Any]],
+    origin_run_id: str,
+    effective_at: str | None,
+    valid_until: str | None,
+    verification_method: str,
+    status: FindingStatus = "active",
+    subject_key: str | None = None,
+    value: str | int | float | bool | None = None,
+    supersedes_finding_id: str | None = None,
+    authority_proven: bool = False,
+    scope_proven: bool = False,
+    effective_time_proven: bool = False,
+    derived_from: Sequence[str] = (),
+    high_impact: bool = False,
+    occurred_at: str | None = None,
+    subject: str | None = None,
+    superseded_by: str | None = None,
+    conflicts_with: Sequence[str] = (),
+    origins: FindingOrigins | Mapping[str, Any] | None = None,
+    wire_format: Literal["ncp_v1", "legacy_synthetic"] = "legacy_synthetic",
+) -> FindingV1:
+    """Build and strictly validate a ``finding.v1`` envelope."""
+    source_dicts = [
+        (src.to_ncp_dict() if wire_format == "ncp_v1" else src.to_dict())
+        if isinstance(src, FindingSource)
+        else dict(src)
+        for src in sources
+    ]
+    if wire_format == "ncp_v1":
+        ncp_origins = (
+            origins.to_dict()
+            if isinstance(origins, FindingOrigins)
+            else dict(origins) if isinstance(origins, Mapping) else {"count": 1, "independence": "single"}
+        )
+        payload: dict[str, Any] = {
+            "status": status,
+            "claim": claim,
+            "subject": subject if subject is not None else subject_key,
+            "sources": source_dicts,
+            "origin_run_id": origin_run_id,
+            "verification_method": verification_method,
+            "effective_at": effective_at,
+            "valid_until": valid_until,
+            "superseded_by": superseded_by,
+            "conflicts_with": list(conflicts_with),
+            "origins": ncp_origins,
+        }
+        raw = {
+            "kind": KIND_FINDING,
+            "schema_version": INTELLIGENCE_SCHEMA_VERSION,
+            "record_id": finding_id,
+            **scope.to_dict(),
+            "occurred_at": occurred_at or utc_now_iso(),
+            "payload": payload,
+        }
+        return parse_ncp_finding_v1(raw, expected_scope=scope)
+
+    payload = {
+        "claim": claim,
+        "sources": source_dicts,
+        "origin_run_id": origin_run_id,
+        "effective_at": effective_at,
+        "valid_until": valid_until,
+        "verification_method": verification_method,
+        "status": status,
+        "authority_proven": bool(authority_proven),
+        "scope_proven": bool(scope_proven),
+        "effective_time_proven": bool(effective_time_proven),
+        "high_impact": bool(high_impact),
+    }
+    if subject_key is not None:
+        payload["subject_key"] = subject_key
+    if value is not None:
+        payload["value"] = value
+    if supersedes_finding_id is not None:
+        payload["supersedes_finding_id"] = supersedes_finding_id
+    if derived_from:
+        payload["derived_from"] = list(dict.fromkeys(str(item) for item in derived_from))
+    raw = {
+        "kind": KIND_FINDING,
+        "schema_version": INTELLIGENCE_SCHEMA_VERSION,
+        "record_id": finding_id,
+        **scope.to_dict(),
+        "occurred_at": occurred_at or utc_now_iso(),
+        "payload": payload,
+    }
+    return parse_finding_v1(raw, expected_scope=scope)
+
+
+def parse_ncp_finding_v1(
+    raw: Mapping[str, Any],
+    *,
+    expected_scope: EnvelopeScope | ConnectionScope | None = None,
+) -> FindingV1:
+    """Strictly validate NCP #100's published ``finding.v1`` schema."""
+    envelope = parse_envelope(
+        raw,
+        expected_kind=KIND_FINDING,
+        expected_scope=expected_scope,
+        allowed_kinds=ALL_V1_KINDS,
+    )
+    payload = envelope.payload
+
+    status = payload.get("status")
+    if not isinstance(status, str) or status not in VALID_NCP_FINDING_STATUSES:
+        raise IntelligenceContractError("invalid_record", "payload.status")
+
+    if "claim" not in payload:
+        raise IntelligenceContractError("invalid_record", "payload.claim: missing")
+    raw_claim = payload.get("claim")
+    if status in _NCP_STATUSES_WITH_CLAIM:
+        if raw_claim is None:
+            raise IntelligenceContractError("invalid_record", "payload.claim: required for status")
+        claim: str | None = _require_short_text(raw_claim, "payload.claim", max_length=2000)
+    else:
+        if raw_claim is not None:
+            raise IntelligenceContractError("invalid_record", "payload.claim: must be null for status")
+        claim = None
+
+    raw_subject = payload.get("subject")
+    subject = (
+        _require_opaque_str(raw_subject, "payload.subject", max_length=512)
+        if raw_subject is not None
+        else None
+    )
+
+    raw_sources = payload.get("sources")
+    if not isinstance(raw_sources, (list, tuple)) or len(raw_sources) > 200:
+        raise IntelligenceContractError("invalid_record", "payload.sources")
+    sources: list[FindingSource] = []
+    seen_source_ids: set[str] = set()
+    for item in raw_sources:
+        src = FindingSource.from_ncp_dict(item)  # type: ignore[arg-type]
+        if src.source_id in seen_source_ids:
+            raise IntelligenceContractError("invalid_record", "payload.sources: duplicate source_id")
+        seen_source_ids.add(src.source_id)
+        sources.append(src)
+
+    origin_run_id = _require_opaque_str(payload.get("origin_run_id"), "payload.origin_run_id", max_length=512)
+    verification_method = payload.get("verification_method")
+    if not isinstance(verification_method, str) or verification_method not in VALID_NCP_VERIFICATION_METHODS:
+        raise IntelligenceContractError("invalid_record", "payload.verification_method")
+
+    raw_eff = payload.get("effective_at")
+    effective_at = _require_utc_timestamp(raw_eff, "payload.effective_at") if raw_eff is not None else None
+    raw_until = payload.get("valid_until")
+    valid_until = _require_utc_timestamp(raw_until, "payload.valid_until") if raw_until is not None else None
+    if (
+        effective_at is not None
+        and valid_until is not None
+        and datetime.fromisoformat(valid_until) < datetime.fromisoformat(effective_at)
+    ):
+        raise IntelligenceContractError("invalid_record", "payload.valid_until")
+
+    raw_sup_by = payload.get("superseded_by")
+    superseded_by = (
+        _require_opaque_str(raw_sup_by, "payload.superseded_by", max_length=512)
+        if raw_sup_by is not None
+        else None
+    )
+
+    raw_conflicts = payload.get("conflicts_with", [])
+    if not isinstance(raw_conflicts, (list, tuple)) or len(raw_conflicts) > 100:
+        raise IntelligenceContractError("invalid_record", "payload.conflicts_with")
+    conflicts_with = tuple(
+        _require_opaque_str(item, "payload.conflicts_with[]", max_length=512)
+        for item in raw_conflicts
+    )
+
+    origins = FindingOrigins.from_dict(payload.get("origins"))  # type: ignore[arg-type]
+
+    canonical_payload: dict[str, Any] = {
+        "status": status,
+        "claim": claim,
+        "subject": subject,
+        "sources": [s.to_ncp_dict() for s in sources],
+        "origin_run_id": origin_run_id,
+        "verification_method": verification_method,
+        "effective_at": effective_at,
+        "valid_until": valid_until,
+        "superseded_by": superseded_by,
+        "conflicts_with": list(conflicts_with),
+        "origins": origins.to_dict(),
+    }
+    clean_env = IntelligenceEnvelope(
+        kind=envelope.kind,
+        schema_version=envelope.schema_version,
+        record_id=envelope.record_id,
+        scope=envelope.scope,
+        occurred_at=envelope.occurred_at,
+        payload=canonical_payload,
+    )
+    return FindingV1(
+        envelope=clean_env,
+        claim=claim,
+        sources=tuple(sources),
+        origin_run_id=origin_run_id,
+        effective_at=effective_at,
+        valid_until=valid_until,
+        verification_method=verification_method,
+        status=status,  # type: ignore[arg-type]
+        subject_key=subject,
+        subject=subject,
+        superseded_by=superseded_by,
+        conflicts_with=conflicts_with,
+        origins=origins,
+        wire_format="ncp_v1",
+    )
+
+
+def _looks_like_ncp_finding_payload(payload: Mapping[str, Any]) -> bool:
+    if any(k in payload for k in ("origins", "subject", "superseded_by", "conflicts_with")):
+        return True
+    status = payload.get("status")
+    if isinstance(status, str) and status in ("current", "stale", "uncertain", "unresolved"):
+        return True
+    if "claim" in payload and payload.get("claim") is None:
+        return True
+    raw_sources = payload.get("sources")
+    if isinstance(raw_sources, (list, tuple)) and any(
+        isinstance(item, Mapping) and ("kind" in item or "ref" in item) for item in raw_sources
+    ):
+        return True
+    return False
+
+
+def parse_finding_v1(
+    raw: Mapping[str, Any],
+    *,
+    expected_scope: EnvelopeScope | ConnectionScope | None = None,
+) -> FindingV1:
+    """Validate and parse a ``finding.v1`` record strictly.
+
+    Dispatches published NCP #100 ``finding.v1`` payloads to
+    :func:`parse_ncp_finding_v1` and earlier synthetic payloads to the strict
+    legacy validator without permitting malformed hybrids.
+    """
+    envelope = parse_envelope(
+        raw,
+        expected_kind=KIND_FINDING,
+        expected_scope=expected_scope,
+        allowed_kinds=ALL_V1_KINDS,
+    )
+    payload = envelope.payload
+    if _looks_like_ncp_finding_payload(payload):
+        return parse_ncp_finding_v1(raw, expected_scope=expected_scope)
+
+    claim = _require_short_text(payload.get("claim"), "payload.claim", max_length=2000)
+    raw_sources = payload.get("sources")
+    if not isinstance(raw_sources, (list, tuple)) or not raw_sources or len(raw_sources) > 100:
+        raise IntelligenceContractError("invalid_record", "payload.sources")
+    dedup_sources: list[FindingSource] = []
+    seen_src: set[tuple[str, str, str, str, str]] = set()
+    for item in raw_sources:
+        src = FindingSource.from_dict(item)  # type: ignore[arg-type]
+        if src.scope is None:
+            raise IntelligenceContractError("invalid_record", "payload.sources[].scope")
+        ident = src.canonical_identity()
+        if ident not in seen_src:
+            seen_src.add(ident)
+            dedup_sources.append(src)
+
+    origin_run_id = _require_opaque_str(payload.get("origin_run_id"), "payload.origin_run_id")
+    effective_at = _require_utc_timestamp(payload.get("effective_at"), "payload.effective_at")
+    raw_until = payload.get("valid_until")
+    valid_until = _require_utc_timestamp(raw_until, "payload.valid_until") if raw_until is not None else None
+    if valid_until is not None and datetime.fromisoformat(valid_until) < datetime.fromisoformat(effective_at):
+        raise IntelligenceContractError("invalid_record", "payload.valid_until")
+
+    verification_method = _require_opaque_str(
+        payload.get("verification_method"), "payload.verification_method", max_length=128
+    )
+    status = payload.get("status")
+    if not isinstance(status, str) or status not in VALID_LEGACY_FINDING_STATUSES:
+        raise IntelligenceContractError("invalid_record", "payload.status")
+
+    raw_subject = payload.get("subject_key")
+    subject_key = (
+        _require_opaque_str(raw_subject, "payload.subject_key", max_length=128)
+        if raw_subject is not None
+        else None
+    )
+    raw_value = payload.get("value")
+    if raw_value is not None and not isinstance(raw_value, (str, int, float, bool)):
+        raise IntelligenceContractError("invalid_record", "payload.value")
+    if isinstance(raw_value, float) and (raw_value != raw_value or raw_value in (float("inf"), float("-inf"))):
+        raise IntelligenceContractError("invalid_record", "payload.value")
+
+    raw_supersedes = payload.get("supersedes_finding_id")
+    supersedes_finding_id = (
+        _require_opaque_str(raw_supersedes, "payload.supersedes_finding_id")
+        if raw_supersedes is not None
+        else None
+    )
+
+    def _optional_bool(key: str) -> bool:
+        val = payload.get(key, False)
+        if type(val) is not bool:
+            raise IntelligenceContractError("invalid_record", f"payload.{key}")
+        return val
+
+    authority_proven = _optional_bool("authority_proven")
+    scope_proven = _optional_bool("scope_proven")
+    effective_time_proven = _optional_bool("effective_time_proven")
+    high_impact = _optional_bool("high_impact")
+    derived_from = (
+        _require_unique_ids(payload["derived_from"], "payload.derived_from", max_length=200)
+        if payload.get("derived_from") is not None
+        else ()
+    )
+
+    canonical_payload: dict[str, Any] = {
+        "claim": claim,
+        "sources": [s.to_dict() for s in dedup_sources],
+        "origin_run_id": origin_run_id,
+        "effective_at": effective_at,
+        "valid_until": valid_until,
+        "verification_method": verification_method,
+        "status": status,
+        "authority_proven": authority_proven,
+        "scope_proven": scope_proven,
+        "effective_time_proven": effective_time_proven,
+        "high_impact": high_impact,
+    }
+    if subject_key is not None:
+        canonical_payload["subject_key"] = subject_key
+    if raw_value is not None:
+        canonical_payload["value"] = raw_value
+    if supersedes_finding_id is not None:
+        canonical_payload["supersedes_finding_id"] = supersedes_finding_id
+    if derived_from:
+        canonical_payload["derived_from"] = list(derived_from)
+
+    clean_env = IntelligenceEnvelope(
+        kind=envelope.kind,
+        schema_version=envelope.schema_version,
+        record_id=envelope.record_id,
+        scope=envelope.scope,
+        occurred_at=envelope.occurred_at,
+        payload=canonical_payload,
+    )
+    return FindingV1(
+        envelope=clean_env,
+        claim=claim,
+        sources=tuple(dedup_sources),
+        origin_run_id=origin_run_id,
+        effective_at=effective_at,
+        valid_until=valid_until,
+        verification_method=verification_method,
+        status=status,  # type: ignore[arg-type]
+        subject_key=subject_key,
+        value=raw_value,
+        supersedes_finding_id=supersedes_finding_id,
+        authority_proven=authority_proven,
+        scope_proven=scope_proven,
+        effective_time_proven=effective_time_proven,
+        derived_from=derived_from,
+        high_impact=high_impact,
+        wire_format="legacy_synthetic",
+    )
+
+
+def compute_verification_retry_key(
+    *,
+    scope: EnvelopeScope,
+    finding_id: str,
+    verifier_run_id: str,
+    checked_revisions: Mapping[str, str],
+    evidence_refs: Sequence[str],
+    decision: str,
+    reason: str = "",
+    additional_spend_required: bool = False,
+) -> str:
+    """Compute a stable retry key binding a verification result to its exact content."""
+    raw = _canonical_json({
+        "scope": scope.to_dict(),
+        "finding_id": finding_id,
+        "verifier_run_id": verifier_run_id,
+        "checked_revisions": dict(sorted(checked_revisions.items())),
+        "evidence_refs": list(dict.fromkeys(evidence_refs)),
+        "decision": decision,
+        "reason": reason,
+        "additional_spend_required": bool(additional_spend_required),
+    })
+    return "vrf_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+@dataclass(frozen=True)
+class VerificationV1:
+    """Parsed ``verification.v1`` record returned by a recipient verifier."""
+
+    envelope: IntelligenceEnvelope
+    finding_id: str
+    checked_revisions: dict[str, str]
+    verifier_run_id: str
+    evidence_refs: tuple[str, ...]
+    reason: str
+    decision: VerificationDecision
+    retry_key: str
+    additional_spend_required: bool = False
+    wire_format: Literal["ncp_v1", "legacy_synthetic"] = "legacy_synthetic"
+
+    @property
+    def verification_id(self) -> str:
+        return self.envelope.record_id
+
+    @property
+    def scope(self) -> EnvelopeScope:
+        return self.envelope.scope
+
+    def to_ncp_record(self) -> dict[str, Any]:
+        """Serialize strictly to NCP #100's published ``verification.v1`` wire format."""
+        if _NAME_RE.fullmatch(self.reason) is None or len(self.reason) > 64:
+            raise IntelligenceContractError("invalid_record", "payload.reason")
+        if len(set(self.evidence_refs)) != len(self.evidence_refs) or len(self.evidence_refs) > 50:
+            raise IntelligenceContractError("invalid_record", "payload.evidence_refs")
+        checked_list = [
+            {
+                "source_id": _require_opaque_str(sid, "payload.checked_revisions[].source_id", max_length=512),
+                "revision": _require_sha_revision(rev, "payload.checked_revisions[].revision"),
+            }
+            for sid, rev in sorted(self.checked_revisions.items())
+        ]
+        if len(checked_list) > 200:
+            raise IntelligenceContractError("invalid_record", "payload.checked_revisions")
+        if self.decision == "accepted" and not (checked_list and self.evidence_refs):
+            raise IntelligenceContractError(
+                "invalid_record", "payload.accepted requires checked_revisions and evidence_refs"
+            )
+        return {
+            "kind": KIND_VERIFICATION,
+            "schema_version": INTELLIGENCE_SCHEMA_VERSION,
+            "record_id": self.verification_id,
+            **self.scope.to_dict(),
+            "occurred_at": self.envelope.occurred_at,
+            "payload": {
+                "finding_id": self.finding_id,
+                "decision": self.decision,
+                "checked_revisions": checked_list,
+                "verifier_run_id": self.verifier_run_id,
+                "evidence_refs": list(self.evidence_refs),
+                "reason": self.reason,
+            },
+        }
+
+    def to_envelope_dict(self) -> dict[str, Any]:
+        if self.wire_format == "ncp_v1":
+            return self.to_ncp_record()
+        return self.envelope.to_dict()
+
+
+def build_verification_v1_envelope(
+    *,
+    verification_id: str,
+    scope: EnvelopeScope,
+    finding_id: str,
+    checked_revisions: Mapping[str, str] | Sequence[Mapping[str, Any]],
+    verifier_run_id: str,
+    evidence_refs: Sequence[str],
+    reason: str,
+    decision: VerificationDecision,
+    retry_key: str | None = None,
+    additional_spend_required: bool = False,
+    occurred_at: str | None = None,
+    wire_format: Literal["ncp_v1", "legacy_synthetic"] = "legacy_synthetic",
+) -> VerificationV1:
+    """Build and strictly validate a ``verification.v1`` envelope."""
+    clean_refs = list(dict.fromkeys(str(item) for item in evidence_refs if str(item)))
+    if isinstance(checked_revisions, Mapping):
+        clean_revs = {str(k): str(v) for k, v in sorted(checked_revisions.items())}
+    else:
+        clean_revs = {}
+        for item in checked_revisions:
+            if not isinstance(item, Mapping):
+                raise IntelligenceContractError("invalid_record", "payload.checked_revisions[]")
+            sid = _require_opaque_str(item.get("source_id"), "payload.checked_revisions[].source_id", max_length=512)
+            rev = _require_opaque_str(item.get("revision"), "payload.checked_revisions[].revision", max_length=1024)
+            if sid in clean_revs:
+                raise IntelligenceContractError("invalid_record", "payload.checked_revisions: duplicate source_id")
+            clean_revs[sid] = rev
+
+    if wire_format == "ncp_v1":
+        if additional_spend_required:
+            raise IntelligenceContractError(
+                "invalid_record", "additional_spend_required is not part of NCP verification.v1"
+            )
+        checked_list = [
+            {"source_id": sid, "revision": rev}
+            for sid, rev in sorted(clean_revs.items())
+        ]
+        raw = {
+            "kind": KIND_VERIFICATION,
+            "schema_version": INTELLIGENCE_SCHEMA_VERSION,
+            "record_id": verification_id,
+            **scope.to_dict(),
+            "occurred_at": occurred_at or utc_now_iso(),
+            "payload": {
+                "finding_id": finding_id,
+                "decision": decision,
+                "checked_revisions": checked_list,
+                "verifier_run_id": verifier_run_id,
+                "evidence_refs": clean_refs,
+                "reason": reason,
+            },
+        }
+        return parse_ncp_verification_v1(raw, expected_scope=scope)
+
+    eff_retry_key = retry_key or compute_verification_retry_key(
+        scope=scope,
+        finding_id=finding_id,
+        verifier_run_id=verifier_run_id,
+        checked_revisions=clean_revs,
+        evidence_refs=clean_refs,
+        decision=decision,
+        reason=reason.strip(),
+        additional_spend_required=bool(additional_spend_required),
+    )
+    raw = {
+        "kind": KIND_VERIFICATION,
+        "schema_version": INTELLIGENCE_SCHEMA_VERSION,
+        "record_id": verification_id,
+        **scope.to_dict(),
+        "occurred_at": occurred_at or utc_now_iso(),
+        "payload": {
+            "finding_id": finding_id,
+            "checked_revisions": clean_revs,
+            "verifier_run_id": verifier_run_id,
+            "evidence_refs": clean_refs,
+            "reason": reason,
+            "decision": decision,
+            "retry_key": eff_retry_key,
+            "additional_spend_required": bool(additional_spend_required),
+        },
+    }
+    return parse_verification_v1(raw, expected_scope=scope)
+
+
+def parse_ncp_verification_v1(
+    raw: Mapping[str, Any],
+    *,
+    expected_scope: EnvelopeScope | ConnectionScope | None = None,
+) -> VerificationV1:
+    """Strictly validate NCP #100's published ``verification.v1`` schema."""
+    envelope = parse_envelope(
+        raw,
+        expected_kind=KIND_VERIFICATION,
+        expected_scope=expected_scope,
+        allowed_kinds=ALL_V1_KINDS,
+    )
+    payload = envelope.payload
+
+    finding_id = _require_opaque_str(payload.get("finding_id"), "payload.finding_id", max_length=512)
+    raw_revs = payload.get("checked_revisions")
+    if not isinstance(raw_revs, (list, tuple)) or len(raw_revs) > 200:
+        raise IntelligenceContractError("invalid_record", "payload.checked_revisions")
+    checked_list: list[dict[str, str]] = []
+    checked_map: dict[str, str] = {}
+    for item in raw_revs:
+        if not isinstance(item, Mapping):
+            raise IntelligenceContractError("invalid_record", "payload.checked_revisions[]")
+        sid = _require_opaque_str(item.get("source_id"), "payload.checked_revisions[].source_id", max_length=512)
+        rev = _require_sha_revision(item.get("revision"), "payload.checked_revisions[].revision")
+        if sid in checked_map:
+            raise IntelligenceContractError("invalid_record", "payload.checked_revisions: duplicate source_id")
+        checked_map[sid] = rev
+        checked_list.append({"source_id": sid, "revision": rev})
+
+    verifier_run_id = _require_opaque_str(payload.get("verifier_run_id"), "payload.verifier_run_id", max_length=512)
+
+    raw_refs = payload.get("evidence_refs")
+    if not isinstance(raw_refs, (list, tuple)) or len(raw_refs) > 50:
+        raise IntelligenceContractError("invalid_record", "payload.evidence_refs")
+    refs_list: list[str] = []
+    seen_refs: set[str] = set()
+    for item in raw_refs:
+        ref = _require_opaque_str(item, "payload.evidence_refs[]", max_length=512)
+        if ref in seen_refs:
+            raise IntelligenceContractError("invalid_record", "payload.evidence_refs: duplicate entry")
+        seen_refs.add(ref)
+        refs_list.append(ref)
+    evidence_refs = tuple(refs_list)
+
+    reason = payload.get("reason")
+    if not isinstance(reason, str) or len(reason) > 64 or _NAME_RE.fullmatch(reason) is None:
+        raise IntelligenceContractError("invalid_record", "payload.reason")
+
+    decision = payload.get("decision")
+    if not isinstance(decision, str) or decision not in VALID_VERIFICATION_DECISIONS:
+        raise IntelligenceContractError("invalid_record", "payload.decision")
+
+    if decision == "accepted" and not (checked_list and evidence_refs):
+        raise IntelligenceContractError(
+            "invalid_record", "payload.decision: accepted requires checked_revisions and evidence_refs"
+        )
+
+    retry_key = compute_verification_retry_key(
+        scope=envelope.scope,
+        finding_id=finding_id,
+        verifier_run_id=verifier_run_id,
+        checked_revisions=checked_map,
+        evidence_refs=evidence_refs,
+        decision=decision,
+        reason=reason,
+        additional_spend_required=False,
+    )
+    canonical_payload: dict[str, Any] = {
+        "finding_id": finding_id,
+        "decision": decision,
+        "checked_revisions": checked_list,
+        "verifier_run_id": verifier_run_id,
+        "evidence_refs": list(evidence_refs),
+        "reason": reason,
+    }
+    clean_env = IntelligenceEnvelope(
+        kind=envelope.kind,
+        schema_version=envelope.schema_version,
+        record_id=envelope.record_id,
+        scope=envelope.scope,
+        occurred_at=envelope.occurred_at,
+        payload=canonical_payload,
+    )
+    return VerificationV1(
+        envelope=clean_env,
+        finding_id=finding_id,
+        checked_revisions=checked_map,
+        verifier_run_id=verifier_run_id,
+        evidence_refs=evidence_refs,
+        reason=reason,
+        decision=decision,  # type: ignore[arg-type]
+        retry_key=retry_key,
+        additional_spend_required=False,
+        wire_format="ncp_v1",
+    )
+
+
+def parse_verification_v1(
+    raw: Mapping[str, Any],
+    *,
+    expected_scope: EnvelopeScope | ConnectionScope | None = None,
+) -> VerificationV1:
+    """Validate and parse a ``verification.v1`` record strictly.
+
+    Dispatches published NCP #100 records (list of ``{source_id, revision}``)
+    to :func:`parse_ncp_verification_v1` and legacy synthetic mapping records
+    to the strict legacy validator.
+    """
+    envelope = parse_envelope(
+        raw,
+        expected_kind=KIND_VERIFICATION,
+        expected_scope=expected_scope,
+        allowed_kinds=ALL_V1_KINDS,
+    )
+    payload = envelope.payload
+    raw_revs = payload.get("checked_revisions")
+    if isinstance(raw_revs, (list, tuple)):
+        return parse_ncp_verification_v1(raw, expected_scope=expected_scope)
+
+    finding_id = _require_opaque_str(payload.get("finding_id"), "payload.finding_id")
+    if not isinstance(raw_revs, Mapping) or len(raw_revs) > 200:
+        raise IntelligenceContractError("invalid_record", "payload.checked_revisions")
+    checked_revisions: dict[str, str] = {}
+    for k, v in sorted(raw_revs.items()):
+        ck = _require_opaque_str(k, "payload.checked_revisions.key")
+        cv = _require_opaque_str(v, "payload.checked_revisions.value", max_length=1024)
+        checked_revisions[ck] = cv
+
+    verifier_run_id = _require_opaque_str(payload.get("verifier_run_id"), "payload.verifier_run_id")
+    evidence_refs = _require_unique_ids(payload.get("evidence_refs", ()), "payload.evidence_refs", max_length=50)
+    reason = _require_short_text(payload.get("reason"), "payload.reason", max_length=300)
+    decision = payload.get("decision")
+    if not isinstance(decision, str) or decision not in VALID_VERIFICATION_DECISIONS:
+        raise IntelligenceContractError("invalid_record", "payload.decision")
+
+    additional_spend = payload.get("additional_spend_required", False)
+    if type(additional_spend) is not bool:
+        raise IntelligenceContractError("invalid_record", "payload.additional_spend_required")
+    if additional_spend and decision != "unresolved":
+        raise IntelligenceContractError(
+            "invalid_record", "payload.decision must be unresolved when additional_spend_required is true"
+        )
+
+    raw_retry_key = payload.get("retry_key")
+    retry_key = (
+        _require_opaque_str(raw_retry_key, "payload.retry_key", max_length=128)
+        if raw_retry_key is not None
+        else compute_verification_retry_key(
+            scope=envelope.scope,
+            finding_id=finding_id,
+            verifier_run_id=verifier_run_id,
+            checked_revisions=checked_revisions,
+            evidence_refs=evidence_refs,
+            decision=decision,
+            reason=reason,
+            additional_spend_required=additional_spend,
+        )
+    )
+
+    canonical_payload: dict[str, Any] = {
+        "finding_id": finding_id,
+        "checked_revisions": checked_revisions,
+        "verifier_run_id": verifier_run_id,
+        "evidence_refs": list(evidence_refs),
+        "reason": reason,
+        "decision": decision,
+        "retry_key": retry_key,
+        "additional_spend_required": additional_spend,
+    }
+    clean_env = IntelligenceEnvelope(
+        kind=envelope.kind,
+        schema_version=envelope.schema_version,
+        record_id=envelope.record_id,
+        scope=envelope.scope,
+        occurred_at=envelope.occurred_at,
+        payload=canonical_payload,
+    )
+    return VerificationV1(
+        envelope=clean_env,
+        finding_id=finding_id,
+        checked_revisions=checked_revisions,
+        verifier_run_id=verifier_run_id,
+        evidence_refs=evidence_refs,
+        reason=reason,
+        decision=decision,  # type: ignore[arg-type]
+        retry_key=retry_key,
+        additional_spend_required=additional_spend,
+        wire_format="legacy_synthetic",
+    )

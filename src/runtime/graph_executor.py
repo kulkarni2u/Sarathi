@@ -1005,6 +1005,21 @@ class TaskGraphExecutor:
         )
         self._ncp_whisper_targets.add((pipeline_id, target_node))
 
+    def _ncp_emit_finding_ref(
+        self, *, target_node: str, finding_ref: dict[str, Any], pipeline_id: str
+    ) -> str | None:
+        """Route only an opaque finding ID and minimal scope via ``whisper_router.emit_finding_ref``."""
+        if self.ncp_whisper_router is None:
+            raise RuntimeError("no NCP whisper router configured")
+        wid = self.ncp_whisper_router.emit_finding_ref(
+            from_agent="s.sarathi",
+            target=f"s.{target_node}",
+            finding_ref=finding_ref,
+            pipeline_id=pipeline_id,
+        )
+        self._ncp_whisper_targets.add((pipeline_id, target_node))
+        return wid
+
     def _ncp_emit_fanout_whispers(
         self, node: dict, branch_ids: list[str], synthesize_id: str, *, pipeline_id: str
     ) -> list[str]:
@@ -1365,6 +1380,18 @@ class TaskGraphExecutor:
         is_branch = "-branch-" in node_id
         is_target = (pipeline_id, node_id) in self._ncp_whisper_targets
         if active_traced_context is not None:
+            if active_traced_context.get("blocks_dispatch"):
+                pause_reason = str(active_traced_context.get("reason_code") or "mandatory_unavailable")
+                return {
+                    "dispatched": False,
+                    "success": False,
+                    "error": pause_reason,
+                    "artifacts": {
+                        "stop_reason": "protected_execution_paused",
+                        "pause_execution": True,
+                        "reason_code": pause_reason,
+                    },
+                }
             context_pack_artifact, token_budget = self._local_context(node_for_context, graph)
             traced_text = str(active_traced_context.get("context_text") or "")
             if active_traced_context.get("required_ids") and not traced_text.strip():

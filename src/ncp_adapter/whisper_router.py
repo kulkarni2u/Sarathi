@@ -101,3 +101,42 @@ class NCPWhisperRouter(NCPTransportMixin):
     def ack(self, agent_id: str, whisper_ids: list[str]) -> int:
         """Acknowledge signals the node has acted on, so they are not re-delivered."""
         return self._call_ack_whispers(agent_id=agent_id, whisper_ids=whisper_ids)
+
+    def emit_finding_ref(
+        self,
+        *,
+        from_agent: str,
+        target: str,
+        finding_ref: dict[str, Any],
+        confidence: float = 0.90,
+        pipeline_id: str | None = None,
+    ) -> str | None:
+        """Route ONLY an opaque ``finding_id`` and minimal scope to ``target``.
+
+        Refuses transcripts, bodies, credentials, claims, or source metadata
+        so private evidence never travels across agent whispers.
+        """
+        from .verified_handoffs import sanitize_routing_ref
+
+        safe_ref = sanitize_routing_ref(finding_ref)
+        eff_pipeline = pipeline_id or safe_ref["pipeline_id"]
+        return self.emit(
+            from_agent=from_agent,
+            target=target,
+            whisper_type="finding_ref",
+            payload=json.dumps(safe_ref, separators=(",", ":"), sort_keys=True),
+            confidence=confidence,
+            pipeline_id=eff_pipeline,
+        )
+
+    @staticmethod
+    def parse_finding_ref(whisper: dict[str, Any]) -> dict[str, str]:
+        """Extract and validate the minimal opaque finding routing ref from a whisper."""
+        from .verified_handoffs import sanitize_routing_ref
+
+        raw = {
+            k: v
+            for k, v in whisper.items()
+            if k not in ("kind", "whisper_id", "from_agent")
+        }
+        return sanitize_routing_ref(raw)

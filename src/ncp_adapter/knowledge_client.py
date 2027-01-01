@@ -869,6 +869,77 @@ class NCPKnowledgeClient:
             duration_ms=duration_ms,
         )
 
+    def detect_capabilities(
+        self,
+        *,
+        raw_config: Mapping[str, Any] | None = None,
+        existing_installation: bool | None = None,
+        ambiguous_installation: bool = False,
+        is_new_repo_setup: bool = False,
+        repository_bound: bool | None = None,
+        identity_valid: bool | None = None,
+        host_controls_outbound: bool = False,
+        transport_kind: Literal["lifecycle_stdio", "lifecycle_sdk", "mcp_tool_only", "none"] | None = None,
+        no_ncp: bool = False,
+        ncp_explicitly_required: bool = False,
+        denials: Sequence[str] = (),
+        principal: PrincipalContext | None = None,
+    ) -> dict[str, Any]:
+        """Read-only capability detection honoring binding, ``[experience].profile``, and overrides.
+
+        NEVER writes a profile to an existing project during detection. Exposes
+        setup status and reason why a capability is unavailable without secrets.
+        """
+        from .verified_handoffs import ExperienceProfileError, resolve_experience_profile
+
+        eff_existing = (not is_new_repo_setup) if existing_installation is None else bool(existing_installation)
+        effective_principal = principal if principal is not None else self.principal
+        eff_identity = (
+            bool(identity_valid)
+            if identity_valid is not None
+            else bool(effective_principal is not None and effective_principal.bearer_token)
+        )
+        cfg_map = raw_config if isinstance(raw_config, Mapping) else {}
+        lifecycle_cfg = cfg_map.get("lifecycle") if isinstance(cfg_map.get("lifecycle"), Mapping) else {}
+        eff_bound = (
+            bool(repository_bound)
+            if repository_bound is not None
+            else bool(lifecycle_cfg.get("repository_id"))
+        )
+        if transport_kind is not None:
+            eff_transport = transport_kind
+        elif self.mode == "mcp":
+            eff_transport = "mcp_tool_only"
+        else:
+            eff_transport = "none"
+
+        try:
+            caps = resolve_experience_profile(
+                cfg_map,
+                existing_installation=eff_existing,
+                ambiguous_installation=ambiguous_installation,
+                is_new_repo_setup=is_new_repo_setup,
+                repository_bound=eff_bound,
+                identity_valid=eff_identity,
+                host_controls_outbound=host_controls_outbound,
+                transport_kind=eff_transport,
+                no_ncp=no_ncp,
+                ncp_explicitly_required=ncp_explicitly_required,
+                denials=denials,
+            )
+        except ExperienceProfileError as exc:
+            return {
+                "profile": None,
+                "setup_status": "invalid",
+                "delivery": "disabled",
+                "reason_code": exc.reason_code,
+                "reason": exc.detail or "Invalid [experience].profile value.",
+                "wrote_config": False,
+                "grants_extra_access": False,
+                "authorizes_extra_spend": False,
+            }
+        return caps.sanitized_summary()
+
 
 def _verify_tool_schema(tool_entry: Mapping[str, Any], required_props: set[str]) -> None:
     schema = tool_entry.get("inputSchema")

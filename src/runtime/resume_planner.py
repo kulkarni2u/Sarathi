@@ -377,11 +377,15 @@ def plan_selective_resume(
     expected_dependency_map: Mapping[str, Sequence[str]] | None = None,
     current_output_fingerprints: Mapping[str, str] | None = None,
     current_graph_revision: int | None = None,
+    finding_status_by_node: Mapping[str, str | bool | None] | None = None,
+    finding_conflicts_by_node: Mapping[str, bool] | None = None,
 ) -> ResumePlan:
     """Compute a deterministic selective resume plan in dependency order.
 
     ``live_input_revisions`` must come from a read made now. Values restored with the task are what
     was true when it was saved; pass ``None`` if nothing newer could be read.
+    Verified findings never substitute for live input coverage, ``contract_set_id``,
+    human approvals, or durable claim checks.
     """
     started = time.monotonic()
     graph_rev = (
@@ -483,6 +487,26 @@ def plan_selective_resume(
                 "Graph dependencies are incomplete or cyclic. Pause and publish a fresh plan before executing.",
             )
             continue
+
+        # 2b. Phase 8B unresolved finding conflicts & invalid finding statuses pause both completed and pending work.
+        if finding_conflicts_by_node and finding_conflicts_by_node.get(nid) is True:
+            _record(
+                "REVIEW",
+                "finding_conflict_unresolved",
+                "Conflicting findings remain unresolved; preserve both and pause for human review.",
+            )
+            continue
+        if finding_status_by_node is not None and nid in finding_status_by_node:
+            f_status = finding_status_by_node[nid]
+            if f_status in ("revoked", "expired", "rejected", "disputed", "unresolved", "unavailable", False, None):
+                _record(
+                    "REVIEW",
+                    "finding_conflict_unresolved"
+                    if f_status == "disputed"
+                    else f"finding_{f_status if isinstance(f_status, str) else 'invalid'}",
+                    "Referenced finding is revoked, expired, disputed, or unresolved; pause for review.",
+                )
+                continue
 
         # Evaluate upstream decisions.
         upstream_decisions = [decisions_by_id[d] for d in deps if d in decisions_by_id]

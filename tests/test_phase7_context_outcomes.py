@@ -1,4 +1,4 @@
-"""Phase 7B tests against NCP PR #96's published intelligence_v1 fixtures & real handlers.
+"""Phase 7B tests against NCP PR #100's published intelligence_v1 fixtures & real handlers.
 
 Covers all six P1 findings from ``Sarathi_PR_27_Antigravity_Review.pdf``:
 - P1.1: Published ``manifest.json``, ``records.json``, ``f01_baseline.json``,
@@ -78,7 +78,7 @@ def _published_fixtures_dir() -> Path:
         return DEFAULT_SIBLING_FIXTURES
     pytest.fail(
         "Published intelligence_v1 fixtures not found. Set SARATHI_NCP_INTELLIGENCE_FIXTURES_DIR "
-        f"or check out neural-context-protocol PR #96 at {DEFAULT_SIBLING_FIXTURES}."
+        f"or check out neural-context-protocol PR #100 at {DEFAULT_SIBLING_FIXTURES}."
     )
 
 
@@ -159,7 +159,9 @@ def test_published_manifest_sha256_and_records_cases():
     fx_dir = _published_fixtures_dir()
     manifest = _load_published("manifest.json")
     assert manifest["fixtures"] == "intelligence_v1"
-    assert manifest["fixture_version"] == 1
+    assert manifest["fixture_version"] == 2
+    assert {"finding", "verification"} <= manifest["kinds"].keys()
+    assert {"F04", "F05"} <= manifest["scenarios"].keys()
     for filename, expected_sha in manifest["sha256"].items():
         actual_sha = hashlib.sha256((fx_dir / filename).read_bytes()).hexdigest()
         assert actual_sha == expected_sha, f"sha256 mismatch for {filename}"

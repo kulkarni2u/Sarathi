@@ -699,4 +699,64 @@ class NCPContextAdapter(NCPTransportMixin):
             "pause_reason": None,
         }
 
+    # ------------------------------------------------------------------
+    # Phase 8B: lifecycle delivery (zero model tool calls, post-truncation IDs)
+    # ------------------------------------------------------------------
 
+    def deliver_lifecycle_context(
+        self,
+        *,
+        lifecycle_client: Any,
+        task_handle: str,
+        turn_id: str,
+        attempt_id: str,
+        text: str,
+        paths: Iterable[str] = (),
+        symbols: Iterable[str] = (),
+        max_tokens: int | None = None,
+        required_item_ids: Iterable[str] = (),
+        revision: str | None = None,
+        ncp_already_owns_call: bool = False,
+        ncp_explicitly_required: bool = False,
+        no_ncp: bool = False,
+        profile: str = "standard",
+        delivery_mode: str = "automatic",
+    ) -> Any:
+        """Inject bounded authorized context before a model call via the Phase 7.6 lifecycle adapter.
+
+        - Preserves the fixed 840-token baseline unless ``max_tokens`` is configured.
+        - Avoids duplicate assembly if ``ncp_already_owns_call`` is True.
+        - Records delivered IDs strictly on ``outcome_ledger.note_delivered`` after
+          truncation — NEVER infers ``used_ids`` or ``verified_ids`` from delivery.
+        """
+        from .verified_handoffs import DEFAULT_FIXED_CONTEXT_TOKENS
+
+        eff_budget = (
+            int(max_tokens)
+            if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0
+            else DEFAULT_FIXED_CONTEXT_TOKENS
+        )
+        result = lifecycle_client.prepare_before_model_call(
+            task_handle=task_handle,
+            turn_id=turn_id,
+            attempt_id=attempt_id,
+            text=text,
+            paths=list(paths),
+            symbols=list(symbols),
+            max_tokens=eff_budget,
+            required_item_ids=list(required_item_ids),
+            revision=revision,
+            ncp_already_owns_call=ncp_already_owns_call,
+            ncp_explicitly_required=ncp_explicitly_required,
+            no_ncp=no_ncp,
+            profile=profile,
+            delivery_mode=delivery_mode,
+        )
+        if (
+            result.allowed
+            and result.delivered_ids
+            and self.outcome_ledger is not None
+            and hasattr(self.outcome_ledger, "note_delivered")
+        ):
+            self.outcome_ledger.note_delivered(attempt_id, list(result.delivered_ids))
+        return result

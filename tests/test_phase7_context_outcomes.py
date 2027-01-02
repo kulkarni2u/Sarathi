@@ -159,7 +159,7 @@ def test_published_manifest_sha256_and_records_cases():
     fx_dir = _published_fixtures_dir()
     manifest = _load_published("manifest.json")
     assert manifest["fixtures"] == "intelligence_v1"
-    assert manifest["fixture_version"] == 2
+    assert manifest["fixture_version"] == 3
     assert {"finding", "verification"} <= manifest["kinds"].keys()
     assert {"F04", "F05"} <= manifest["scenarios"].keys()
     for filename, expected_sha in manifest["sha256"].items():

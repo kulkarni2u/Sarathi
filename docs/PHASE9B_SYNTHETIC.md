@@ -1,6 +1,6 @@
 # Phase 9B local experiment
 
-The baseline is Sarathi 8504ff970d141ddabd6105d57d554604c836362f. Both CI references remain on NCP 97e16238ad83606888d9dd1f8e60bc8f5da36fbf pending merged Phase 9A.
+The baseline is Sarathi 8504ff970d141ddabd6105d57d554604c836362f. Both CI references are pinned to merged NCP PR #102 at fca9177e913d6578a3165a8d94eb9c8657090305.
 
 ## Boundaries and gaps
 
@@ -15,7 +15,7 @@ From a checkout with project dependencies and pytest and jsonschema installed, r
 
     PYTHONPATH=src python -m pytest -q -rs tests/test_runtime_learning.py tests/test_ncp_adapter/test_improvement.py tests/test_phase9b.py --junitxml=phase9b-junit.xml
 
-The five JSON inputs under tests/fixtures/phase9b/v3 are verbatim V3 fixtures from neural-context-protocol PR #102 at 9f0708f2d82415ed224c6b41fb99d081a1b60b01. Add that checkout to PYTHONPATH before src to exercise the two direct SQLite tests. They skip if ncp.policy is absent. inputs.json adds local synthetic replay cases. Tests freeze the clock in the draft window.
+The five JSON inputs under tests/fixtures/phase9b/v3 are verbatim V3 fixtures from merged neural-context-protocol PR #102 at fca9177e913d6578a3165a8d94eb9c8657090305. Add that checkout to PYTHONPATH before src to exercise the two direct SQLite tests. They skip if ncp.policy is absent. inputs.json adds local synthetic replay cases. Tests freeze the clock in the draft window.
 
 The digest is SHA-256 of ASCII compact sorted JSON for ["ncp-policy-proposal/1", covered_payload]. Only known fields count, recursively. Review shows the original envelope next to digest_covered_payload. F06 v1 yields ac54b00d42c51a7344da4069bf71fc5d313aef1cd5bee2eb675b7a89d787e0d1. Both V3 vectors must match byte for byte. Replay IDs include ordered inputs, scope, base and this digest. Latencies measure only local evaluation. Bytes approximate input volume. There is no provider savings estimate.
 

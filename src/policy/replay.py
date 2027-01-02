@@ -60,7 +60,8 @@ def evaluate(enabled, case):
     )
 
 
-def validate_cases(cases, incidents):
+def _check_rows(cases):
+    """The ids, those that fail without the rule, and the kinds of change that are not skipped."""
     if not isinstance(cases, list) or not cases:
         raise ValueError("empty replay")
     ids = set()
@@ -83,8 +84,23 @@ def validate_cases(cases, incidents):
             changes.add(c["change"])
             if evaluate(False, c) == "repeat_error":
                 failures.add(c["id"])
+    return ids, failures, changes
+
+
+def validate_cases(cases, incidents):
+    """The incidents that led to the rule, all of them and no other failure."""
+    _, failures, changes = _check_rows(cases)
     if failures != set(incidents) or not {"documentation_only", "other"} <= changes:
         raise ValueError("incomplete replay coverage")
+
+
+def validate_holdout(holdout, cases, incidents):
+    """Cases that had no part in the rule. They come on top of the incidents and replace none."""
+    ids, failures, _ = _check_rows(holdout)
+    if ids & {*incidents, *(c["id"] for c in cases)}:
+        raise ValueError("holdout repeats a replay case")
+    if any(c["skip"] for c in holdout) or not failures or failures == ids:
+        raise ValueError("incomplete holdout: it needs errors and valid cases, and skips none")
 
 
 def _metrics(enabled, cases):
@@ -127,9 +143,10 @@ def _metrics(enabled, cases):
     }
 
 
-def compare(record, cases):
+def compare(record, cases, holdout):
     p = record["payload"]
     validate_cases(cases, p["incident_ids"])
+    validate_holdout(holdout, cases, p["incident_ids"])
     if (
         p["rule"] != RULE
         or p["exceptions"] != EXCEPTIONS
@@ -141,12 +158,16 @@ def compare(record, cases):
         "base_policy_version": BASE,
         "scope": p["scope"],
         "inputs": cases,
+        "holdout": holdout,
     }
+    base, candidate = compile_rule(False), compile_rule(True)
     return dict(
         **binding,
         replay_id=digest(binding),
-        base=_metrics(compile_rule(False), cases),
-        candidate=_metrics(compile_rule(True), cases),
+        base=_metrics(base, cases),
+        candidate=_metrics(candidate, cases),
+        holdout_base=_metrics(base, holdout),
+        holdout_candidate=_metrics(candidate, holdout),
     )
 
 

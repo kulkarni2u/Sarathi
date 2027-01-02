@@ -268,10 +268,13 @@ class SyntheticPilot:
             raise EvidenceWithdrawn("missing or withdrawn evidence", key)
         return record, grant
 
-    def replay(self, key, session, cases):
+    def replay(self, key, session, cases, holdout):
+        """``cases`` covers the incidents. ``holdout`` is separate; an approval is for both."""
         with self._transaction():
             record, _ = self._check(key, session)
-            report = compare(record, json.loads(canonical(cases)))
+            report = compare(
+                record, json.loads(canonical(cases)), json.loads(canonical(holdout))
+            )
             rid = report["replay_id"]
             self.db.execute(
                 "INSERT OR IGNORE INTO replays VALUES(?,?,?,?)",
@@ -297,6 +300,7 @@ class SyntheticPilot:
                         "base_policy_version",
                         "scope",
                         "inputs",
+                        "holdout",
                     )
                 }
             )
@@ -381,7 +385,8 @@ class SyntheticPilot:
             _, grant = self._check(key, session)
             results = self._report(key, rid)
             if action == "approve" and any(
-                results["candidate"][k]
+                results[part][k]
+                for part in ("candidate", "holdout_candidate")
                 for k in ("false_blocks", "repeat_errors", "skipped")
             ):
                 raise PermissionError("incomplete or unsafe replay")
@@ -430,7 +435,8 @@ class SyntheticPilot:
                 or latest["content_digest"] != key
                 or content_digest(latest["record"]["payload"]) != key
             ):
-                raise PermissionError("NCP approval or evidence missing")
+                # NCP takes an approval back when its owner may not decide any more.
+                raise PermissionError("NCP approval, authority or evidence missing")
             self._execution(key, None)
         return record["payload"]["scope"]["cohort"], grant
 
@@ -525,6 +531,13 @@ class SyntheticPilot:
         )
         return event
 
+    def _queue_observed(self, key, rid, reason):
+        """What Sarathi has found in force, for NCP. It names no actor and is sent once."""
+        if not self.db.execute(
+            "SELECT 1 FROM events WHERE id=?", (digest([key, rid, "observed"]),)
+        ).fetchone():
+            self._event(key, rid, "observed", None, reason)
+
     def _restore(self, key, actor, action="rollback"):
         with self._transaction():
             pilot = self._pilot()
@@ -557,9 +570,12 @@ class SyntheticPilot:
                 # Never attribute an automatic recovery to a human owner or queue
                 # actor="recovery" into the NCP outbox. Keep the pilot frozen at
                 # BASE until the owner explicitly rolls back or NCP refuses the
-                # pending activation.
+                # pending activation. NCP hears that BASE is in force, so that it
+                # freezes the scope for everybody who asks it.
                 self.db.execute("UPDATE pilot SET state='frozen' WHERE id=1")
-                return self._local_recovery_event(key, rid, actor)
+                event = self._local_recovery_event(key, rid, actor)
+                self._queue_observed(key, rid, "recovery")
+                return event
             self.db.execute("DELETE FROM pilot WHERE id=1")
             result = self._event(key, rid, action, actor, "")
             if not activated:
@@ -596,7 +612,6 @@ class SyntheticPilot:
         if pilot["state"] == "active":
             try:
                 self._active(pilot, session)
-                return
             except EvidenceWithdrawn:
                 with self._transaction():
                     self.db.execute(
@@ -606,7 +621,20 @@ class SyntheticPilot:
                 return
             except Exception:  # noqa: BLE001 - any failure of live authorization forces restoration
                 return self._restore(key, "recovery")
+            if not self._authority_lost(key):
+                return
         self._restore(key, "recovery")
+
+    def _authority_lost(self, key):
+        """NCP's principals say who may decide; the grant here can only refuse more.
+
+        If NCP cannot be asked, this raises and changes nothing: no decision is
+        made under the pilot without NCP's answer either.
+        """
+        if self.reporter is None:
+            return False
+        state = self.reporter.execution(self._load(key)["payload"]["scope"])
+        return "authority_lost" in state["reasons"]
 
     def _active(self, pilot, session):
         key = pilot["hash"]
@@ -657,13 +685,17 @@ class SyntheticPilot:
             return pilot["hash"]
 
     def simulate(self, key, session, rid, cohort, case_id):
-        """Run only a frozen synthetic case. Control always uses the base rule."""
+        """Run only a frozen synthetic case, of the replay or its holdout. Control always uses the base rule."""
         with self._transaction():
             current = self._pilot()
             self._check(key, session, running=bool(current and current["hash"] == key))
             report = self._report(key, rid)
             case = next(
-                (c for c in report["inputs"] if c["id"] == case_id and not c["skip"]),
+                (
+                    c
+                    for c in [*report["inputs"], *report["holdout"]]
+                    if c["id"] == case_id and not c["skip"]
+                ),
                 None,
             )
             if case is None:
@@ -739,7 +771,9 @@ class SyntheticPilot:
                 and current["hash"] == key
                 and current["state"] == "frozen"
                 and later
-                and all(row["action"] == "recovery_rollback" for row in later)
+                and all(
+                    row["action"] in ("recovery_rollback", "observed") for row in later
+                )
             ):
                 rid = current["replay"]
                 if act_row["id"] != digest([key, rid, "activate"]) or any(
@@ -753,7 +787,8 @@ class SyntheticPilot:
                 if (
                     rid is None
                     or any(
-                        row["action"] not in ("rollback", "retire", "recovery_rollback")
+                        row["action"]
+                        not in ("rollback", "retire", "recovery_rollback", "observed")
                         or row["id"] != digest([key, rid, row["action"]])
                         for row in later
                     )
@@ -763,7 +798,7 @@ class SyntheticPilot:
                 # Never clear NCP's freeze unless every worker is verified at BASE.
                 self._verify_workers(BASE)
                 for row in later:
-                    if row["delivered"] == 0:
+                    if row["delivered"] == 0 and row["action"] != "observed":
                         # NCP rejected the activation, so it has no activation to undo.
                         # Preserve the local rollback/retire receipt outside the outbox.
                         self.db.execute(
@@ -774,14 +809,7 @@ class SyntheticPilot:
             self.db.execute(
                 "UPDATE events SET delivered=-2 WHERE id=?", (event["record_id"],)
             )
-            observed_id = digest([key, rid, "observed"])
-            if (
-                self.db.execute(
-                    "SELECT 1 FROM events WHERE id=?", (observed_id,)
-                ).fetchone()
-                is None
-            ):
-                self._event(key, rid, "observed", None, reason)
+            self._queue_observed(key, rid, reason)
 
     def sync(self, owner_session, service_session, owner):
         """Receive through separately connected PolicySessions. Never retain an owner token."""

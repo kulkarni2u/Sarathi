@@ -1300,3 +1300,23 @@ def test_unknown_authority_does_not_activate(f06, tmp_path):
     s._verify_workers(BASE)
     assert s._pilot() is None
     s.db.close()
+
+
+def test_real_ncp_owner_back_before_anybody_has_looked(f06, tmp_path):
+    """NCP hears of the activation while the owner is gone, and of nothing else. The approval stays lost."""
+    s, key, owner, report, scope, _ = _real_ncp_connected(f06, tmp_path)
+    rid = s.db.execute("SELECT id FROM replays").fetchone()[0]
+    _olivia_may_decide(tmp_path, False)
+    with pytest.raises(RuntimeError, match="queued observed"):
+        s.sync(TOKEN, "service", owner)
+    _olivia_may_decide(tmp_path, True)
+    s.sync(TOKEN, "service", owner)
+    state = report.execution(scope)
+    assert state["policy_version"] == BASE and state["frozen"] is False
+    # Gone in NCP, and Sarathi does not ask for it a second time either.
+    assert report.proposal(s._load(key)["payload"]["proposal_id"])["status"] == "draft"
+    with pytest.raises(PermissionError, match="fresh approval required"):
+        s.activate(key, TOKEN, rid)
+    s._verify_workers(BASE)
+    assert s._pilot() is None
+    s.db.close()

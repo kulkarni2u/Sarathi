@@ -46,7 +46,7 @@ jobs:
           repository: kulkarni2u/neural-context-protocol
           # NCP branch commit with authority_lost, on top of PR #102. Pin its merge commit before
           # this is merged. Keep the package and fixtures in sync.
-          ref: 4512dad50c0ad5a367c78050284831ebb5e28117
+          ref: 2dfbeb238307ab5757e994355f5f06966f3d25ac
           path: .ncp-fixtures
           sparse-checkout: |
             tests/fixtures/knowledge_changes_v1
@@ -61,7 +61,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@4512dad50c0ad5a367c78050284831ebb5e28117"
+          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@2dfbeb238307ab5757e994355f5f06966f3d25ac"
           python -m pip install -e ".[tui]"
           python -c "import ncp.consistency, ncp.integration.service, ncp.intelligence.tracing, ncp.intelligence.records, ncp.policy"
           python -m pip install pytest jsonschema
@@ -299,6 +299,7 @@ jobs:
               "test_real_ncp_owner_revoked_while_the_pilot_runs",
               "test_real_ncp_owner_revoked_before_the_report[False]",
               "test_real_ncp_owner_revoked_before_the_report[True]",
+              "test_real_ncp_owner_back_before_anybody_has_looked",
               "test_unknown_authority_does_not_activate",
               "test_holdout_does_not_stand_in_for_an_incident",
               "test_holdout_runs_in_pilot_control_and_rollback",

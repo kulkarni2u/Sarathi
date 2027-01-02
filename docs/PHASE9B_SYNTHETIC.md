@@ -1,6 +1,6 @@
 # Phase 9B local experiment
 
-The baseline is Sarathi 8504ff970d141ddabd6105d57d554604c836362f. Both CI references are pinned to NCP 4512dad50c0ad5a367c78050284831ebb5e28117, which adds `authority_lost` on top of merged PR #102 (fca9177e913d6578a3165a8d94eb9c8657090305).
+The baseline is Sarathi 8504ff970d141ddabd6105d57d554604c836362f. Both CI references are pinned to NCP 2dfbeb238307ab5757e994355f5f06966f3d25ac, which adds `authority_lost` on top of merged PR #102 (fca9177e913d6578a3165a8d94eb9c8657090305).
 
 ## Boundaries and gaps
 
@@ -33,9 +33,9 @@ NCP's `[principals]` is the one place that says who may decide. The `Grant` here
 - If NCP cannot be asked, nothing is activated, nothing is decided under a running pilot, and `reconcile` raises and changes nothing.
 - `reconcile` restores the workers if NCP says `authority_lost` for the running pilot, also if the directory here still knows the owner.
 - After any automatic recovery of an activated pilot, one `observed` event with the base version and no actor goes to NCP. NCP then answers `frozen` (`not_reconciled`) to every reader until the owner has rolled back. The receipt with `actor="recovery"` stays local.
-- An activation that is still waiting is sent first. If the owner has lost authority in NCP by then, NCP refuses it as `authority_lost` and keeps the refusal, and the row stays here as `delivered=-2`. A rollback in the name of such an owner is refused too, and waits until they are back.
+- An activation that is still waiting is sent first. If the owner has lost authority in NCP by then, NCP refuses it as `authority_lost` and keeps the refusal, and the row stays here as `delivered=-2`. The approval is gone with it, also if the owner is back before the next call. A rollback in the name of such an owner is refused too, and waits until they are back.
 
-This needs an NCP that has `authority_lost`. An older one accepts what a revoked owner had approved.
+This needs an NCP that has `authority_lost`. An older one accepts what a revoked owner had approved. On pgvector it needs `ncp migrate` up to 027.
 
 Evidence withdrawn only in the `Grant` freezes the pilot with the candidate still loaded. NCP is not told, because the base is not in force; it has its own view of the evidence.
 

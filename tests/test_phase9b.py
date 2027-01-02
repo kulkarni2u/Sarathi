@@ -38,6 +38,7 @@ def f06(tmp_path, monkeypatch):
         **steps["proposal_v1"]["answer"],
         "steps": steps,
         "cases": json.loads((root / "inputs.json").read_text()),
+        "holdout": json.loads((root / "holdout.json").read_text()),
     }
     scope = EnvelopeScope("w1", "demo", "demo:policy", "policy", "s1")
     sessions = {
@@ -62,7 +63,7 @@ def f06(tmp_path, monkeypatch):
 def prepared(f, decision="approve"):
     s = f["service"]
     key = s.ingest(f["record"])
-    rid = s.replay(key, TOKEN, f["cases"])["replay_id"]
+    rid = s.replay(key, TOKEN, f["cases"], f["holdout"])["replay_id"]
     if decision:
         s.decide(key, TOKEN, rid, decision)
     return s, key, rid
@@ -76,7 +77,7 @@ def test_isolated_replay_and_frozen_review(f06, tmp_path, monkeypatch):
     f06["record"]["payload"]["owner"] = "forged"
     view = s.review(key, TOKEN, rid)
     assert view["record"]["payload"]["owner"] == "olivia"
-    assert view["results"] == s.replay(key, TOKEN, f06["cases"])
+    assert view["results"] == s.replay(key, TOKEN, f06["cases"], f06["holdout"])
     b, c = view["results"]["base"], view["results"]["candidate"]
     assert b["repeat_errors"] == b["eligible"] == 3
     assert c["repeat_rate"] == c["false_block_rate"] == 0
@@ -126,7 +127,7 @@ def test_edit_needs_distinct_replay_and_approval(f06):
         s.activate(key, TOKEN, rid)
     with pytest.raises(ValueError):
         s.activate(v2, TOKEN, rid)
-    rid2 = s.replay(v2, TOKEN, f06["cases"])["replay_id"]
+    rid2 = s.replay(v2, TOKEN, f06["cases"], f06["holdout"])["replay_id"]
     with pytest.raises(PermissionError):
         s.activate(v2, TOKEN, rid2)
     s.decide(v2, TOKEN, rid2, "approve")
@@ -173,7 +174,7 @@ def test_expired(f06):
 def test_skips_and_input_binding(f06):
     s, key, rid = prepared(f06, None)
     f06["cases"][3]["skip"] = True
-    report = s.replay(key, TOKEN, f06["cases"])
+    report = s.replay(key, TOKEN, f06["cases"], f06["holdout"])
     assert rid != report["replay_id"] and report["candidate"]["skipped"] == 1
     with pytest.raises(PermissionError):
         s.decide(key, TOKEN, report["replay_id"], "approve")
@@ -313,7 +314,7 @@ def test_f06_wire_and_withdrawal(f06):
     steps = f06["steps"]
     key2 = s.ingest(steps["proposal_v2"]["answer"]["record"])
     assert key2 == steps["proposal_v2"]["answer"]["content_digest"]
-    rid2 = s.replay(key2, TOKEN, inputs_v2(f06))["replay_id"]
+    rid2 = s.replay(key2, TOKEN, inputs_v2(f06), f06["holdout"])["replay_id"]
     with pytest.raises(PermissionError):
         s.activate(key2, TOKEN, rid2)
     with pytest.raises(PermissionError):
@@ -488,7 +489,7 @@ enabled=false
         draft = report.proposal(pid)
         key = s.ingest(draft["record"])
         assert key == steps[f"proposal_v{version}"]["answer"]["content_digest"]
-        rid = s.replay(key, TOKEN, cases)["replay_id"]
+        rid = s.replay(key, TOKEN, cases, f06["holdout"])["replay_id"]
         decision = s.decide(key, TOKEN, rid, "approve")
         with pytest.raises(PermissionError):
             s.activate(key, TOKEN, rid)
@@ -563,6 +564,7 @@ class _FakeReporter:
         return {
             "scope": self.scope,
             "frozen": self.frozen,
+            "reasons": ["not_reconciled"] if self.frozen else [],
             "policy_version": self.policy_version,
             "active": self.active,
         }
@@ -626,7 +628,7 @@ def _connected_fake(f06, tmp_path):
     s = open_pilot()
     key = s.ingest(f06["record"])
     reporter.approved_key = key
-    rid = s.replay(key, TOKEN, f06["cases"])["replay_id"]
+    rid = s.replay(key, TOKEN, f06["cases"], f06["holdout"])["replay_id"]
     s.decide(key, TOKEN, rid, "approve")
     s.sync(TOKEN, "service", owner)
     s.activate(key, TOKEN, rid)
@@ -660,10 +662,14 @@ def test_connected_automatic_recovery_awaits_owner_rollback(f06, tmp_path):
 
     other = reopen()
     try:
-        # Must not send actor="recovery" or stall the outbox.
+        # Must not send actor="recovery" or stall the outbox. NCP hears what is in
+        # force, in nobody's name, and freezes the scope for its other readers.
         other.sync(TOKEN, "service", owner)
-        assert [e["payload"]["event"] for e in reporter.received] == ["activated"]
-        assert not reporter.frozen
+        other.sync(TOKEN, "service", owner)
+        assert [
+            (e["payload"]["event"], e["payload"]["actor"]) for e in reporter.received
+        ] == [("activated", "olivia"), ("observed", None)]
+        assert reporter.frozen
 
         # Once the owner regains authority, explicit rollback mirrors with the owner actor.
         f06["sessions"][TOKEN] = saved_grant
@@ -681,6 +687,7 @@ def test_connected_automatic_recovery_awaits_owner_rollback(f06, tmp_path):
             ("approve", 1),
             ("activate", 1),
             ("recovery_rollback", -1),
+            ("observed", 1),
             ("rollback", 1),
         ]
     finally:
@@ -806,8 +813,8 @@ def test_auto_recovery_before_refused_activation_syncs_observed(f06, tmp_path):
         other.db.close()
 
 
-def _real_ncp_connected(f06, tmp_path):
-    """Build a disposable real NCP PolicyService (SQLite) with an activated v1 pilot."""
+def _real_ncp_connected(f06, tmp_path, *, activate=True):
+    """Build a disposable real NCP PolicyService (SQLite) with an approved v1, activated unless told otherwise."""
     import hashlib
     from datetime import datetime
 
@@ -870,10 +877,11 @@ enabled=false
     s = open_pilot()
     rec = report.proposal(pid)["record"]
     key = s.ingest(rec)
-    rid = s.replay(key, TOKEN, f06["cases"])["replay_id"]
+    rid = s.replay(key, TOKEN, f06["cases"], f06["holdout"])["replay_id"]
     s.decide(key, TOKEN, rid, "approve")
     s.sync(TOKEN, "service", owner)
-    s.activate(key, TOKEN, rid)
+    if activate:
+        s.activate(key, TOKEN, rid)
     return s, key, owner, report, rec["payload"]["scope"], open_pilot
 
 
@@ -896,10 +904,12 @@ def test_real_ncp_automatic_recovery_awaits_owner_rollback(f06, tmp_path):
 
     other = reopen()
     try:
-        # Must not send actor="recovery" or freeze NCP on actor_mismatch.
+        # Must not send actor="recovery". NCP still has pol_8 as last reported, and
+        # tells every reader that nothing may run under it.
         other.sync(TOKEN, "service", owner)
         mid = report.execution(scope)
-        assert mid["policy_version"] == "pol_8" and mid["frozen"] is False
+        assert mid["policy_version"] == "pol_8" and mid["reported_version"] == BASE
+        assert mid["frozen"] is True and mid["reasons"] == ["not_reconciled"]
 
         # Reinstating the owner and rolling back explicitly reconciles both sides.
         f06["sessions"][TOKEN] = saved_grant
@@ -920,6 +930,7 @@ def test_real_ncp_automatic_recovery_awaits_owner_rollback(f06, tmp_path):
             ("approve", 1, "olivia"),
             ("activate", 1, "olivia"),
             ("recovery_rollback", -1, "recovery"),
+            ("observed", 1, None),
             ("rollback", 1, "olivia"),
         ]
     finally:
@@ -1063,3 +1074,249 @@ def test_real_ncp_lost_activation_ack_retries_original_id(f06, tmp_path):
         wrapped.db.close()
 
 
+
+
+# -- a holdout beside the incidents ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    "holdout,why",
+    [
+        (lambda f: [], "empty"),
+        (lambda f: [*f["holdout"], {**f["cases"][0]}], "repeats"),
+        (lambda f: [*f["holdout"], {**f["cases"][3]}], "repeats"),
+        (lambda f: f["holdout"][:2], "incomplete holdout"),
+        (lambda f: f["holdout"][2:], "incomplete holdout"),
+        (lambda f: [{**f["holdout"][0], "skip": True}, *f["holdout"][1:]], "skips none"),
+    ],
+)
+def test_holdout_is_separate_and_complete(f06, holdout, why):
+    s = f06["service"]
+    key = s.ingest(f06["record"])
+    with pytest.raises(ValueError, match=why):
+        s.replay(key, TOKEN, f06["cases"], holdout(f06))
+
+
+def test_holdout_does_not_stand_in_for_an_incident(f06):
+    s = f06["service"]
+    key = s.ingest(f06["record"])
+    with pytest.raises(ValueError, match="incomplete replay coverage"):
+        s.replay(key, TOKEN, f06["cases"][1:], f06["holdout"])
+    with pytest.raises(ValueError, match="incomplete replay coverage"):
+        s.replay(key, TOKEN, [*f06["cases"], f06["holdout"][0]], f06["holdout"][1:])
+
+
+def test_holdout_runs_in_pilot_control_and_rollback(f06):
+    s, key, rid = prepared(f06)
+    report = s.review(key, TOKEN, rid)["results"]
+    assert report["holdout_base"]["repeat_errors"] == 2
+    assert report["holdout_candidate"]["repeat_errors"] == 0
+    assert report["holdout_candidate"]["false_blocks"] == 0
+
+    def decisions(cohort):
+        return [s.simulate(key, TOKEN, rid, cohort, c["id"]) for c in f06["holdout"]]
+
+    before = ["repeat_error"] * 2 + ["success"] * 5
+    assert decisions(A) == before
+    s.activate(key, TOKEN, rid)
+    assert decisions(A) == ["blocked"] * 2 + ["success"] * 5
+    assert decisions("control") == before
+    s.rollback(key, TOKEN)
+    assert decisions(A) == before
+
+
+def test_approval_is_for_one_holdout_that_passes(f06, monkeypatch):
+    from src.policy import replay
+
+    s, key, rid = prepared(f06)
+    other = s.replay(key, TOKEN, f06["cases"], f06["holdout"][1:])["replay_id"]
+    assert other != rid
+    with pytest.raises(PermissionError):
+        s.activate(key, TOKEN, other)
+    r = f06["steps"]["proposal_v2"]["answer"]["record"]
+    key2 = s.ingest(r)
+    plain = replay.evaluate
+    monkeypatch.setattr(
+        replay,
+        "evaluate",
+        lambda on, c: "blocked" if on and c["id"] == "holdout_good" else plain(on, c),
+    )
+    bad = s.replay(key2, TOKEN, inputs_v2(f06), f06["holdout"])
+    assert bad["candidate"]["false_blocks"] == 0
+    assert bad["holdout_candidate"]["false_blocks"] == 1
+    with pytest.raises(PermissionError, match="unsafe replay"):
+        s.decide(key2, TOKEN, bad["replay_id"], "approve")
+
+
+# -- NCP's principals say who may decide ----------------------------------
+
+
+def _olivia_may_decide(tmp_path, allowed):
+    """In NCP's own configuration, which it reads again on every call. Sarathi's directory does not change."""
+    config = tmp_path / "ncp-project/.ncp/config.toml"
+    head, olivia, tail = config.read_text().partition("[principals.olivia]")
+    mine, rest, others = tail.partition("[principals.")
+    old, new = ("record_outcome", "decide_policy") if allowed else ("decide_policy", "record_outcome")
+    assert old in mine
+    config.write_text(head + olivia + mine.replace(old, new) + rest + others)
+
+
+def test_real_ncp_owner_revoked_before_activation(f06, tmp_path):
+    s, key, owner, report, scope, _ = _real_ncp_connected(f06, tmp_path, activate=False)
+    rid = s.db.execute("SELECT id FROM replays").fetchone()[0]
+    _olivia_may_decide(tmp_path, False)
+    for allowed in (False, True):  # the approval does not come back with the owner
+        if allowed:
+            _olivia_may_decide(tmp_path, True)
+        with pytest.raises(PermissionError, match="authority"):
+            s.activate(key, TOKEN, rid)
+        s._verify_workers(BASE)
+        assert s._pilot() is None
+    assert [r["action"] for r in s.db.execute("SELECT action FROM events")] == ["approve"]
+    state = report.execution(scope)
+    assert state["policy_version"] == BASE and state["frozen"] is False
+    s.db.close()
+
+
+def test_real_ncp_owner_revoked_while_the_pilot_runs(f06, tmp_path):
+    s, key, owner, report, scope, reopen = _real_ncp_connected(f06, tmp_path)
+    s.sync(TOKEN, "service", owner)
+    s.reconcile(TOKEN)
+    assert s.version(A, TOKEN) == key
+    _olivia_may_decide(tmp_path, False)
+    with pytest.raises(PermissionError, match="denied"):
+        s.version(A, TOKEN)
+    s.reconcile(TOKEN)
+    s._verify_workers(BASE)
+    assert s._pilot()["state"] == "frozen"
+    s.sync(TOKEN, "service", owner)
+    assert report.execution(scope)["reasons"] == ["authority_lost", "not_reconciled"]
+    s.db.close()
+
+    other = reopen()
+    try:
+        # Sarathi's own directory still knows olivia. NCP takes nothing in that name.
+        other.rollback(key, TOKEN)
+        with pytest.raises(RuntimeError, match="NCP refused"):
+            other.sync(TOKEN, "service", owner)
+        assert report.execution(scope)["frozen"] is True
+        _olivia_may_decide(tmp_path, True)
+        assert report.execution(scope)["frozen"] is True
+        other.sync(TOKEN, "service", owner)
+        state = report.execution(scope)
+        assert state["policy_version"] == BASE and state["frozen"] is False
+        rows = [
+            (r["action"], r["delivered"], json.loads(r["raw"])["payload"]["actor"])
+            for r in other.db.execute("SELECT action, delivered, raw FROM events ORDER BY seq")
+        ]
+        assert rows == [
+            ("approve", 1, "olivia"),
+            ("activate", 1, "olivia"),
+            ("recovery_rollback", -1, "recovery"),
+            ("observed", 1, None),
+            ("rollback", 1, "olivia"),
+        ]
+    finally:
+        other.db.close()
+
+
+@pytest.mark.parametrize("recovered_first", [False, True])
+def test_real_ncp_owner_revoked_before_the_report(f06, tmp_path, recovered_first):
+    s, key, owner, report, scope, _ = _real_ncp_connected(f06, tmp_path)
+    _olivia_may_decide(tmp_path, False)
+    if recovered_first:
+        f06["sessions"][TOKEN] = replace(f06["sessions"][TOKEN], suspended=True)
+        s.reconcile(TOKEN)
+    with pytest.raises(RuntimeError, match="queued observed"):
+        s.sync(TOKEN, "service", owner)
+    s._verify_workers(BASE)
+    assert report.execution(scope)["reasons"] == ["not_reconciled"]
+    s.sync(TOKEN, "service", owner)
+    state = report.execution(scope)
+    assert state["policy_version"] == BASE and state["frozen"] is False
+    rows = [
+        (r["action"], r["delivered"])
+        for r in s.db.execute("SELECT action, delivered FROM events ORDER BY seq")
+    ]
+    assert rows == [
+        ("approve", 1),
+        ("activate", -2),
+        *([("recovery_rollback", -1)] if recovered_first else []),
+        ("observed", 1),
+    ]
+    s.db.close()
+
+
+def test_recovery_then_owner_rollback_before_a_refusal(f06, tmp_path):
+    """Everything waits while NCP is away. One 'observed' goes out, and no rollback of what NCP never had."""
+    s, key, owner, reporter, _ = _connected_fake(f06, tmp_path)
+    reporter.reject_activation = "stale_version"
+    saved = f06["sessions"][TOKEN]
+    f06["sessions"][TOKEN] = replace(saved, suspended=True)
+    s.reconcile(TOKEN)
+    f06["sessions"][TOKEN] = saved
+    s.rollback(key, TOKEN)
+    with pytest.raises(RuntimeError, match="queued observed"):
+        s.sync(TOKEN, "service", owner)
+    s.sync(TOKEN, "service", owner)
+    assert [e["payload"]["event"] for e in reporter.received] == ["activated", "observed"]
+    assert reporter.frozen is False
+    rows = [
+        (r["action"], r["delivered"])
+        for r in s.db.execute("SELECT action, delivered FROM events ORDER BY seq")
+    ]
+    assert rows == [
+        ("approve", 1),
+        ("activate", -2),
+        ("recovery_rollback", -1),
+        ("observed", 1),
+        ("rollback", -1),
+    ]
+    s.db.close()
+
+
+def test_unknown_authority_changes_nothing(f06, tmp_path):
+    s, key, owner, reporter, _ = _connected_fake(f06, tmp_path)
+    s.sync(TOKEN, "service", owner)
+
+    def away(_):
+        raise ConnectionError("NCP is away")
+
+    reporter.execution = away
+    for call in (lambda: s.reconcile(TOKEN), lambda: s.version(A, TOKEN)):
+        with pytest.raises(ConnectionError):
+            call()
+    s._verify_workers(key)
+    assert s._pilot()["state"] == "active"
+    s.db.close()
+
+
+def test_unknown_authority_does_not_activate(f06, tmp_path):
+    s, key, owner, report, scope, _ = _real_ncp_connected(f06, tmp_path, activate=False)
+    rid = s.db.execute("SELECT id FROM replays").fetchone()[0]
+    (tmp_path / "ncp-project/.ncp/config.toml").write_text("not toml [")
+    with pytest.raises(Exception, match="access_denied"):
+        s.activate(key, TOKEN, rid)
+    s._verify_workers(BASE)
+    assert s._pilot() is None
+    s.db.close()
+
+
+def test_real_ncp_owner_back_before_anybody_has_looked(f06, tmp_path):
+    """NCP hears of the activation while the owner is gone, and of nothing else. The approval stays lost."""
+    s, key, owner, report, scope, _ = _real_ncp_connected(f06, tmp_path)
+    rid = s.db.execute("SELECT id FROM replays").fetchone()[0]
+    _olivia_may_decide(tmp_path, False)
+    with pytest.raises(RuntimeError, match="queued observed"):
+        s.sync(TOKEN, "service", owner)
+    _olivia_may_decide(tmp_path, True)
+    s.sync(TOKEN, "service", owner)
+    state = report.execution(scope)
+    assert state["policy_version"] == BASE and state["frozen"] is False
+    # Gone in NCP, and Sarathi does not ask for it a second time either.
+    assert report.proposal(s._load(key)["payload"]["proposal_id"])["status"] == "draft"
+    with pytest.raises(PermissionError, match="fresh approval required"):
+        s.activate(key, TOKEN, rid)
+    s._verify_workers(BASE)
+    assert s._pilot() is None
+    s.db.close()

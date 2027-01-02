@@ -44,8 +44,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: kulkarni2u/neural-context-protocol
-          # Merged commit of NCP PR #102. Keep the package and fixtures in sync.
-          ref: fca9177e913d6578a3165a8d94eb9c8657090305
+          # NCP branch commit with authority_lost, on top of PR #102. Pin its merge commit before
+          # this is merged. Keep the package and fixtures in sync.
+          ref: aea255b72ced891e17a1d236e15cc80883908968
           path: .ncp-fixtures
           sparse-checkout: |
             tests/fixtures/knowledge_changes_v1
@@ -60,7 +61,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@fca9177e913d6578a3165a8d94eb9c8657090305"
+          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@aea255b72ced891e17a1d236e15cc80883908968"
           python -m pip install -e ".[tui]"
           python -c "import ncp.consistency, ncp.integration.service, ncp.intelligence.tracing, ncp.intelligence.records, ncp.policy"
           python -m pip install pytest jsonschema
@@ -294,6 +295,15 @@ jobs:
               "test_real_ncp_auto_recovery_before_refused_activation_syncs_observed",
               "test_real_ncp_refused_activation_after_rollback_keeps_freeze_on_ambiguous_workers",
               "test_real_ncp_lost_activation_ack_retries_original_id",
+              "test_real_ncp_owner_revoked_before_activation",
+              "test_real_ncp_owner_revoked_while_the_pilot_runs",
+              "test_real_ncp_owner_revoked_before_the_report[False]",
+              "test_real_ncp_owner_revoked_before_the_report[True]",
+              "test_real_ncp_owner_back_before_anybody_has_looked",
+              "test_unknown_authority_does_not_activate",
+              "test_holdout_does_not_stand_in_for_an_incident",
+              "test_holdout_runs_in_pilot_control_and_rollback",
+              "test_approval_is_for_one_holdout_that_passes",
           }
           passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
                     if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}

@@ -1,0 +1,44 @@
+[
+  {
+    "id": "holdout_error_1",
+    "change": "schema",
+    "migration_evidence": false,
+    "skip": false
+  },
+  {
+    "id": "holdout_error_2",
+    "change": "schema",
+    "migration_evidence": false,
+    "skip": false
+  },
+  {
+    "id": "holdout_good",
+    "change": "schema",
+    "migration_evidence": true,
+    "skip": false
+  },
+  {
+    "id": "holdout_docs",
+    "change": "documentation_only",
+    "migration_evidence": false,
+    "skip": false
+  },
+  {
+    "id": "holdout_docs_with_evidence",
+    "change": "documentation_only",
+    "migration_evidence": true,
+    "skip": false
+  },
+  {
+    "id": "holdout_other",
+    "change": "other",
+    "migration_evidence": false,
+    "skip": false
+  },
+  {
+    "id": "holdout_other_with_evidence",
+    "change": "other",
+    "migration_evidence": true,
+    "skip": false
+  }
+]

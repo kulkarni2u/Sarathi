@@ -1,6 +1,6 @@
 # Phase 9B local experiment
 
-The baseline is Sarathi 8504ff970d141ddabd6105d57d554604c836362f. Both CI references are pinned to NCP 2dfbeb238307ab5757e994355f5f06966f3d25ac, which adds `authority_lost` on top of merged PR #102 (fca9177e913d6578a3165a8d94eb9c8657090305).
+The baseline is Sarathi 8504ff970d141ddabd6105d57d554604c836362f. Both CI references are pinned to NCP aea255b72ced891e17a1d236e15cc80883908968, which adds `authority_lost` on top of merged PR #102 (fca9177e913d6578a3165a8d94eb9c8657090305).
 
 ## Boundaries and gaps
 

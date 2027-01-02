@@ -46,7 +46,7 @@ jobs:
           repository: kulkarni2u/neural-context-protocol
           # NCP branch commit with authority_lost, on top of PR #102. Pin its merge commit before
           # this is merged. Keep the package and fixtures in sync.
-          ref: 2dfbeb238307ab5757e994355f5f06966f3d25ac
+          ref: aea255b72ced891e17a1d236e15cc80883908968
           path: .ncp-fixtures
           sparse-checkout: |
             tests/fixtures/knowledge_changes_v1
@@ -61,7 +61,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@2dfbeb238307ab5757e994355f5f06966f3d25ac"
+          python -m pip install --force-reinstall "neural-context-protocol[pgvector,redis] @ git+https://github.com/kulkarni2u/neural-context-protocol.git@aea255b72ced891e17a1d236e15cc80883908968"
           python -m pip install -e ".[tui]"
           python -c "import ncp.consistency, ncp.integration.service, ncp.intelligence.tracing, ncp.intelligence.records, ncp.policy"
           python -m pip install pytest jsonschema

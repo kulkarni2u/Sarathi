@@ -805,3 +805,261 @@ def test_auto_recovery_before_refused_activation_syncs_observed(f06, tmp_path):
     finally:
         other.db.close()
 
+
+def _real_ncp_connected(f06, tmp_path):
+    """Build a disposable real NCP PolicyService (SQLite) with an activated v1 pilot."""
+    import hashlib
+    from datetime import datetime
+
+    policy = pytest.importorskip("ncp.policy")
+    from ncp.config import load_config
+    from ncp.stores.sqlite import SQLiteStore
+
+    root = tmp_path / "ncp-project"
+    (root / ".ncp").mkdir(parents=True)
+    (root / ".git").mkdir()
+    config = """[intelligence]
+workspace_id="w1"
+project_id="demo"
+[policy]
+enabled=true
+generate=true
+cohorts=["synthetic-a","synthetic-b"]
+owner="olivia"
+[embedding]
+enabled=false
+"""
+    roles = {
+        "olivia": "decide_policy",
+        "sarathi": "report_policy",
+        "worker-1": "record_outcome",
+        "worker-2": "record_outcome",
+        "rita": "verify",
+    }
+    for who, cap in roles.items():
+        token_hash = hashlib.sha256(("test-only-" + who).encode()).hexdigest()
+        config += (
+            f'[principals.{who}]\nagent_id="{who}"\n'
+            f'token_sha256="{token_hash}"\ncapabilities=["{cap}"]\n'
+        )
+    (root / ".ncp/config.toml").write_text(config)
+    cfg = load_config(cwd=root)
+    clock = datetime.fromisoformat("2027-01-02T10:23:00Z")
+    service = policy.PolicyService(
+        cfg, SQLiteStore(root / "test.db", config=cfg), clock=clock.timestamp
+    )
+    sessions = {who: service.connect("test-only-" + who) for who in roles}
+    report = sessions["sarathi"]
+    owner = sessions["olivia"]
+    steps = f06["steps"]
+    for step in steps.values():
+        if step["name"] == "proposal_v1":
+            break
+        args = list(step["given"])
+        kwargs = args.pop() if step["call"] == "generate" else {}
+        answer = getattr(sessions[step["principal"]], step["call"])(*args, **kwargs)
+        assert answer == step["answer"], step["name"]
+    pid = steps["one_draft"]["answer"]["proposal_id"]
+    db_path = tmp_path / "connected.db"
+
+    def open_pilot(reporter=report):
+        return SyntheticPilot(
+            db_path, f06["scope"], WORKERS, f06["sessions"].get, reporter=reporter
+        )
+
+    s = open_pilot()
+    rec = report.proposal(pid)["record"]
+    key = s.ingest(rec)
+    rid = s.replay(key, TOKEN, f06["cases"])["replay_id"]
+    s.decide(key, TOKEN, rid, "approve")
+    s.sync(TOKEN, "service", owner)
+    s.activate(key, TOKEN, rid)
+    return s, key, owner, report, rec["payload"]["scope"], open_pilot
+
+
+def test_real_ncp_automatic_recovery_awaits_owner_rollback(f06, tmp_path):
+    s, key, owner, report, scope, reopen = _real_ncp_connected(f06, tmp_path)
+    s.sync(TOKEN, "service", owner)
+    assert s.version(A, TOKEN) == key
+    assert report.execution(scope)["policy_version"] == "pol_8"
+
+    saved_grant = f06["sessions"][TOKEN]
+    f06["sessions"][TOKEN] = replace(saved_grant, suspended=True)
+    s.reconcile(TOKEN)
+    s._verify_workers(BASE)
+    assert s._pilot()["state"] == "frozen"
+    with pytest.raises(PermissionError):
+        s.version(A, TOKEN)
+    with pytest.raises(PermissionError):
+        s.rollback(key, TOKEN)
+    s.db.close()
+
+    other = reopen()
+    try:
+        # Must not send actor="recovery" or freeze NCP on actor_mismatch.
+        other.sync(TOKEN, "service", owner)
+        mid = report.execution(scope)
+        assert mid["policy_version"] == "pol_8" and mid["frozen"] is False
+
+        # Reinstating the owner and rolling back explicitly reconciles both sides.
+        f06["sessions"][TOKEN] = saved_grant
+        other.rollback(key, TOKEN)
+        other.sync(TOKEN, "service", owner)
+        state = report.execution(scope)
+        assert state["policy_version"] == BASE
+        assert state["active"] is None
+        assert state["frozen"] is False
+        assert other._pilot() is None
+        rows = [
+            (r["action"], r["delivered"], json.loads(r["raw"])["payload"]["actor"])
+            for r in other.db.execute(
+                "SELECT action, delivered, raw FROM events ORDER BY seq"
+            )
+        ]
+        assert rows == [
+            ("approve", 1, "olivia"),
+            ("activate", 1, "olivia"),
+            ("recovery_rollback", -1, "recovery"),
+            ("rollback", 1, "olivia"),
+        ]
+    finally:
+        other.db.close()
+
+
+def test_real_ncp_rollback_before_refused_activation_syncs_observed(f06, tmp_path):
+    s, key, owner, report, scope, reopen = _real_ncp_connected(f06, tmp_path)
+    owner.revise(*f06["steps"]["edit_scope"]["given"])
+    s.rollback(key, TOKEN)
+    s._verify_workers(BASE)
+    with pytest.raises(RuntimeError, match="queued observed"):
+        s.sync(TOKEN, "service", owner)
+    frozen = report.execution(scope)
+    assert frozen["frozen"] is True and "not_reconciled" in frozen["reasons"]
+    rows = [
+        (r["action"], r["delivered"])
+        for r in s.db.execute("SELECT action, delivered FROM events ORDER BY seq")
+    ]
+    assert rows == [
+        ("approve", 1),
+        ("activate", -2),
+        ("rollback", -1),
+        ("observed", 0),
+    ]
+    s.db.close()
+
+    other = reopen()
+    try:
+        other.sync(TOKEN, "service", owner)
+        state = report.execution(scope)
+        assert state["policy_version"] == BASE
+        assert state["active"] is None
+        assert state["frozen"] is False
+        # Subsequent sync is a no-op.
+        other.sync(TOKEN, "service", owner)
+        assert (
+            other.db.execute(
+                "SELECT count(*) FROM events WHERE delivered=0"
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        other.db.close()
+
+
+def test_real_ncp_auto_recovery_before_refused_activation_syncs_observed(f06, tmp_path):
+    s, _key, owner, report, scope, reopen = _real_ncp_connected(f06, tmp_path)
+    owner.revise(*f06["steps"]["edit_scope"]["given"])
+    f06["sessions"][TOKEN] = replace(f06["sessions"][TOKEN], suspended=True)
+    s.reconcile(TOKEN)
+    s._verify_workers(BASE)
+    assert s._pilot()["state"] == "frozen"
+    with pytest.raises(RuntimeError, match="queued observed"):
+        s.sync(TOKEN, "service", owner)
+    assert s._pilot() is None
+    rows = [
+        (r["action"], r["delivered"])
+        for r in s.db.execute("SELECT action, delivered FROM events ORDER BY seq")
+    ]
+    assert rows == [
+        ("approve", 1),
+        ("activate", -2),
+        ("recovery_rollback", -1),
+        ("observed", 0),
+    ]
+    s.db.close()
+
+    other = reopen()
+    try:
+        other.sync(TOKEN, "service", owner)
+        state = report.execution(scope)
+        assert state["policy_version"] == BASE
+        assert state["active"] is None
+        assert state["frozen"] is False
+    finally:
+        other.db.close()
+
+
+def test_real_ncp_refused_activation_after_rollback_keeps_freeze_on_ambiguous_workers(
+    f06, tmp_path
+):
+    s, key, owner, report, scope, _reopen = _real_ncp_connected(f06, tmp_path)
+    owner.revise(*f06["steps"]["edit_scope"]["given"])
+    s.rollback(key, TOKEN)
+    s.db.execute("UPDATE workers SET version=? WHERE name='one'", (key,))
+    with pytest.raises(RuntimeError, match="worker reload unconfirmed"):
+        s.sync(TOKEN, "service", owner)
+    rows = [
+        (r["action"], r["delivered"])
+        for r in s.db.execute("SELECT action, delivered FROM events ORDER BY seq")
+    ]
+    assert rows == [
+        ("approve", 1),
+        ("activate", 0),
+        ("rollback", 0),
+    ]
+    frozen = report.execution(scope)
+    assert frozen["frozen"] is True and "not_reconciled" in frozen["reasons"]
+    s.db.close()
+
+
+def test_real_ncp_lost_activation_ack_retries_original_id(f06, tmp_path):
+    s, key, owner, report, scope, reopen = _real_ncp_connected(f06, tmp_path)
+    s.db.close()
+    seen_ids = []
+
+    class _DropFirstAck:
+        def __init__(self, inner):
+            self._inner = inner
+            self._dropped = False
+
+        def proposal(self, proposal_id):
+            return self._inner.proposal(proposal_id)
+
+        def execution(self, exec_scope):
+            return self._inner.execution(exec_scope)
+
+        def receive(self, event):
+            seen_ids.append(event["record_id"])
+            answer = self._inner.receive(event)
+            if not self._dropped and event["payload"].get("event") == "activated":
+                self._dropped = True
+                return {"status": "unknown", "dropped": answer["status"]}
+            return answer
+
+    wrapped = reopen(reporter=_DropFirstAck(report))
+    try:
+        with pytest.raises(RuntimeError, match="NCP refused policy record"):
+            wrapped.sync(TOKEN, "service", owner)
+        assert wrapped._latest(key)["delivered"] == 0
+        # Real NCP accepted the first delivery even though the ACK was lost.
+        assert report.execution(scope)["policy_version"] == "pol_8"
+
+        wrapped.sync(TOKEN, "service", owner)
+        assert len(seen_ids) == 2 and seen_ids[0] == seen_ids[1]
+        assert wrapped._latest(key)["delivered"] == 1
+        state = report.execution(scope)
+        assert state["policy_version"] == "pol_8" and state["frozen"] is False
+    finally:
+        wrapped.db.close()
+
+

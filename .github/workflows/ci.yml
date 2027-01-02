@@ -289,6 +289,11 @@ jobs:
               "test_refused_activation_after_rollback_keeps_freeze_on_ambiguous_workers",
               "test_lost_activation_ack_retries_original_id_before_observing",
               "test_auto_recovery_before_refused_activation_syncs_observed",
+              "test_real_ncp_automatic_recovery_awaits_owner_rollback",
+              "test_real_ncp_rollback_before_refused_activation_syncs_observed",
+              "test_real_ncp_auto_recovery_before_refused_activation_syncs_observed",
+              "test_real_ncp_refused_activation_after_rollback_keeps_freeze_on_ambiguous_workers",
+              "test_real_ncp_lost_activation_ack_retries_original_id",
           }
           passed = {case.get("name") for case in ET.parse("tests.xml").iter("testcase")
                     if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))}
